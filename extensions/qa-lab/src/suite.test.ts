@@ -1,5 +1,30 @@
+import fs from "node:fs/promises";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { qaSuiteProgressTesting, runQaSuite } from "./suite.js";
+import type { QaLabServerHandle } from "./lab-server.types.js";
+import { remapModelRefForForcedRuntime } from "./model-selection.js";
+import { sanitizeQaProgressValue as sanitizeQaSuiteProgressValue } from "./progress-format.js";
+import type { QaTransportAdapter } from "./qa-transport.js";
+import { createTestLab } from "./suite-runtime-parity.test-support.js";
+import {
+  buildQaGatewayHeapCheckpointRuntimeEnvPatch,
+  mergeQaRuntimeEnvPatches,
+} from "./suite-support.js";
+import { makeQaSuiteTestScenario } from "./suite-test-helpers.js";
+import type { QaSuiteScenarioResult } from "./suite-types.js";
+import {
+  buildQaSuiteRuntimeMetrics,
+  buildQaSuiteSummaryJson,
+  captureGatewayHeapSnapshotCheckpoint,
+  createQaSuiteTransportAdapter,
+  resolveQaSuiteTransportReadyTimeoutMs,
+  runQaFlowSuite,
+  runQaFlowSuiteCleanupPlan,
+  shouldRunQaSuiteWithIsolatedScenarioWorkers,
+  throwQaSuiteCleanupErrors,
+  waitForQaLabReadyOrStopOwned,
+} from "./suite.js";
+import { createTempDirHarness } from "./temp-dir.test-helper.js";
 
 const fetchWithSsrFGuardMock = vi.hoisted(() => vi.fn());
 
@@ -7,50 +32,238 @@ vi.mock("openclaw/plugin-sdk/ssrf-runtime", () => ({
   fetchWithSsrFGuard: fetchWithSsrFGuardMock,
 }));
 
-afterEach(() => {
+const tempDirs = createTempDirHarness();
+const messageToolConfig = () => ({ messages: { groupChat: { visibleReplies: "message_tool" } } });
+const outcomes = (...statuses: QaSuiteScenarioResult["status"][]) =>
+  statuses.map((status) => ({ name: status, status, steps: [] }));
+const summarize = (overrides: Partial<Parameters<typeof buildQaSuiteSummaryJson>[0]> = {}) =>
+  buildQaSuiteSummaryJson({
+    scenarios: outcomes("pass", "fail"),
+    startedAt: new Date(0),
+    finishedAt: new Date(300_000),
+    providerMode: "mock-openai",
+    primaryModel: "openai/gpt-5.6-luna",
+    alternateModel: "openai/gpt-5.6-luna-alt",
+    fastMode: true,
+    concurrency: 2,
+    ...overrides,
+  });
+const rssSamples = [
+  { label: "suite-start", at: "2026-04-22T12:00:00.000Z", gatewayProcessRssBytes: 100_000_000 },
+  { label: "finish", at: "2026-04-22T12:00:10.000Z", gatewayProcessRssBytes: 140_000_000 },
+];
+
+function cleanupErrorForTest(params: Parameters<typeof throwQaSuiteCleanupErrors>[0]): Error {
+  try {
+    throwQaSuiteCleanupErrors(params);
+  } catch (error) {
+    if (error instanceof Error) {
+      return error;
+    }
+    throw error;
+  }
+  throw new Error("Expected cleanup to fail");
+}
+
+function readiness(stop: QaLabServerHandle["stop"], ownsLab: boolean, timeoutMs?: number) {
+  return waitForQaLabReadyOrStopOwned({
+    lab: { listenUrl: "http://127.0.0.1:43123", stop },
+    ownsLab,
+    timeoutMs,
+  });
+}
+
+afterEach(async () => {
   fetchWithSsrFGuardMock.mockReset();
   vi.useRealTimers();
+  await tempDirs.cleanup();
 });
 
 describe("qa suite", () => {
+  it("runs the production cleanup plan in dependency order after a failure", async () => {
+    const calls: string[] = [];
+    const transportFailure = new Error("transport close failed");
+    const providerFailure = new Error("provider close failed");
+    const step = (name: string, error?: Error) => async () => {
+      calls.push(name);
+      if (error) {
+        throw error;
+      }
+    };
+
+    const failures = await runQaFlowSuiteCleanupPlan({
+      closeWebSessions: step("web sessions"),
+      cleanupTransportBeforeGatewayStop: step("transport before gateway", transportFailure),
+      cleanupTransportAfterGatewayStop: step("transport after gateway"),
+      stopGateway: async () => {
+        await step("gateway")();
+        return { process: "confirmed-stopped", errors: [] };
+      },
+      disposeAgentHarnesses: step("agent harnesses"),
+      stopProvider: step("provider", providerFailure),
+      finishLab: step("lab"),
+    });
+
+    expect(calls).toEqual([
+      "web sessions",
+      "transport before gateway",
+      "gateway",
+      "transport after gateway",
+      "agent harnesses",
+      "provider",
+      "lab",
+    ]);
+    expect(failures).toEqual([
+      { phase: "transport before gateway stop", error: transportFailure },
+      { phase: "provider stop", error: providerFailure },
+    ]);
+  });
+
+  it.each([true, false])("preserves error causes with runFailed=%s", (runFailed) => {
+    const runError = runFailed ? new Error("primary failed") : undefined;
+    const cleanupError = new Error("cleanup failed");
+    const thrown = cleanupErrorForTest({
+      cleanupFailures: [{ phase: "transport stop", error: cleanupError }],
+      runFailed,
+      runError,
+    });
+    expect(thrown).toMatchObject({
+      cause: runError ?? cleanupError,
+      errors: runFailed ? [runError, cleanupError] : [cleanupError],
+    });
+    expect(thrown.message.split("\n")[0]).toBe(
+      runFailed
+        ? "QA suite and cleanup failed"
+        : "QA suite cleanup failed before scenarios completed",
+    );
+    expect(thrown.message).toContain("failed cleanup phases: transport stop: cleanup failed");
+  });
+
+  it("reports completed counts and labeled failures", () => {
+    const thrown = cleanupErrorForTest({
+      cleanupFailures: [
+        { phase: "agent\nharnesses", error: new Error("dispose failed") },
+        { phase: "lab stop", error: new Error("stop failed") },
+      ],
+      runFailed: false,
+      runError: undefined,
+      scenarios: outcomes("pass", "fail", "skip"),
+    });
+
+    expect(thrown.message).toBe(
+      [
+        "QA scenarios completed, but cleanup failed",
+        "scenario counts: passed=1 failed=1 skipped=1 total=3",
+        "failed cleanup phases: agent harnesses: dispose failed; lab stop: stop failed",
+      ].join("\n"),
+    );
+    expect("cause" in thrown).toBe(false);
+  });
+
+  it.each(["never-spawned", "unconfirmed"] as const)(
+    "gates after-stop cleanup on %s, independently of diagnostic errors",
+    async (process) => {
+      const diagnostic = new Error("cleanup diagnostic failed");
+      const release = vi.fn(async () => {});
+      const finishLab = vi.fn(async () => {});
+      const failures = await runQaFlowSuiteCleanupPlan({
+        cleanupTransportBeforeGatewayStop: async () => {},
+        cleanupTransportAfterGatewayStop: release,
+        stopGateway: async () => ({ process, errors: [diagnostic] }),
+        disposeAgentHarnesses: async () => {},
+        finishLab,
+      });
+      expect(release).toHaveBeenCalledTimes(process === "unconfirmed" ? 0 : 1);
+      expect(failures).toEqual([
+        { phase: "gateway stop", error: expect.objectContaining({ errors: [diagnostic] }) },
+      ]);
+      expect(finishLab).toHaveBeenCalledOnce();
+    },
+  );
+
   it("rejects unsupported transport ids before starting the lab", async () => {
     const startLab = vi.fn();
 
-    await expect(
-      runQaSuite({
-        transportId: "qa-nope" as unknown as "qa-channel",
-        startLab,
-      }),
-    ).rejects.toThrow("unsupported QA transport: qa-nope");
+    const run = runQaFlowSuite({ transportId: "qa-nope" as unknown as "qa-channel", startLab });
+    await expect(run).rejects.toThrow("unsupported QA transport: qa-nope");
 
     expect(startLab).not.toHaveBeenCalled();
   });
 
-  it("parses progress env booleans", () => {
-    expect(qaSuiteProgressTesting.parseQaSuiteBooleanEnv("true")).toBe(true);
-    expect(qaSuiteProgressTesting.parseQaSuiteBooleanEnv("on")).toBe(true);
-    expect(qaSuiteProgressTesting.parseQaSuiteBooleanEnv("false")).toBe(false);
-    expect(qaSuiteProgressTesting.parseQaSuiteBooleanEnv("off")).toBe(false);
-    expect(qaSuiteProgressTesting.parseQaSuiteBooleanEnv("maybe")).toBeUndefined();
-  });
+  it.each([undefined, "telegram"])(
+    "selects the live adapter only for channel %s",
+    async (channelId) => {
+      const adapter = { id: "telegram" } as QaTransportAdapter;
+      const create = vi.fn(async () => adapter);
+      const selected = await createQaSuiteTransportAdapter({
+        adapterFactories: [{ id: "telegram", matches: () => true, create }],
+        channelDriver: "live",
+        channelId,
+        outputDir: "/tmp/qa-output",
+        transportPolicy: { requireGroupMention: true },
+        state: {} as QaLabServerHandle["state"],
+        transportId: "qa-channel",
+      });
+      expect(selected).toMatchObject(
+        channelId
+          ? { adapter, driver: "live" }
+          : { adapter: { id: "qa-channel" }, driver: "qa-channel" },
+      );
+      expect(create).toHaveBeenCalledTimes(channelId ? 1 : 0);
+      if (channelId) {
+        expect(create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            adapterOptions: expect.objectContaining({
+              transportPolicy: { requireGroupMention: true },
+            }),
+          }),
+        );
+      }
+    },
+  );
 
-  it("stops an owned lab when readiness never becomes healthy", async () => {
+  it("cancels a successful lab readiness body before releasing its guard", async () => {
+    const events: string[] = [];
     const stop = vi.fn(async () => {});
     fetchWithSsrFGuardMock.mockResolvedValue({
-      response: { ok: false },
-      release: vi.fn(async () => {}),
+      response: new Response(
+        new ReadableStream<Uint8Array>({
+          cancel() {
+            events.push("cancel");
+          },
+        }),
+        { status: 200 },
+      ),
+      release: async () => {
+        events.push("release");
+      },
     });
 
-    await expect(
-      qaSuiteProgressTesting.waitForQaLabReadyOrStopOwned({
-        lab: {
-          listenUrl: "http://127.0.0.1:43123",
-          stop,
-        },
-        ownsLab: true,
-        timeoutMs: 1,
-      }),
-    ).rejects.toThrow("timed out after 1ms waiting for qa-lab ready");
+    await expect(readiness(stop, false)).resolves.toBeUndefined();
+
+    expect(events).toEqual(["cancel", "release"]);
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it("bounds a hung lab readiness request by the remaining startup deadline", async () => {
+    vi.useFakeTimers();
+    const stop = vi.fn(async () => {});
+    fetchWithSsrFGuardMock.mockImplementation(
+      async ({ timeoutMs }: { timeoutMs: number }) =>
+        await new Promise((_, reject) => {
+          setTimeout(() => reject(new Error("request timed out")), timeoutMs);
+        }),
+    );
+
+    const rejection = expect(readiness(stop, true, 1_000)).rejects.toThrow(
+      "timed out after 1000ms waiting for qa-lab ready",
+    );
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    await rejection;
+    expect(fetchWithSsrFGuardMock).toHaveBeenCalledWith(
+      expect.objectContaining({ timeoutMs: 1_000 }),
+    );
     expect(stop).toHaveBeenCalledTimes(1);
   });
 
@@ -61,213 +274,163 @@ describe("qa suite", () => {
       release: vi.fn(async () => {}),
     });
 
-    await expect(
-      qaSuiteProgressTesting.waitForQaLabReadyOrStopOwned({
-        lab: {
-          listenUrl: "http://127.0.0.1:43123",
-          stop,
-        },
-        ownsLab: false,
-        timeoutMs: 1,
-      }),
-    ).rejects.toThrow("timed out after 1ms waiting for qa-lab ready");
+    await expect(readiness(stop, false, 1)).rejects.toThrow(
+      "timed out after 1ms waiting for qa-lab ready",
+    );
     expect(stop).not.toHaveBeenCalled();
   });
 
-  it("defaults progress logging from CI when no override is set", () => {
-    expect(qaSuiteProgressTesting.shouldLogQaSuiteProgress({ CI: "true" })).toBe(true);
-    expect(qaSuiteProgressTesting.shouldLogQaSuiteProgress({ CI: "false" })).toBe(false);
-  });
-
   it("resolves transport-ready timeout from params and env", () => {
-    expect(qaSuiteProgressTesting.resolveQaSuiteTransportReadyTimeoutMs(undefined, {})).toBe(
-      120_000,
-    );
-    expect(
-      qaSuiteProgressTesting.resolveQaSuiteTransportReadyTimeoutMs(undefined, {
-        OPENCLAW_QA_TRANSPORT_READY_TIMEOUT_MS: "180000",
-      }),
-    ).toBe(180_000);
-    expect(
-      qaSuiteProgressTesting.resolveQaSuiteTransportReadyTimeoutMs(undefined, {
-        OPENCLAW_QA_TRANSPORT_READY_TIMEOUT_MS: "bad",
-      }),
-    ).toBe(120_000);
-    expect(qaSuiteProgressTesting.resolveQaSuiteTransportReadyTimeoutMs(90_000, {})).toBe(90_000);
-  });
-
-  it("applies OPENCLAW_QA_SUITE_PROGRESS override and falls back on invalid values", () => {
-    expect(
-      qaSuiteProgressTesting.shouldLogQaSuiteProgress({
-        CI: "false",
-        OPENCLAW_QA_SUITE_PROGRESS: "true",
-      }),
-    ).toBe(true);
-    expect(
-      qaSuiteProgressTesting.shouldLogQaSuiteProgress({
-        CI: "true",
-        OPENCLAW_QA_SUITE_PROGRESS: "false",
-      }),
-    ).toBe(false);
-    expect(
-      qaSuiteProgressTesting.shouldLogQaSuiteProgress({
-        CI: "false",
-        OPENCLAW_QA_SUITE_PROGRESS: "on",
-      }),
-    ).toBe(true);
-    expect(
-      qaSuiteProgressTesting.shouldLogQaSuiteProgress({
-        CI: "true",
-        OPENCLAW_QA_SUITE_PROGRESS: "off",
-      }),
-    ).toBe(false);
-    expect(
-      qaSuiteProgressTesting.shouldLogQaSuiteProgress({
-        CI: "true",
-        OPENCLAW_QA_SUITE_PROGRESS: "definitely",
-      }),
-    ).toBe(true);
+    for (const [timeout, value, expected] of [
+      [undefined, undefined, 120_000],
+      [undefined, "180000", 180_000],
+      ...["bad", "0x10", "1e3", "10.5"].map((invalid) => [undefined, invalid, 120_000] as const),
+      [90_000, undefined, 90_000],
+    ] as const) {
+      expect(
+        resolveQaSuiteTransportReadyTimeoutMs(timeout, {
+          OPENCLAW_QA_TRANSPORT_READY_TIMEOUT_MS: value,
+        }),
+      ).toBe(expected);
+    }
   });
 
   it("sanitizes scenario ids for progress logs", () => {
-    expect(qaSuiteProgressTesting.sanitizeQaSuiteProgressValue("scenario-id")).toBe("scenario-id");
-    expect(qaSuiteProgressTesting.sanitizeQaSuiteProgressValue("scenario\nid\tvalue")).toBe(
-      "scenario id value",
-    );
-    expect(qaSuiteProgressTesting.sanitizeQaSuiteProgressValue("\u0000\u0001")).toBe("<empty>");
+    expect(sanitizeQaSuiteProgressValue("scenario-id")).toBe("scenario-id");
+    expect(sanitizeQaSuiteProgressValue("scenario\nid\tvalue")).toBe("scenario id value");
+    expect(sanitizeQaSuiteProgressValue("\u0000\u0001")).toBe("<empty>");
   });
 
-  it("records gateway RSS peak and trace samples", () => {
-    expect(
-      qaSuiteProgressTesting.buildQaSuiteRuntimeMetrics({
-        startedAt: new Date("2026-04-22T12:00:00.000Z"),
-        finishedAt: new Date("2026-04-22T12:00:12.000Z"),
-        gatewayProcessCpuStartMs: 1_000,
-        gatewayProcessCpuEndMs: 4_000,
-        gatewayProcessRssStartBytes: 100_000_000,
-        gatewayProcessRssEndBytes: 125_000_000,
-        gatewayProcessRssSamples: [
-          {
-            label: "suite-start",
-            at: "2026-04-22T12:00:00.000Z",
-            gatewayProcessRssBytes: 100_000_000,
-          },
-          {
-            label: "scenario:canary:finish",
-            at: "2026-04-22T12:00:10.000Z",
-            gatewayProcessRssBytes: 140_000_000,
-          },
-        ],
-        gatewayHeapSnapshots: [
-          {
-            label: "suite-start",
-            at: "2026-04-22T12:00:01.000Z",
-            path: "artifacts/gateway-heap-snapshots/suite-start.heapsnapshot",
-            bytes: 12_345,
-          },
-        ],
-      }),
-    ).toEqual({
+  it.each([
+    [100_000_000, null],
+    [null, 125_000_000],
+    [null, null],
+  ])("retains available RSS evidence with endpoints %s / %s", (start, end) => {
+    const metrics = buildQaSuiteRuntimeMetrics({
+      startedAt: new Date(0),
+      finishedAt: new Date(12_000),
+      gatewayProcessCpuStartMs: null,
+      gatewayProcessCpuEndMs: null,
+      gatewayProcessRssStartBytes: start,
+      gatewayProcessRssEndBytes: end,
+      gatewayProcessRssSamples: rssSamples,
+    });
+    expect(summarize({ metrics }).metrics).toEqual({
       wallMs: 12_000,
-      gatewayProcessCpuMs: 3_000,
-      gatewayCpuCoreRatio: 0.25,
-      gatewayProcessRssStartBytes: 100_000_000,
-      gatewayProcessRssEndBytes: 125_000_000,
-      gatewayProcessRssDeltaBytes: 25_000_000,
-      gatewayProcessRssPeakBytes: 140_000_000,
-      gatewayProcessRssPeakDeltaBytes: 40_000_000,
-      gatewayProcessRssSamples: [
-        {
-          label: "suite-start",
-          at: "2026-04-22T12:00:00.000Z",
-          gatewayProcessRssBytes: 100_000_000,
-        },
-        {
-          label: "scenario:canary:finish",
-          at: "2026-04-22T12:00:10.000Z",
-          gatewayProcessRssBytes: 140_000_000,
-        },
-      ],
-      gatewayHeapSnapshots: [
-        {
-          label: "suite-start",
-          at: "2026-04-22T12:00:01.000Z",
-          path: "artifacts/gateway-heap-snapshots/suite-start.heapsnapshot",
-          bytes: 12_345,
-        },
-      ],
+      ...(start !== null ? { gatewayProcessRssStartBytes: start } : {}),
+      ...(end !== null ? { gatewayProcessRssEndBytes: end } : {}),
+      gatewayProcessRssSamples: rssSamples,
     });
   });
 
   it("arms gateway heap checkpoint env only when requested", () => {
+    const option = "--heapsnapshot-signal=SIGQUIT";
     expect(
-      qaSuiteProgressTesting.buildQaGatewayHeapCheckpointRuntimeEnvPatch({
+      buildQaGatewayHeapCheckpointRuntimeEnvPatch({
         OPENCLAW_QA_GATEWAY_HEAP_CHECKPOINTS: "0",
       }),
     ).toBeUndefined();
     expect(
-      qaSuiteProgressTesting.buildQaGatewayHeapCheckpointRuntimeEnvPatch({
+      buildQaGatewayHeapCheckpointRuntimeEnvPatch({
         OPENCLAW_QA_GATEWAY_HEAP_CHECKPOINTS: "1",
         NODE_OPTIONS: "--max-old-space-size=4096",
       }),
     ).toEqual({
-      NODE_OPTIONS: "--max-old-space-size=4096 --heapsnapshot-signal=SIGUSR2",
+      NODE_OPTIONS: `--max-old-space-size=4096 ${option}`,
     });
-    expect(
-      qaSuiteProgressTesting.mergeQaRuntimeEnvPatches(
-        { OPENAI_API_KEY: "mock" },
-        { NODE_OPTIONS: "--heapsnapshot-signal=SIGUSR2" },
-      ),
-    ).toEqual({
+    expect(mergeQaRuntimeEnvPatches({ OPENAI_API_KEY: "mock" }, { NODE_OPTIONS: option })).toEqual({
       OPENAI_API_KEY: "mock",
-      NODE_OPTIONS: "--heapsnapshot-signal=SIGUSR2",
+      NODE_OPTIONS: option,
     });
   });
 
-  it("builds a codex mock runtime env patch that stays on the QA mock provider", () => {
-    expect(
-      qaSuiteProgressTesting.buildQaRuntimeEnvPatch({
-        providerMode: "mock-openai",
-        forcedRuntime: "codex",
-        mockBaseUrl: "http://127.0.0.1:44080",
+  it("keeps caller-owned serial labs on shared workers without a launcher", () => {
+    const scenarios = [
+      makeQaSuiteTestScenario("baseline"),
+      makeQaSuiteTestScenario("message-tool-mode", {
+        gatewayConfigPatch: messageToolConfig(),
       }),
-    ).toEqual({
-      OPENCLAW_BUILD_PRIVATE_QA: "1",
-      OPENCLAW_QA_FORCE_RUNTIME: "codex",
-      OPENCLAW_CODEX_APP_SERVER_ARGS:
-        "app-server -c openai_base_url=http://127.0.0.1:44080/v1 --listen stdio://",
-      OPENAI_API_KEY: "qa-mock-openai-key",
-      CODEX_API_KEY: "qa-mock-openai-key",
-    });
+    ];
+    const lab = createTestLab();
+    const startLab = vi.fn();
+
+    const params = { scenarios, concurrency: 1, lab };
+    expect(shouldRunQaSuiteWithIsolatedScenarioWorkers(params)).toBe(false);
+    expect(shouldRunQaSuiteWithIsolatedScenarioWorkers({ ...params, startLab })).toBe(true);
   });
 
-  it("omits mock OpenAI rewiring for non-codex runtime overrides", () => {
-    expect(
-      qaSuiteProgressTesting.buildQaRuntimeEnvPatch({
-        providerMode: "mock-openai",
-        forcedRuntime: "pi",
-        mockBaseUrl: "http://127.0.0.1:44080",
-      }),
-    ).toEqual({
-      OPENCLAW_BUILD_PRIVATE_QA: "1",
-      OPENCLAW_QA_FORCE_RUNTIME: "pi",
-    });
+  it("remaps mock-openai refs only for the codex runtime", () => {
+    for (const [forcedRuntime, expected] of [
+      ["codex", "openai/gpt-5.6-luna"],
+      ["openclaw", "mock-openai/gpt-5.6-luna"],
+    ] as const) {
+      expect(
+        remapModelRefForForcedRuntime({
+          modelRef: "mock-openai/gpt-5.6-luna",
+          providerMode: "mock-openai",
+          forcedRuntime,
+        }),
+      ).toBe(expected);
+    }
+  });
+});
+
+describe("buildQaSuiteSummaryJson", () => {
+  it("rejects the removed channel-driver selection input", () => {
+    expect(() =>
+      summarize(
+        Object.assign(
+          { concurrency: 2 },
+          {
+            channelDriverSelection: { channel: "discord", driver: "crabline" },
+          },
+        ),
+      ),
+    ).toThrow("channelDriverSelection was removed");
   });
 
-  it("remaps mock-openai model refs onto the app-server OpenAI provider for codex cells only", () => {
-    expect(
-      qaSuiteProgressTesting.remapModelRefForForcedRuntime({
-        modelRef: "mock-openai/gpt-5.5",
-        providerMode: "mock-openai",
-        forcedRuntime: "codex",
-      }),
-    ).toBe("openai/gpt-5.5");
-    expect(
-      qaSuiteProgressTesting.remapModelRefForForcedRuntime({
-        modelRef: "mock-openai/gpt-5.5",
-        providerMode: "mock-openai",
-        forcedRuntime: "pi",
-      }),
-    ).toBe("mock-openai/gpt-5.5");
+  it("includes skipped scenarios in the canonical summary counts", () => {
+    const json = summarize({ scenarios: outcomes("pass", "fail", "skip", "skip") });
+
+    expect(json.counts).toEqual({ total: 4, passed: 1, failed: 1, skipped: 2 });
+  });
+});
+
+describe("Gateway heap snapshot checkpoints", () => {
+  async function createWriterFixture(outcome?: "failed") {
+    const tempRoot = await tempDirs.makeTempDir("qa-heap-checkpoint-");
+    const outputDir = path.join(tempRoot, "output");
+    const snapshotPath = path.join(tempRoot, "Heap.snapshot.heapsnapshot");
+    const gateway = {
+      tempRoot,
+      async signalProcess(signal: NodeJS.Signals) {
+        expect(signal).toBe("SIGQUIT");
+        await fs.writeFile(snapshotPath, '{"snapshot":');
+      },
+      async call() {
+        if (outcome === "failed") {
+          throw new Error("Gateway exited during snapshot serialization");
+        }
+        // Node's signal handler closes the snapshot before its JS thread can answer an RPC.
+        await fs.appendFile(snapshotPath, '{"complete":true}}');
+        return { ok: true };
+      },
+    };
+    return { gateway, outputDir, label: "after turn" };
+  }
+
+  it("copies the completed snapshot even when an unfinished prefix has stopped growing", async () => {
+    const params = await createWriterFixture();
+    const checkpoint = await captureGatewayHeapSnapshotCheckpoint(params);
+    expect(checkpoint).toBeDefined();
+    const artifact = await fs.readFile(path.join(params.outputDir, checkpoint!.path));
+    expect(JSON.parse(artifact.toString())).toEqual({ snapshot: { complete: true } });
+    expect(checkpoint!.bytes).toBe(artifact.length);
+  });
+
+  it("does not publish a snapshot after the Gateway exits", async () => {
+    const params = await createWriterFixture("failed");
+    await expect(captureGatewayHeapSnapshotCheckpoint(params)).rejects.toThrow("Gateway exited");
+    await expect(fs.access(params.outputDir)).rejects.toMatchObject({ code: "ENOENT" });
   });
 });

@@ -1,4 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { setImmediate as waitForNextTask, setTimeout as waitMs } from "node:timers/promises";
+import { MAX_TIMER_TIMEOUT_MS } from "openclaw/plugin-sdk/number-runtime";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getActiveWebListener } from "./active-listener.js";
 import { startWebLoginWithQr, waitForWebLogin } from "./login-qr.js";
 import { renderQrPngDataUrl } from "./qr-image.js";
 import {
@@ -12,52 +15,125 @@ import {
 
 vi.mock("./session.js", async () => {
   const actual = await vi.importActual<typeof import("./session.js")>("./session.js");
-  const createWaSocket = vi.fn();
-  const waitForWaConnection = vi.fn();
   const formatError = vi.fn((err: unknown) => `formatted:${String(err)}`);
-  const getStatusCode = vi.fn(
-    (err: unknown) =>
-      (err as { output?: { statusCode?: number } })?.output?.statusCode ??
-      (err as { status?: number })?.status ??
-      (err as { error?: { output?: { statusCode?: number } } })?.error?.output?.statusCode,
-  );
-  const readWebAuthExistsForDecision = vi.fn(async () => ({
-    outcome: "stable" as const,
-    exists: false,
-  }));
-  const readWebSelfId = vi.fn(() => ({ e164: null, jid: null, lid: null }));
-  const logoutWeb = vi.fn(async () => true);
   return {
     ...actual,
-    createWaSocket,
-    waitForWaConnection,
+    createWaSocket: vi.fn(),
+    waitForWaConnection: vi.fn(),
     formatError,
-    getStatusCode,
-    readWebAuthExistsForDecision,
-    readWebSelfId,
-    logoutWeb,
+    readWebAuthExistsForDecision: vi.fn(async () => ({
+      outcome: "stable" as const,
+      exists: false,
+    })),
+    readWebSelfId: vi.fn(() => ({ e164: null, jid: null, lid: null })),
+    logoutWeb: vi.fn(async () => true),
   };
 });
 
+vi.mock("./active-listener.js", () => ({
+  getActiveWebListener: vi.fn(() => null),
+}));
+
 vi.mock("./qr-image.js", () => ({
-  renderQrPngBase64: vi.fn(async () => "base64"),
   renderQrPngDataUrl: vi.fn(async (input: string) => `data:image/png;base64,encoded:${input}`),
 }));
 
 const createWaSocketMock = vi.mocked(createWaSocket);
+const getActiveWebListenerMock = vi.mocked(getActiveWebListener);
 const readWebAuthExistsForDecisionMock = vi.mocked(readWebAuthExistsForDecision);
 const readWebSelfIdMock = vi.mocked(readWebSelfId);
 const waitForWaConnectionMock = vi.mocked(waitForWaConnection);
 const logoutWebMock = vi.mocked(logoutWeb);
 const renderQrPngDataUrlMock = vi.mocked(renderQrPngDataUrl);
+const linkedResult = { connected: true, message: "✅ Linked! WhatsApp is ready." };
+const noActiveResult = { connected: false, message: "No active WhatsApp login in progress." };
+const refreshedQrMessage = "QR refreshed. Scan the latest code in WhatsApp → Linked Devices.";
+const cleanupFailureMessage =
+  "WhatsApp login failed: existing auth could not be cleared. Remove or fix the configured WhatsApp auth directory, then retry login.";
+
+function revocableAuthority() {
+  let active = true;
+  return {
+    revoke: () => {
+      active = false;
+    },
+    check: vi.fn(async () => {
+      if (!active) {
+        throw new Error("plugin tool host authority is no longer active");
+      }
+    }),
+  };
+}
+
+const encodedQr = (qr: string) => `data:image/png;base64,encoded:${qr}`;
+
+function qrSocket(qr?: string, next?: { qr: string; delayMs: number }): typeof createWaSocket {
+  return async (_printQr, _verbose, opts) => {
+    const sock = { ws: { close: vi.fn() } };
+    if (qr) {
+      setImmediate(() => opts?.onQr?.(qr));
+    }
+    if (next) {
+      setTimeout(() => opts?.onQr?.(next.qr), next.delayMs);
+    }
+    return sock as never;
+  };
+}
+
+function queueQrSocket(qr?: string, next?: { qr: string; delayMs: number }) {
+  createWaSocketMock.mockImplementationOnce(qrSocket(qr, next));
+}
+
+function startQr(accountId?: string, options: Parameters<typeof startWebLoginWithQr>[0] = {}) {
+  return startWebLoginWithQr({ timeoutMs: 5000, accountId, ...options });
+}
+
+function waitForQr(qrDataUrl: string | undefined, accountId?: string, timeoutMs = 5000) {
+  return waitForWebLogin({ timeoutMs, currentQrDataUrl: qrDataUrl, accountId });
+}
+
+function expectScanQrResult(result: unknown, qr = "qr-data") {
+  expect(result).toEqual({
+    qrDataUrl: encodedQr(qr),
+    message: "Scan this QR in WhatsApp → Linked Devices.",
+  });
+}
+
+async function scanQr(accountId?: string, options?: Parameters<typeof startQr>[1]) {
+  const result = await startQr(accountId, options);
+  expectScanQrResult(result);
+  return result;
+}
+
+function scanPendingQr(accountId: string, options?: Parameters<typeof startQr>[1]) {
+  waitForWaConnectionMock.mockImplementation(waitForever);
+  return scanQr(accountId, options);
+}
+
+function expectQrRefreshResult(result: unknown, qr: string) {
+  expect(result).toEqual({
+    connected: false,
+    message: refreshedQrMessage,
+    qrDataUrl: encodedQr(qr),
+  });
+}
+
+function expectLoginFailure(result: Promise<unknown>, message: string, waiting = false) {
+  return expect(result).resolves.toEqual(waiting ? { connected: false, message } : { message });
+}
+
+function authExists(...values: boolean[]) {
+  for (const exists of values) {
+    readWebAuthExistsForDecisionMock.mockResolvedValueOnce({ outcome: "stable", exists });
+  }
+  return readWebAuthExistsForDecisionMock;
+}
+
+const waitForever = () => new Promise<never>(() => {});
 
 async function flushTasks() {
   await Promise.resolve();
   await Promise.resolve();
-}
-
-async function waitMs(ms: number) {
-  await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function waitForQrRenderCallCount(count: number) {
@@ -69,31 +145,19 @@ async function waitForQrRenderCallCount(count: number) {
 }
 
 describe("login-qr", () => {
-  const rotatingAccountId = "rotating-qr";
-  const concurrentAccountId = "concurrent-qr";
+  let accountId: string;
+  let nextAccountId = 0;
 
   beforeEach(() => {
+    accountId = `login-qr-${nextAccountId++}`;
     vi.clearAllMocks();
-    createWaSocketMock
-      .mockReset()
-      .mockImplementation(
-        async (
-          _printQr: boolean,
-          _verbose: boolean,
-          opts?: { authDir?: string; onQr?: (qr: string) => void },
-        ) => {
-          const sock = { ws: { close: vi.fn() } };
-          if (opts?.onQr) {
-            setImmediate(() => opts.onQr?.("qr-data"));
-          }
-          return sock as never;
-        },
-      );
+    createWaSocketMock.mockReset().mockImplementation(qrSocket("qr-data"));
     waitForWaConnectionMock.mockReset();
     readWebAuthExistsForDecisionMock.mockReset().mockResolvedValue({
       outcome: "stable",
       exists: false,
     });
+    getActiveWebListenerMock.mockReset().mockReturnValue(null);
     readWebSelfIdMock.mockReset().mockReturnValue({ e164: null, jid: null, lid: null });
     logoutWebMock.mockReset().mockResolvedValue(true);
     renderQrPngDataUrlMock
@@ -101,254 +165,408 @@ describe("login-qr", () => {
       .mockImplementation(async (input) => `data:image/png;base64,encoded:${input}`);
   });
 
-  it("restarts login once on status 515 and completes", async () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each([
+    [408, false],
+    [401, false],
+    [401, true],
+  ] as const)("replaces a status %s connection after QR issued: %s", async (statusCode, issued) => {
+    const beforeCredentialPersistence = vi.fn(async () => {});
+    queueQrSocket(issued ? "qr-data" : undefined);
+    queueQrSocket("replacement-qr");
     waitForWaConnectionMock
-      // Baileys v7 wraps the error: { error: BoomError(515) }
-      .mockRejectedValueOnce({ error: { output: { statusCode: 515 } } })
-      .mockResolvedValueOnce(undefined);
-
-    const start = await startWebLoginWithQr({
-      timeoutMs: 5000,
-      accountId: rotatingAccountId,
-    });
-    expect(start.qrDataUrl).toBe("data:image/png;base64,encoded:qr-data");
-
-    const resultPromise = waitForWebLogin({
-      timeoutMs: 5000,
-      currentQrDataUrl: start.qrDataUrl,
-      accountId: rotatingAccountId,
-    });
-    await flushTasks();
-    await flushTasks();
-
+      .mockRejectedValueOnce({ output: { statusCode } })
+      .mockImplementation(waitForever);
+    if (!issued && statusCode === 401) {
+      authExists(true);
+    }
+    const start = await startQr(accountId, { beforeCredentialPersistence });
+    if (issued) {
+      expectScanQrResult(start);
+      expectQrRefreshResult(await waitForQr(start.qrDataUrl, accountId), "replacement-qr");
+    } else {
+      expectScanQrResult(start, "replacement-qr");
+    }
     expect(createWaSocketMock).toHaveBeenCalledTimes(2);
-    const result = await resultPromise;
+    if (statusCode === 401) {
+      expect(logoutWebMock).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          authDir: expect.stringContaining(accountId),
+          isLegacyAuthDir: false,
+          runtime: expect.anything(),
+          beforeCredentialPersistence: expect.any(Function),
+        }),
+      );
+    }
+  });
 
-    expect(result.connected).toBe(true);
-    expect(createWaSocketMock).toHaveBeenCalledTimes(2);
+  it("reports the QR deadline without an unhandled rejection during socket startup", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const socketReleased = Promise.withResolvers<void>();
+    const socketStarting = Promise.withResolvers<void>();
+    const close = vi.fn();
+    createWaSocketMock.mockImplementationOnce(async () => {
+      socketStarting.resolve();
+      await socketReleased.promise;
+      return { ws: { close } } as never;
+    });
+    waitForWaConnectionMock.mockImplementation(waitForever);
+    const unhandledRejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => unhandledRejections.push(reason);
+    process.on("unhandledRejection", onUnhandledRejection);
+    const resultPromise = startQr("qr-timeout-during-socket-startup");
+    try {
+      await socketStarting.promise;
+      await vi.advanceTimersByTimeAsync(5000);
+      await waitForNextTask();
+      socketReleased.resolve();
+
+      await expectLoginFailure(
+        resultPromise,
+        "Failed to get QR: Error: Timed out waiting for WhatsApp QR",
+      );
+      expect(close).toHaveBeenCalledOnce();
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandledRejection);
+      socketReleased.resolve();
+      await resultPromise;
+    }
+  });
+
+  it("clears saved auth for an explicit fresh QR relink", async () => {
+    const beforeCredentialPersistence = vi.fn(async () => {});
+    getActiveWebListenerMock.mockReturnValue({} as never);
+    authExists(true);
+
+    await scanPendingQr(accountId, { force: true, beforeCredentialPersistence });
+    expect(logoutWebMock).toHaveBeenCalledWith({
+      authDir: expect.stringContaining(accountId),
+      isLegacyAuthDir: false,
+      runtime: expect.anything(),
+      beforeCredentialPersistence: expect.any(Function),
+    });
+    expect(createWaSocketMock).toHaveBeenCalledWith(
+      false,
+      false,
+      expect.objectContaining({ beforeCredentialPersistence: expect.any(Function) }),
+    );
+  });
+
+  it("transfers credential writes to the exact active login instance", async () => {
+    const authority = revocableAuthority();
+    let accountCurrent = true;
+    const assertCredentialPersistenceCurrent = () => {
+      if (!accountCurrent) {
+        throw new Error("account changed");
+      }
+    };
+    const beforeCredentialPersistence = authority.check;
+    await scanPendingQr(accountId, {
+      beforeCredentialPersistence,
+      assertCredentialPersistenceCurrent,
+    });
+    const operationGuard = createWaSocketMock.mock.calls[0]?.[2]?.beforeCredentialPersistence;
+    expect(operationGuard).toEqual(expect.any(Function));
+    expect(operationGuard).not.toBe(beforeCredentialPersistence);
+
+    authority.revoke();
+    await expect(operationGuard?.()).resolves.toBeUndefined();
+
+    accountCurrent = false;
+    await expect(operationGuard?.()).rejects.toThrow("account changed");
+    accountCurrent = true;
+
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now() + 3 * 60_000 + 1);
+    await expectLoginFailure(
+      waitForWebLogin({ timeoutMs: 1000, accountId }),
+      "The login QR expired. Ask me to generate a new one.",
+      true,
+    );
+    await expect(operationGuard?.()).rejects.toThrow("WhatsApp login is no longer active");
+  });
+
+  it.each(["unguarded", "stale", "current"])(
+    "handles a %s cached QR account binding",
+    async (binding) => {
+      let current = true;
+      const assertCurrent = () => {
+        if (!current) {
+          throw new Error("account changed");
+        }
+      };
+      waitForWaConnectionMock.mockImplementation(waitForever);
+      const first = await startWebLoginWithQr({
+        accountId,
+        ...(binding === "unguarded" ? {} : { assertCredentialPersistenceCurrent: assertCurrent }),
+      });
+      expectScanQrResult(first);
+      current = binding === "current";
+      const next = await startWebLoginWithQr({
+        accountId,
+        assertCredentialPersistenceCurrent: () => {},
+      });
+      expect(next.qrDataUrl).toBe(first.qrDataUrl);
+      expect(createWaSocketMock).toHaveBeenCalledTimes(binding === "current" ? 1 : 2);
+    },
+  );
+
+  it("revalidates authority after auth inspection and before forced credential cleanup", async () => {
+    const authState = Promise.withResolvers<{ outcome: "stable"; exists: true }>();
+    const authority = revocableAuthority();
+    const beforeCredentialPersistence = authority.check;
+    readWebAuthExistsForDecisionMock.mockReturnValueOnce(authState.promise);
+    logoutWebMock.mockImplementationOnce(async (options) => {
+      await options.beforeCredentialPersistence?.();
+      return true;
+    });
+
+    const resultPromise = startQr(accountId, { force: true, beforeCredentialPersistence });
+    await vi.waitFor(() => expect(readWebAuthExistsForDecisionMock).toHaveBeenCalledOnce());
+    authority.revoke();
+    authState.resolve({ outcome: "stable", exists: true });
+
+    await expectLoginFailure(
+      resultPromise,
+      "WhatsApp login failed: formatted:Error: plugin tool host authority is no longer active",
+    );
+    expect(beforeCredentialPersistence).toHaveBeenCalledOnce();
+    expect(createWaSocketMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects ownership transfer when bootstrap authority closes during socket creation", async () => {
+    const socketReleased = Promise.withResolvers<void>();
+    const socketStarting = Promise.withResolvers<void>();
+    createWaSocketMock.mockImplementationOnce(async (_printQr, _verbose, options) => {
+      await options?.beforeCredentialPersistence?.();
+      socketStarting.resolve();
+      await socketReleased.promise;
+      return { ws: { close: vi.fn() } } as never;
+    });
+    const authority = revocableAuthority();
+    const beforeCredentialPersistence = authority.check;
+
+    const resultPromise = startQr("revoked-before-transfer", { beforeCredentialPersistence });
+    await socketStarting.promise;
+    authority.revoke();
+    socketReleased.resolve();
+
+    await expectLoginFailure(
+      resultPromise,
+      "Failed to start WhatsApp login: Error: plugin tool host authority is no longer active",
+    );
+    expect(beforeCredentialPersistence).toHaveBeenCalledTimes(2);
+    await expect(
+      waitForWebLogin({ timeoutMs: 1000, accountId: "revoked-before-transfer" }),
+    ).resolves.toEqual(noActiveResult);
+  });
+
+  it.each([
+    [false, false],
+    [true, false],
+    [true, new Error("cleanup failed")],
+  ] as const)("reports cleanup failure after QR issued: %s (%s)", async (issued, cleanup) => {
+    if (!issued) {
+      queueQrSocket();
+    }
+    waitForWaConnectionMock.mockRejectedValueOnce({ output: { statusCode: 401 } });
+    authExists(!issued, true);
+    if (cleanup instanceof Error) {
+      logoutWebMock.mockRejectedValueOnce(cleanup);
+    } else {
+      logoutWebMock.mockResolvedValueOnce(cleanup);
+    }
+    const start = issued ? await scanQr(accountId) : await startQr(accountId);
+    await expectLoginFailure(
+      issued ? waitForQr(start.qrDataUrl, accountId) : Promise.resolve(start),
+      cleanup instanceof Error ? "WhatsApp login failed: cleanup failed" : cleanupFailureMessage,
+      issued,
+    );
+    expect(createWaSocketMock).toHaveBeenCalledOnce();
+  });
+
+  it("uses the linked shortcut after successful QR relink starts a listener", async () => {
+    const login = Promise.withResolvers<void>();
+    waitForWaConnectionMock.mockReturnValueOnce(login.promise);
+    authExists(false, true, true);
+    readWebSelfIdMock.mockReturnValue({ e164: "+15551234567", jid: null, lid: null });
+
+    const start = await scanQr(accountId);
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const waiting = waitForQr(start.qrDataUrl, accountId);
+    await waitForNextTask();
+    expect(vi.getTimerCount()).toBe(1);
+    login.resolve();
+    await expect(waiting).resolves.toEqual(linkedResult);
+    expect(vi.getTimerCount()).toBe(0);
+
+    logoutWebMock.mockClear();
+    getActiveWebListenerMock.mockReturnValue({} as never);
+    await expect(startQr(accountId)).resolves.toEqual({
+      message: "WhatsApp is already linked (+15551234567). Say “relink” if you want a fresh QR.",
+    });
+    expect(createWaSocketMock).toHaveBeenCalledOnce();
     expect(logoutWebMock).not.toHaveBeenCalled();
   });
 
-  it("clears auth and reports a relink message when WhatsApp is logged out", async () => {
-    waitForWaConnectionMock.mockRejectedValueOnce({
-      output: { statusCode: 401 },
-    });
+  it("caps oversized wait timeouts to a timer-safe delay", async () => {
+    const start = await scanPendingQr(accountId);
 
-    const start = await startWebLoginWithQr({ timeoutMs: 5000 });
-    expect(start.qrDataUrl).toBe("data:image/png;base64,encoded:qr-data");
+    vi.useFakeTimers();
+    const resultPromise = waitForQr(start.qrDataUrl, accountId, Number.MAX_SAFE_INTEGER);
 
-    const result = await waitForWebLogin({
-      timeoutMs: 5000,
-      currentQrDataUrl: start.qrDataUrl,
-    });
-
-    expect(result).toEqual({
+    await vi.advanceTimersByTimeAsync(MAX_TIMER_TIMEOUT_MS);
+    await expect(resultPromise).resolves.toEqual({
       connected: false,
-      message:
-        "WhatsApp reported the session is logged out. Cleared cached web session; please scan a new QR.",
+      message: "Still waiting for the QR scan. Let me know when you’ve scanned it.",
     });
-    expect(logoutWebMock).toHaveBeenCalledOnce();
   });
 
-  it("turns unexpected login cleanup failures into a normal login error", async () => {
-    waitForWaConnectionMock.mockRejectedValueOnce({
-      output: { statusCode: 401 },
-    });
-    logoutWebMock.mockRejectedValueOnce(new Error("cleanup failed"));
+  it("keeps the QR wait deadline monotonic when the wall clock is rewound", async () => {
+    await scanPendingQr(accountId);
+    const onQr = createWaSocketMock.mock.calls[0]?.[2]?.onQr;
 
-    const start = await startWebLoginWithQr({ timeoutMs: 5000 });
-    expect(start.qrDataUrl).toBe("data:image/png;base64,encoded:qr-data");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
 
-    const result = await waitForWebLogin({
-      timeoutMs: 5000,
-      currentQrDataUrl: start.qrDataUrl,
-    });
+    const settled = vi.fn();
+    const waiting = waitForWebLogin({ timeoutMs: 2000, accountId }).then(settled);
+    await flushTasks();
 
-    expect(result).toEqual({
-      connected: false,
-      message: "WhatsApp login failed: cleanup failed",
-    });
+    vi.setSystemTime(Date.now() - 60_000);
+    onQr?.("qr-data-2");
+
+    try {
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(settled).toHaveBeenCalledWith({
+        connected: false,
+        message: "Still waiting for the QR scan. Let me know when you’ve scanned it.",
+      });
+    } finally {
+      await vi.advanceTimersByTimeAsync(60_000);
+      await waiting;
+    }
   });
 
   it("returns an unstable-auth result when creds flush does not settle", async () => {
     readWebAuthExistsForDecisionMock.mockResolvedValueOnce({ outcome: "unstable" });
 
-    const result = await startWebLoginWithQr({ timeoutMs: 5000 });
-
-    expect(result).toEqual({
+    await expect(startQr()).resolves.toEqual({
       code: WHATSAPP_AUTH_UNSTABLE_CODE,
       message: "WhatsApp auth state is still stabilizing. Retry login in a moment.",
     });
     expect(createWaSocketMock).not.toHaveBeenCalled();
   });
 
-  it("reports a recovered linked session when socket bootstrap restores auth without a QR", async () => {
-    createWaSocketMock.mockImplementationOnce(
-      async (
-        _printQr: boolean,
-        _verbose: boolean,
-        _opts?: { authDir?: string; onQr?: (qr: string) => void },
-      ) =>
-        ({
-          ws: { close: vi.fn() },
-        }) as never,
-    );
+  it("reports a recovered linked session when saved auth has no active listener", async () => {
+    queueQrSocket();
     waitForWaConnectionMock.mockResolvedValueOnce(undefined);
     readWebSelfIdMock.mockReturnValueOnce({ e164: "+5511977000000", jid: null, lid: null });
+    readWebAuthExistsForDecisionMock.mockResolvedValue({ outcome: "stable", exists: true });
 
-    const result = await startWebLoginWithQr({ timeoutMs: 5000 });
+    const result = await startQr();
 
     expect(result).toEqual({
       connected: true,
       message: "WhatsApp recovered the existing linked session (+5511977000000).",
     });
     expect(createWaSocketMock).toHaveBeenCalledOnce();
-    await expect(waitForWebLogin({ timeoutMs: 1000 })).resolves.toEqual({
-      connected: false,
-      message: "No active WhatsApp login in progress.",
-    });
-  });
-
-  it("surfaces the latest QR after the socket rotates it", async () => {
-    createWaSocketMock.mockImplementationOnce(
-      async (
-        _printQr: boolean,
-        _verbose: boolean,
-        opts?: { authDir?: string; onQr?: (qr: string) => void },
-      ) => {
-        const sock = { ws: { close: vi.fn() } };
-        setImmediate(() => opts?.onQr?.("qr-data"));
-        setTimeout(() => opts?.onQr?.("qr-data-2"), 100);
-        return sock as never;
-      },
-    );
-    waitForWaConnectionMock.mockImplementation(() => new Promise(() => {}));
-
-    const start = await startWebLoginWithQr({ timeoutMs: 5000 });
-    expect(start.qrDataUrl).toBe("data:image/png;base64,encoded:qr-data");
-
-    const resultPromise = waitForWebLogin({
-      timeoutMs: 5000,
-      currentQrDataUrl: start.qrDataUrl,
-    });
-    await flushTasks();
-    await waitMs(140);
-    await flushTasks();
-
-    await expect(resultPromise).resolves.toEqual({
-      connected: false,
-      message: "QR refreshed. Scan the latest code in WhatsApp → Linked Devices.",
-      qrDataUrl: "data:image/png;base64,encoded:qr-data-2",
-    });
+    await expect(waitForWebLogin({ timeoutMs: 1000 })).resolves.toEqual(noActiveResult);
   });
 
   it("does not short-circuit on an existing QR when the waiter has no current QR image", async () => {
-    const accountId = "wait-without-current-qr";
     waitForWaConnectionMock.mockImplementationOnce(
-      () => new Promise((resolve) => setTimeout(() => resolve(undefined), 20)),
+      () =>
+        new Promise((resolve) => {
+          setTimeout(() => resolve(undefined), 20);
+        }),
     );
+    authExists(false).mockResolvedValue({ outcome: "stable", exists: true });
 
-    const start = await startWebLoginWithQr({
-      timeoutMs: 5000,
-      accountId,
-    });
-    expect(start.qrDataUrl).toBe("data:image/png;base64,encoded:qr-data");
-
-    await expect(
-      waitForWebLogin({
-        timeoutMs: 5000,
-        accountId,
-      }),
-    ).resolves.toEqual({
-      connected: true,
-      message: "✅ Linked! WhatsApp is ready.",
-    });
+    await scanQr(accountId);
+    await expect(waitForWebLogin({ timeoutMs: 5000, accountId })).resolves.toEqual(linkedResult);
   });
 
   it("returns a terminal login result before a stale QR refresh", async () => {
-    const accountId = "connected-before-refresh";
-    let resolveLogin: () => void = () => {
-      throw new Error("Expected login wait to be pending");
-    };
-    createWaSocketMock.mockImplementationOnce(
-      async (
-        _printQr: boolean,
-        _verbose: boolean,
-        opts?: { authDir?: string; onQr?: (qr: string) => void },
-      ) => {
-        const sock = { ws: { close: vi.fn() } };
-        setImmediate(() => opts?.onQr?.("qr-data"));
-        setTimeout(() => opts?.onQr?.("qr-data-2"), 20);
-        return sock as never;
-      },
-    );
-    waitForWaConnectionMock.mockImplementationOnce(
-      () =>
-        new Promise<void>((resolve) => {
-          resolveLogin = resolve;
-        }),
-    );
+    const login = Promise.withResolvers<void>();
+    queueQrSocket("qr-data", { qr: "qr-data-2", delayMs: 20 });
+    waitForWaConnectionMock.mockReturnValueOnce(login.promise);
+    authExists(false).mockResolvedValue({ outcome: "stable", exists: true });
 
-    const start = await startWebLoginWithQr({
-      timeoutMs: 5000,
-      accountId,
-    });
-    expect(start.qrDataUrl).toBe("data:image/png;base64,encoded:qr-data");
+    const start = await scanQr(accountId);
 
-    await waitMs(50);
-    await flushTasks();
-    resolveLogin();
-    await flushTasks();
+    await waitForQrRenderCallCount(2);
+    login.resolve();
+    await vi.waitFor(() => expect(readWebAuthExistsForDecisionMock).toHaveBeenCalledTimes(2));
+    await waitForNextTask();
 
-    await expect(
-      waitForWebLogin({
-        timeoutMs: 5000,
-        currentQrDataUrl: start.qrDataUrl,
-        accountId,
-      }),
-    ).resolves.toEqual({
-      connected: true,
-      message: "✅ Linked! WhatsApp is ready.",
-    });
+    await expect(waitForQr(start.qrDataUrl, accountId)).resolves.toEqual(linkedResult);
   });
 
+  it.each(["connected", "failed"] as const)(
+    "starts a fresh login after the previous login %s before wait consumes it",
+    async (outcome) => {
+      const firstConnection = Promise.withResolvers<void>();
+      const replacementConnection = Promise.withResolvers<void>();
+      const persistedAuthCheck = Promise.withResolvers<void>();
+      queueQrSocket("first-qr");
+      waitForWaConnectionMock
+        .mockReturnValueOnce(firstConnection.promise)
+        .mockReturnValueOnce(replacementConnection.promise);
+      authExists(false);
+      if (outcome === "connected") {
+        readWebAuthExistsForDecisionMock.mockImplementationOnce(async () => {
+          persistedAuthCheck.resolve();
+          return { outcome: "stable", exists: true };
+        });
+      }
+
+      const first = await startQr(accountId);
+      expectScanQrResult(first, "first-qr");
+
+      if (outcome === "connected") {
+        firstConnection.resolve();
+        await persistedAuthCheck.promise;
+      } else {
+        firstConnection.reject(new Error("WhatsApp connection failed"));
+      }
+      await flushTasks();
+      await waitForNextTask();
+
+      readWebAuthExistsForDecisionMock.mockResolvedValue({ outcome: "stable", exists: true });
+      queueQrSocket("replacement-qr");
+      const replacement = await startQr(accountId);
+
+      expectScanQrResult(replacement, "replacement-qr");
+      expect(createWaSocketMock).toHaveBeenCalledTimes(2);
+
+      const waitForReplacement = waitForQr(replacement.qrDataUrl, accountId);
+      replacementConnection.resolve();
+      await expect(waitForReplacement).resolves.toEqual(linkedResult);
+    },
+  );
+
   it("returns a terminal result when an older replaced waiter resolves without state", async () => {
-    const accountId = "replaced-login-waiter";
-    let resolveFirstConnection: () => void = () => {
-      throw new Error("Expected first login wait to be pending");
-    };
+    const firstConnection = Promise.withResolvers<void>();
     waitForWaConnectionMock
-      .mockImplementationOnce(
-        () =>
-          new Promise<void>((resolve) => {
-            resolveFirstConnection = resolve;
-          }),
-      )
-      .mockImplementation(() => new Promise(() => {}));
+      .mockReturnValueOnce(firstConnection.promise)
+      .mockImplementation(waitForever);
 
-    const start = await startWebLoginWithQr({
-      timeoutMs: 5000,
-      accountId,
-    });
-    expect(start.qrDataUrl).toBe("data:image/png;base64,encoded:qr-data");
+    const start = await scanQr(accountId);
 
-    const waiter = waitForWebLogin({
-      timeoutMs: 1000,
-      currentQrDataUrl: start.qrDataUrl,
-      accountId,
-    });
+    const waiter = waitForQr(start.qrDataUrl, accountId, 1000);
     await flushTasks();
 
     const now = Date.now();
     const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(now + 3 * 60_000 + 1000);
     try {
-      const replacement = await startWebLoginWithQr({
-        timeoutMs: 5000,
-        accountId,
-      });
-      expect(replacement.qrDataUrl).toBe("data:image/png;base64,encoded:qr-data");
+      await scanQr(accountId);
 
-      resolveFirstConnection();
+      firstConnection.resolve();
 
       await expect(waiter).resolves.toEqual({
         connected: false,
@@ -359,125 +577,63 @@ describe("login-qr", () => {
     }
   });
 
-  it("keeps an active login reusable while a rotated QR image renders", async () => {
-    const accountId = "reuse-during-qr-render";
-    let onQr: (qr: string) => void = () => {
-      throw new Error("Expected QR callback to be registered");
-    };
-    createWaSocketMock.mockImplementation(
-      async (
-        _printQr: boolean,
-        _verbose: boolean,
-        opts?: { authDir?: string; onQr?: (qr: string) => void },
-      ) => {
-        const sock = { ws: { close: vi.fn() } };
-        onQr = (qr) => opts?.onQr?.(qr);
-        setImmediate(() => onQr("qr-data"));
-        return sock as never;
-      },
-    );
-    waitForWaConnectionMock.mockImplementation(() => new Promise(() => {}));
-    renderQrPngDataUrlMock.mockImplementation((qr) =>
-      qr === "qr-data-2"
-        ? new Promise<string>(() => {})
-        : Promise.resolve(`data:image/png;base64,encoded:${qr}`),
-    );
-
-    const start = await startWebLoginWithQr({
-      timeoutMs: 5000,
-      accountId,
-    });
-    expect(start.qrDataUrl).toBe("data:image/png;base64,encoded:qr-data");
-
-    onQr("qr-data-2");
-    await flushTasks();
-
-    const reused = await startWebLoginWithQr({
-      timeoutMs: 5000,
-      accountId,
-    });
-
-    expect(createWaSocketMock).toHaveBeenCalledTimes(1);
-    expect(reused).toEqual({
-      qrDataUrl: "data:image/png;base64,encoded:qr-data",
-      message: "QR already active. Scan it in WhatsApp → Linked Devices.",
-    });
-  });
+  it.each([false, true])(
+    "reuses the current QR during a pending render (rotates again: %s)",
+    async (rotateAgain) => {
+      const start = await scanPendingQr(accountId);
+      const onQr = createWaSocketMock.mock.calls[0]?.[2]?.onQr;
+      const olderRender = Promise.withResolvers<string>();
+      renderQrPngDataUrlMock.mockImplementationOnce(() => olderRender.promise);
+      if (rotateAgain) {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      }
+      const waiting = rotateAgain ? waitForQr(start.qrDataUrl, accountId, 1000) : undefined;
+      onQr?.("qr-data-2");
+      if (rotateAgain) {
+        onQr?.("qr-data-3");
+        await vi.advanceTimersByTimeAsync(1000);
+        expectQrRefreshResult(await waiting, "qr-data-3");
+        olderRender.resolve(encodedQr("qr-data-2"));
+      }
+      await flushTasks();
+      expect(await startQr(accountId)).toEqual({
+        qrDataUrl: encodedQr(rotateAgain ? "qr-data-3" : "qr-data"),
+        message: "QR already active. Scan it in WhatsApp → Linked Devices.",
+      });
+      expect(createWaSocketMock).toHaveBeenCalledOnce();
+      expect(renderQrPngDataUrlMock.mock.calls.map(([qr]) => qr)).toEqual(
+        rotateAgain ? ["qr-data", "qr-data-2", "qr-data-3"] : ["qr-data", "qr-data-2"],
+      );
+    },
+  );
 
   it("deduplicates initial QR rendering while the start path awaits the same image", async () => {
-    const accountId = "single-flight-qr";
-    let resolveRender: (value: string) => void = () => {
-      throw new Error("Expected QR render promise to be pending");
-    };
-    renderQrPngDataUrlMock.mockImplementationOnce(
-      () =>
-        new Promise<string>((resolve) => {
-          resolveRender = resolve;
-        }),
-    );
-    waitForWaConnectionMock.mockImplementation(() => new Promise(() => {}));
+    const render = Promise.withResolvers<string>();
+    renderQrPngDataUrlMock.mockReturnValueOnce(render.promise);
+    waitForWaConnectionMock.mockImplementation(waitForever);
 
-    const resultPromise = startWebLoginWithQr({
-      timeoutMs: 5000,
-      accountId,
-    });
+    const resultPromise = startQr(accountId);
     await waitForQrRenderCallCount(1);
 
     expect(renderQrPngDataUrlMock).toHaveBeenCalledTimes(1);
 
-    resolveRender("data:image/png;base64,encoded:qr-data");
-    await expect(resultPromise).resolves.toEqual({
-      qrDataUrl: "data:image/png;base64,encoded:qr-data",
-      message: "Scan this QR in WhatsApp → Linked Devices.",
-    });
+    render.resolve(encodedQr("qr-data"));
+    expectScanQrResult(await resultPromise);
     expect(renderQrPngDataUrlMock).toHaveBeenCalledTimes(1);
   });
 
   it("returns the same rotated QR to concurrent waiters that share the same current image", async () => {
-    createWaSocketMock.mockImplementationOnce(
-      async (
-        _printQr: boolean,
-        _verbose: boolean,
-        opts?: { authDir?: string; onQr?: (qr: string) => void },
-      ) => {
-        const sock = { ws: { close: vi.fn() } };
-        setImmediate(() => opts?.onQr?.("qr-data"));
-        setTimeout(() => opts?.onQr?.("qr-data-2"), 100);
-        return sock as never;
-      },
-    );
-    waitForWaConnectionMock.mockImplementation(() => new Promise(() => {}));
+    queueQrSocket("qr-data", { qr: "qr-data-2", delayMs: 100 });
+    const start = await scanPendingQr(accountId);
 
-    const start = await startWebLoginWithQr({
-      timeoutMs: 5000,
-      accountId: concurrentAccountId,
-    });
-    expect(start.qrDataUrl).toBe("data:image/png;base64,encoded:qr-data");
-
-    const waiterA = waitForWebLogin({
-      timeoutMs: 5000,
-      currentQrDataUrl: start.qrDataUrl,
-      accountId: concurrentAccountId,
-    });
-    const waiterB = waitForWebLogin({
-      timeoutMs: 5000,
-      currentQrDataUrl: start.qrDataUrl,
-      accountId: concurrentAccountId,
-    });
+    const waiterA = waitForQr(start.qrDataUrl, accountId);
+    const waiterB = waitForQr(start.qrDataUrl, accountId);
 
     await flushTasks();
     await waitMs(140);
     await flushTasks();
 
-    await expect(waiterA).resolves.toEqual({
-      connected: false,
-      message: "QR refreshed. Scan the latest code in WhatsApp → Linked Devices.",
-      qrDataUrl: "data:image/png;base64,encoded:qr-data-2",
-    });
-    await expect(waiterB).resolves.toEqual({
-      connected: false,
-      message: "QR refreshed. Scan the latest code in WhatsApp → Linked Devices.",
-      qrDataUrl: "data:image/png;base64,encoded:qr-data-2",
-    });
+    expectQrRefreshResult(await waiterA, "qr-data-2");
+    expectQrRefreshResult(await waiterB, "qr-data-2");
   });
 });

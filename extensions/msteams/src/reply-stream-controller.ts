@@ -1,298 +1,447 @@
 import {
-  createLiveMessageState,
-  createPreviewMessageReceipt,
-  defineFinalizableLivePreviewAdapter,
-  deliverWithFinalizableLivePreviewAdapter,
-  markLiveMessageFinalized,
-  type LiveMessageState,
-} from "openclaw/plugin-sdk/channel-message";
-import {
-  createChannelProgressDraftGate,
-  type ChannelProgressDraftLine,
-  formatChannelProgressDraftText,
-  isChannelProgressDraftWorkToolName,
-  mergeChannelProgressDraftLine,
-  normalizeChannelProgressDraftLineIdentity,
+  createChannelProgressDraftCompositor,
   resolveChannelPreviewStreamMode,
-  resolveChannelProgressDraftMaxLines,
-  resolveChannelProgressDraftLabel,
-  resolveChannelStreamingPreviewToolProgress,
-} from "openclaw/plugin-sdk/channel-streaming";
+} from "openclaw/plugin-sdk/channel-outbound";
+import { coerceErrorMessage } from "openclaw/plugin-sdk/error-runtime";
 import { normalizeOptionalLowercaseString } from "openclaw/plugin-sdk/string-coerce-runtime";
-import type { MSTeamsConfig, ReplyPayload } from "../runtime-api.js";
-import { formatUnknownError } from "./errors.js";
+import type { MarkdownTableMode, MSTeamsConfig, ReplyPayload } from "../runtime-api.js";
+import { formatMSTeamsMarkdown } from "./format.js";
+import { flattenInformativeStatus } from "./informative-status.js";
+import { extractMessageId } from "./media-helpers.js";
+import { buildMSTeamsMessageActivity } from "./message-activity.js";
 import type { MSTeamsMonitorLogger } from "./monitor-types.js";
 import type { MSTeamsTurnContext } from "./sdk-types.js";
-import { TeamsHttpStream } from "./streaming-message.js";
 
-// Local generic wrapper to defer union resolution. Works around a
-// single-file-mode limitation in the type-aware lint where imported
-// types resolved via extension runtime-api barrels are treated as
-// `error` (acting as `any`) and trip `no-redundant-type-constituents`
-// when combined with `undefined` in a union.
-type Maybe<T> = T | undefined;
+type TeamsStreamChunkActivity = {
+  id?: string;
+  type?: string;
+  text?: string;
+  channelData?: { streamType?: string };
+};
 
-export function pickInformativeStatusText(
-  params: { config?: MSTeamsConfig; seed?: string; random?: () => number } | (() => number) = {},
-): string | undefined {
-  const options = typeof params === "function" ? { random: params } : params;
-  return resolveChannelProgressDraftLabel({
-    entry: options.config,
-    seed: options.seed,
-    random: options.random,
-  });
+type TeamsStreamChunkEvents = {
+  on(event: "chunk", handler: (activity: TeamsStreamChunkActivity) => void): number;
+  off(subscriptionId: number): void;
+};
+
+type MSTeamsNativeDeliveryFinalization = {
+  visibleReplySent: boolean;
+  content?: string;
+  logicalContent?: string;
+  messageId?: string;
+  fallbackPayload?: ReplyPayload;
+  postNativePayloads?: ReplyPayload[];
+};
+
+function hasUnstreamedContent(payload: ReplyPayload): boolean {
+  return Boolean(payload.presentation || payload.mediaUrl || payload.mediaUrls?.length);
 }
 
+/** Bridge reply callbacks to the SDK stream; shared conversations use block delivery. */
 export function createTeamsReplyStreamController(params: {
+  allowProviderPreview: boolean;
   conversationType?: string;
   context: MSTeamsTurnContext;
   feedbackLoopEnabled: boolean;
-  log: MSTeamsMonitorLogger;
+  log?: MSTeamsMonitorLogger;
   msteamsConfig?: MSTeamsConfig;
+  tableMode?: MarkdownTableMode;
+  /** Stable label rotation across reconnects, typically `${accountId}:${convId}`. */
   progressSeed?: string;
-  random?: () => number;
 }) {
   const isPersonal = normalizeOptionalLowercaseString(params.conversationType) === "personal";
   const streamMode = resolveChannelPreviewStreamMode(params.msteamsConfig, "partial");
   const shouldUseNativeStream =
-    isPersonal && (streamMode === "partial" || streamMode === "progress");
-  const shouldSuppressDefaultToolProgressMessages =
-    shouldUseNativeStream && streamMode === "progress";
-  const shouldStreamPreviewToolProgress =
-    shouldSuppressDefaultToolProgressMessages &&
-    resolveChannelStreamingPreviewToolProgress(params.msteamsConfig);
-  const stream = shouldUseNativeStream
-    ? new TeamsHttpStream({
-        sendActivity: (activity) => params.context.sendActivity(activity),
-        feedbackLoopEnabled: params.feedbackLoopEnabled,
-        onError: (err) => {
-          params.log.debug?.(`stream error: ${formatUnknownError(err)}`);
-        },
-      })
-    : undefined;
+    params.allowProviderPreview &&
+    isPersonal &&
+    (streamMode === "partial" || streamMode === "progress");
+  const stream = shouldUseNativeStream ? params.context.stream : undefined;
 
-  let streamReceivedTokens = false;
-  let informativeUpdateSent = false;
-  let progressLines: Array<string | ChannelProgressDraftLine> = [];
-  let lastInformativeText = "";
-  let pendingFinalize: Promise<void> | undefined;
-  let liveState: LiveMessageState<ReplyPayload> = createLiveMessageState({
-    canFinalizeInPlace: Boolean(stream),
-  });
+  let tokensEmitted = false;
+  let nativeDispatchStarted = false;
+  let nativeDeliveryClaimed = false;
+  let streamFinalizationPending = false;
+  let pendingFinalPayload: ReplyPayload | undefined;
+  // The SDK appends deltas to cumulative pipeline text. Retain the text, not just
+  // its length, because later snapshots can normalize trailing whitespace.
+  let emittedText = "";
+  let acknowledgedText = "";
+  let acknowledgedLogicalText = "";
+  let acknowledgedStreamId: string | undefined;
+  let replacementFinalPending = false;
+  let replacementSettlementPending = false;
+  let replacementTextAwaitingAcknowledgement: { text: string; logicalText: string } | undefined;
+  let deferredReplacementEntries: { kind: "payload" | "replacement"; payload: ReplyPayload }[] = [];
+  let queuedFinalActivity: ReturnType<typeof finalStreamActivity> | undefined;
+  const streamEvents = (stream as { events?: TeamsStreamChunkEvents } | undefined)?.events;
+  let streamChunkSubscription: number | undefined;
 
-  const markStreamFinalized = () => {
-    if (!stream || stream.isFailed) {
-      return;
-    }
-    const messageId = stream.messageId ?? stream.previewStreamId;
-    if (!messageId) {
-      return;
-    }
-    liveState = markLiveMessageFinalized(liveState, createPreviewMessageReceipt({ id: messageId }));
-  };
-
-  const renderInformativeUpdate = async () => {
-    if (!stream) {
-      return;
-    }
-    const informativeText = formatChannelProgressDraftText({
-      entry: params.msteamsConfig,
-      lines: shouldStreamPreviewToolProgress ? progressLines : [],
-      seed: params.progressSeed,
-      bullet: "-",
-    });
-    if (!informativeText || informativeText === lastInformativeText) {
-      return;
-    }
-    lastInformativeText = informativeText;
-    informativeUpdateSent = true;
-    await stream.sendInformativeUpdate(informativeText);
-  };
-
-  const progressDraftGate = createChannelProgressDraftGate({
-    onStart: renderInformativeUpdate,
-  });
-
-  const noteProgressWork = async (options?: { toolName?: string }): Promise<void> => {
-    if (!stream || streamMode !== "progress") {
-      return;
-    }
-    if (options?.toolName !== undefined && !isChannelProgressDraftWorkToolName(options.toolName)) {
-      return;
-    }
-    const hadStarted = progressDraftGate.hasStarted;
-    await progressDraftGate.noteWork();
-    if (hadStarted && progressDraftGate.hasStarted) {
-      await renderInformativeUpdate();
-    }
-  };
-
-  const pushProgressLine = async (
-    line?: string | ChannelProgressDraftLine,
-    options?: { toolName?: string },
-  ): Promise<void> => {
-    if (!stream || streamMode !== "progress") {
-      return;
-    }
-    if (options?.toolName !== undefined && !isChannelProgressDraftWorkToolName(options.toolName)) {
-      return;
-    }
-    if (shouldStreamPreviewToolProgress) {
-      const normalized = normalizeChannelProgressDraftLineIdentity(line);
-      if (normalized) {
-        const progressLine: string | ChannelProgressDraftLine =
-          typeof line === "object" && line !== undefined ? line : normalized;
-        progressLines = mergeChannelProgressDraftLine(progressLines, progressLine, {
-          maxLines: resolveChannelProgressDraftMaxLines(params.msteamsConfig),
-        });
+  // The SDK emits `chunk` only after Teams acknowledges a cumulative typing
+  // activity. Never infer delivered text from emit(), queued bytes, or errors.
+  if (typeof streamEvents?.on === "function" && typeof streamEvents.off === "function") {
+    streamChunkSubscription = streamEvents.on("chunk", (activity) => {
+      const replacementAcknowledgementPending =
+        replacementTextAwaitingAcknowledgement !== undefined;
+      const replacementAcknowledgement =
+        typeof activity.text === "string" &&
+        replacementAcknowledgementPending &&
+        activity.text === replacementTextAwaitingAcknowledgement?.text;
+      if (
+        activity.type !== "typing" ||
+        activity.channelData?.streamType !== "streaming" ||
+        !activity.id ||
+        !activity.text ||
+        (acknowledgedStreamId !== undefined && activity.id !== acknowledgedStreamId) ||
+        (replacementAcknowledgementPending
+          ? !replacementAcknowledgement
+          : !activity.text.startsWith(acknowledgedText)) ||
+        (!replacementAcknowledgement && !emittedText.startsWith(activity.text))
+      ) {
+        return;
       }
+      acknowledgedStreamId = activity.id;
+      acknowledgedText = activity.text;
+      acknowledgedLogicalText = replacementAcknowledgement
+        ? replacementTextAwaitingAcknowledgement!.logicalText
+        : activity.text;
+      if (replacementAcknowledgement) {
+        replacementTextAwaitingAcknowledgement = undefined;
+      }
+    });
+  }
+
+  // SDK emit/update check this same flag synchronously; no cancellation can
+  // arrive between this check and those calls without yielding.
+  const wasCanceled = () => Boolean(stream?.canceled);
+
+  const releaseStreamChunkSubscription = (): void => {
+    if (streamChunkSubscription === undefined) {
+      return;
     }
-    await noteProgressWork();
+    streamEvents?.off(streamChunkSubscription);
+    streamChunkSubscription = undefined;
   };
 
-  const fallbackAfterStreamFailure = (
-    payload: ReplyPayload,
-    hasMedia: boolean,
-  ): Maybe<ReplyPayload> => {
-    if (!payload.text) {
-      return payload;
+  const acknowledgedNativeDelivery = (): MSTeamsNativeDeliveryFinalization => {
+    if (!acknowledgedStreamId || !acknowledgedText) {
+      return { visibleReplySent: false };
     }
-    const streamedLength = stream?.streamedLength ?? 0;
-    if (streamedLength <= 0) {
-      return payload;
-    }
-    const remainingText = payload.text.slice(streamedLength);
-    if (!remainingText) {
-      return hasMedia ? { ...payload, text: undefined } : undefined;
-    }
-    return { ...payload, text: remainingText };
+    return {
+      visibleReplySent: true,
+      content: acknowledgedText,
+      messageId: acknowledgedStreamId,
+    };
   };
 
-  const finalizeProgressPayload = async (
+  const fallbackPayloadAfterAcknowledgedText = (
     payload: ReplyPayload,
-    hasMedia: boolean,
-  ): Promise<Maybe<ReplyPayload>> => {
-    if (!stream || !payload.text) {
+  ): ReplyPayload | undefined => {
+    if (
+      !acknowledgedLogicalText ||
+      typeof payload.text !== "string" ||
+      !payload.text.startsWith(acknowledgedLogicalText)
+    ) {
       return payload;
     }
-    const result = await deliverWithFinalizableLivePreviewAdapter({
-      kind: "final",
-      payload,
-      liveState,
-      adapter: defineFinalizableLivePreviewAdapter<ReplyPayload, string, { text: string }>({
-        draft: {
-          flush: async () => {},
-          clear: async () => {},
-          id: () => stream.previewStreamId,
-        },
-        buildFinalEdit: (candidate) => (candidate.text ? { text: candidate.text } : undefined),
-        editFinal: async (_previewId, edit) => {
-          const finalized = await stream.replaceInformativeWithFinal(edit.text);
-          informativeUpdateSent = false;
-          if (!finalized || stream.isFailed) {
-            throw new Error("Teams progress stream finalization failed");
-          }
-        },
-        resolveFinalizedId: (previewId) => stream.messageId ?? stream.previewStreamId ?? previewId,
-        createPreviewReceipt: (id) => createPreviewMessageReceipt({ id }),
-        onPreviewFinalized: (_id, _receipt, state) => {
-          liveState = state;
-        },
-        logPreviewEditFailure: (err) => {
-          params.log.debug?.(`stream finalization failed: ${formatUnknownError(err)}`);
-        },
-      }),
-      deliverNormally: async () => false,
+    const remainingText = payload.text.slice(acknowledgedLogicalText.length);
+    if (!remainingText && !hasUnstreamedContent(payload)) {
+      return undefined;
+    }
+    return { ...payload, text: remainingText || undefined };
+  };
+
+  const fallbackPayloadForSuppressedFinal = (payload: ReplyPayload): ReplyPayload => {
+    const hasMedia = Boolean(payload.mediaUrl || payload.mediaUrls?.length);
+    return hasMedia ? { ...payload, mediaUrl: undefined, mediaUrls: undefined } : payload;
+  };
+
+  const finalStreamActivity = (text?: string) => ({
+    ...buildMSTeamsMessageActivity(
+      text === undefined ? undefined : formatMSTeamsMarkdown(text, params.tableMode ?? "code"),
+    ),
+    channelData: params.feedbackLoopEnabled ? { feedbackLoopEnabled: true } : {},
+  });
+
+  const queueFinalReplacement = (activeStream: NonNullable<typeof stream>, text: string) => {
+    const activity = finalStreamActivity(text);
+    replacementTextAwaitingAcknowledgement = { text: activity.text!, logicalText: text };
+    activeStream.emit(activity);
+    queuedFinalActivity = activity;
+    emittedText = text;
+  };
+
+  const deferredReplacementLogicalContent = (): string | undefined => {
+    const content = deferredReplacementEntries
+      .map((entry) => entry.payload.text)
+      .filter((text): text is string => Boolean(text))
+      .join("\n");
+    return content || undefined;
+  };
+
+  const deferredReplacementPayloads = (
+    replacementFallback: ReplyPayload | undefined,
+  ): ReplyPayload[] =>
+    deferredReplacementEntries.flatMap((entry) => {
+      if (entry.kind === "payload") {
+        return [entry.payload];
+      }
+      const text = replacementFallback?.text;
+      if (!text && !hasUnstreamedContent(entry.payload)) {
+        return [];
+      }
+      return [{ ...entry.payload, text: text || undefined }];
     });
 
-    return result.kind === "preview-finalized"
-      ? hasMedia
-        ? { ...payload, text: undefined }
-        : undefined
-      : payload;
+  const finalizeWithoutReceipt = (
+    logicalContent?: string,
+    canceled = false,
+  ): MSTeamsNativeDeliveryFinalization => {
+    const fallback =
+      pendingFinalPayload && !canceled
+        ? fallbackPayloadAfterAcknowledgedText(pendingFinalPayload)
+        : undefined;
+    const postNativePayloads =
+      replacementSettlementPending && !canceled ? deferredReplacementPayloads(fallback) : [];
+    return {
+      ...acknowledgedNativeDelivery(),
+      ...(!canceled && logicalContent ? { logicalContent } : {}),
+      ...(!replacementSettlementPending && fallback ? { fallbackPayload: fallback } : {}),
+      ...(postNativePayloads.length > 0 ? { postNativePayloads } : {}),
+    };
   };
+
+  // Teams cannot delete an empty interim card; final delivery settles it.
+  const progressDraft = createChannelProgressDraftCompositor({
+    preparedItems: true,
+    // Informative Teams activities are already plain text, unlike Markdown draft transports.
+    formatPlainText: (text) => text,
+    entry: params.msteamsConfig,
+    mode: streamMode,
+    active: Boolean(stream) && streamMode === "progress",
+    seed: params.progressSeed ?? "msteams",
+    update: (text) => {
+      if (!stream || wasCanceled() || streamFinalizationPending) {
+        return false;
+      }
+      stream.update(flattenInformativeStatus(text));
+      return true;
+    },
+  });
 
   return {
-    async onReplyStart(): Promise<void> {
-      return;
-    },
-
-    async noteProgressWork(options?: { toolName?: string }): Promise<void> {
-      await noteProgressWork(options);
-    },
-
     onPartialReply(payload: { text?: string }): void {
-      if (!stream || !payload.text) {
+      // Partial-token streaming only fires in "partial" mode. Progress-mode
+      // final payloads arrive at preparePayload instead.
+      if (!stream || !payload.text || wasCanceled() || streamMode !== "partial") {
         return;
       }
-      if (streamMode === "progress") {
+      if (replacementSettlementPending && replacementFinalPending) {
+        // Keep the newest partial as the replacement candidate until the
+        // authoritative final payload arrives. Never append it into the SDK
+        // accumulator that clearText() reset.
+        pendingFinalPayload = { text: payload.text };
         return;
       }
-      streamReceivedTokens = true;
-      stream.update(payload.text);
-    },
-
-    async pushProgressLine(
-      line?: string | ChannelProgressDraftLine,
-      options?: { toolName?: string },
-    ): Promise<void> {
-      await pushProgressLine(line, options);
-    },
-
-    shouldSuppressDefaultToolProgressMessages(): boolean {
-      return shouldSuppressDefaultToolProgressMessages;
-    },
-
-    shouldStreamPreviewToolProgress(): boolean {
-      return shouldStreamPreviewToolProgress;
-    },
-
-    async preparePayload(payload: ReplyPayload): Promise<Maybe<ReplyPayload>> {
-      const hasMedia = Boolean(payload.mediaUrl || payload.mediaUrls?.length);
-
-      if (stream && streamMode === "progress" && informativeUpdateSent && !stream.isFinalized) {
-        if (!payload.text) {
-          return payload;
-        }
-        return await finalizeProgressPayload(payload, hasMedia);
+      // Closing the first segment does not grant another native delivery claim.
+      if (streamFinalizationPending || nativeDeliveryClaimed) {
+        return;
       }
+      // Convert cumulative-text from the pipeline into deltas for the SDK's
+      // appending sink. Without this, "Here's a" → "Here's a sonnet" → ...
+      // gets emitted as full repeats and the SDK concatenates the lot.
+      const fullText = payload.text;
+      let prefixLength = 0;
+      while (
+        prefixLength < emittedText.length &&
+        prefixLength < fullText.length &&
+        emittedText[prefixLength] === fullText[prefixLength]
+      ) {
+        prefixLength += 1;
+      }
+      const previousRemainder = emittedText.slice(prefixLength);
+      const delta = fullText.slice(prefixLength);
+      // Duplicate or prefix-only out-of-order snapshots produce no delta.
+      if (!delta) {
+        return;
+      }
+      // Non-whitespace rewrites are not safe to append into Teams. Clear the
+      // SDK's local accumulator, then replace the same streamed activity with
+      // the authoritative final so a late provider Stop is still observed.
+      if (previousRemainder.trim()) {
+        stream.clearText();
+        // The SDK can replace the same streamed activity after clearText().
+        // Defer the authoritative final to preparePayload so this provider
+        // round-trip also discovers a Stop before any fallback can escape.
+        replacementFinalPending = true;
+        replacementSettlementPending = true;
+        pendingFinalPayload = { text: fullText };
+        streamFinalizationPending = true;
+        return;
+      }
+      stream.emit(delta);
+      emittedText = fullText;
+      tokensEmitted = true;
+      nativeDispatchStarted = true;
+    },
 
-      if (!stream || !streamReceivedTokens) {
+    pushItemEvent: progressDraft.pushItemEvent.bind(progressDraft),
+    pushToolEvent: progressDraft.pushToolEvent,
+
+    pushReasoningProgress: progressDraft.pushReasoningProgress.bind(progressDraft),
+    resetReasoningProgress: progressDraft.resetReasoningProgress,
+    pushApprovalEvent: progressDraft.pushApprovalEvent.bind(progressDraft),
+    pushPlanProgress: progressDraft.pushPlanProgress.bind(progressDraft),
+
+    preparePayload(payload: ReplyPayload): ReplyPayload | undefined {
+      if (!stream) {
         return payload;
       }
-
-      // Stream failed after partial delivery (e.g. > 4000 chars). Send only
-      // the unstreamed suffix via block delivery to avoid duplicate text.
-      if (stream.isFailed) {
-        streamReceivedTokens = false;
-
-        return fallbackAfterStreamFailure(payload, hasMedia);
-      }
-
-      if (!stream.hasContent || stream.isFinalized) {
-        return payload;
-      }
-
-      // Stream handled this text segment. Finalize it and reset so any
-      // subsequent text segments (after tool calls) use fallback delivery.
-      // finalize() is idempotent; the later call in markDispatchIdle is a no-op.
-      streamReceivedTokens = false;
-      pendingFinalize = stream.finalize().then(() => {
-        markStreamFinalized();
-      });
-
-      if (!hasMedia) {
+      // User pressed Stop (or Teams ended the stream) — the streamed prefix
+      // is already visible to the user. Dropping the payload here prevents a
+      // second block message from re-delivering the rest, which would override
+      // the explicit cancel intent.
+      if (wasCanceled()) {
         return undefined;
       }
-      return { ...payload, text: undefined };
+      if (payload.text) {
+        progressDraft.markFinalReplyStarted();
+      }
+      if (replacementSettlementPending) {
+        if (!replacementFinalPending || !payload.text) {
+          // The native stream activity was created before final payloads and
+          // remains the provider-visible root. Preserve deferred block order
+          // after that root; sending early would leak content after Stop.
+          deferredReplacementEntries.push({ kind: "payload", payload });
+          return undefined;
+        }
+        replacementFinalPending = false;
+        deferredReplacementEntries.push({ kind: "replacement", payload });
+        pendingFinalPayload = fallbackPayloadForSuppressedFinal(payload);
+        queueFinalReplacement(stream, payload.text);
+        tokensEmitted = false;
+        // Replacement delivery owns all later payloads until close() proves
+        // that Teams accepted the replacement or did not receive a Stop.
+        return undefined;
+      }
+      // A native stream owns one final segment. Later progress payloads use
+      // block delivery, just like later partial-mode segments after tools.
+      if (streamMode === "progress" && payload.text && !nativeDispatchStarted) {
+        // Teams requires close() to extend the accepted text. Render before the
+        // first emission and retain the logical text for acknowledgement accounting.
+        queueFinalReplacement(stream, payload.text);
+        nativeDispatchStarted = true;
+        tokensEmitted = true;
+      }
+      if (tokensEmitted) {
+        const hasMedia = Boolean(payload.mediaUrl || payload.mediaUrls?.length);
+        pendingFinalPayload = fallbackPayloadForSuppressedFinal(payload);
+        streamFinalizationPending = true;
+        tokensEmitted = false;
+        if (!hasMedia) {
+          return undefined;
+        }
+        // Cards must wait for close() to observe Stop; media keeps its existing delivery path.
+        const {
+          presentation: _presentation,
+          presentationTextMode: _mode,
+          ...mediaPayload
+        } = payload;
+        return { ...mediaPayload, text: undefined };
+      }
+      return payload;
     },
 
-    async finalize(): Promise<void> {
-      progressDraftGate.cancel();
-      await pendingFinalize;
-      if (!pendingFinalize) {
-        await stream?.finalize();
-        markStreamFinalized();
+    claimNativeDelivery(): boolean {
+      if (!nativeDispatchStarted || nativeDeliveryClaimed) {
+        return false;
+      }
+      nativeDeliveryClaimed = true;
+      return true;
+    },
+
+    async finalize(): Promise<MSTeamsNativeDeliveryFinalization> {
+      // The SDK reopens closed streams on update; retire progress before close.
+      progressDraft.markFinalReplyStarted();
+      if (!stream || !nativeDispatchStarted) {
+        releaseStreamChunkSubscription();
+        return { visibleReplySent: false };
+      }
+      let logicalContent: string | undefined;
+      try {
+        if (wasCanceled() || !streamFinalizationPending) {
+          return acknowledgedNativeDelivery();
+        }
+        // A media-only replacement payload may arrive before its text payload.
+        // If no authoritative text followed, re-emit the latest divergent
+        // partial so close() still performs the Stop-discovering round-trip.
+        if (replacementSettlementPending && replacementFinalPending && pendingFinalPayload?.text) {
+          replacementFinalPending = false;
+          deferredReplacementEntries.push({
+            kind: "replacement",
+            payload: pendingFinalPayload,
+          });
+          logicalContent = deferredReplacementLogicalContent();
+          queueFinalReplacement(stream, pendingFinalPayload.text);
+        }
+        logicalContent ??= replacementSettlementPending
+          ? deferredReplacementLogicalContent()
+          : undefined;
+        const logicalText = pendingFinalPayload?.text ?? (emittedText || undefined);
+        const finalActivity = queuedFinalActivity ?? finalStreamActivity(logicalText);
+        const content = finalActivity.text;
+        logicalContent ??= content !== logicalText ? logicalText : undefined;
+        // The replacement path already queued text and final metadata as one
+        // activity. Other paths add metadata here so the SDK can merge it into
+        // the closing activity without duplicating the replacement chunk.
+        if (!queuedFinalActivity) {
+          if (content !== undefined && content !== emittedText) {
+            // The SDK appends text. Replace its buffer once the complete Markdown
+            // is known; retain logical text separately for acknowledged fallback.
+            stream.clearText();
+            replacementTextAwaitingAcknowledgement = { text: content, logicalText: logicalText! };
+            stream.emit(finalActivity);
+          } else {
+            stream.emit({ ...finalActivity, text: undefined });
+          }
+        }
+        const result = await stream.close();
+        if (!result) {
+          return finalizeWithoutReceipt(logicalContent, wasCanceled());
+        }
+        const messageId = extractMessageId(result) ?? acknowledgedStreamId;
+        const postNativePayloads = replacementSettlementPending
+          ? deferredReplacementPayloads(undefined)
+          : pendingFinalPayload?.presentation
+            ? [{ ...pendingFinalPayload, text: undefined }]
+            : [];
+        return {
+          visibleReplySent: true,
+          ...(content === undefined ? {} : { content }),
+          ...(logicalContent ? { logicalContent } : {}),
+          ...(messageId ? { messageId } : {}),
+          ...(postNativePayloads.length > 0 ? { postNativePayloads } : {}),
+        };
+      } catch (err) {
+        // Match SDK Stop failures by name: tsgo cannot resolve its error re-export
+        // chain, and the SDK retry helper uses the same check.
+        if (err instanceof Error && err.name === "StreamCancelledError") {
+          return acknowledgedNativeDelivery();
+        }
+        // Non-cancel failure during the closing emit/close. Preserve only a
+        // prefix acknowledged by Teams; queued bytes alone do not prove visibility.
+        // Preserve the receipt and recover the unacknowledged suffix.
+        params.log?.warn?.(`msteams stream finalize failed: ${coerceErrorMessage(err)}`);
+        return finalizeWithoutReceipt(logicalContent);
+      } finally {
+        // This segment's acknowledged-prefix fallback has been consumed.
+        pendingFinalPayload = undefined;
+        streamFinalizationPending = false;
+        queuedFinalActivity = undefined;
+        replacementFinalPending = false;
+        replacementSettlementPending = false;
+        replacementTextAwaitingAcknowledgement = undefined;
+        deferredReplacementEntries = [];
+        releaseStreamChunkSubscription();
       }
     },
 
@@ -300,35 +449,10 @@ export function createTeamsReplyStreamController(params: {
       return Boolean(stream);
     },
 
-    liveState(): LiveMessageState<ReplyPayload> {
-      return liveState;
+    isStreamActive(): boolean {
+      return Boolean(stream) && tokensEmitted && !wasCanceled();
     },
 
-    /**
-     * Whether the Teams streaming card is currently receiving LLM tokens.
-     * Used to gate side-channel keepalive activity so we don't overlay plain
-     * "typing" indicators on top of a live streaming card.
-     *
-     * Returns true only while the stream is actively chunking text into the
-     * streaming card. The informative update (blue progress bar) is short
-     * lived so we intentionally do not count it as "active"; this way the
-     * typing keepalive can still fire during the informative window and
-     * during tool chains between text segments.
-     *
-     * Returns false when:
-     * - No stream exists (non-personal conversation).
-     * - Stream has not yet received any text tokens.
-     * - Stream has been finalized (e.g. after the first text segment, while
-     *   tools run before the next segment).
-     */
-    isStreamActive(): boolean {
-      if (!stream) {
-        return false;
-      }
-      if (stream.isFinalized || stream.isFailed) {
-        return false;
-      }
-      return streamReceivedTokens;
-    },
+    wasCanceled,
   };
 }

@@ -1,13 +1,18 @@
 import fs from "node:fs/promises";
-import path from "node:path";
-import { Command, Option } from "commander";
+import { Option, type Command } from "commander";
+import { formatDocsLink } from "../../packages/terminal-core/src/links.js";
+import { theme } from "../../packages/terminal-core/src/theme.js";
+import { isInvalidConfigError } from "../config/io.invalid-config.js";
 import { routeLogsToStderr } from "../logging/console.js";
-import { formatDocsLink } from "../terminal/links.js";
-import { theme } from "../terminal/theme.js";
+import { writeConsoleDiagnosticWarning } from "../logging/json-console-line.js";
+import { generateBashCompletion } from "./completion-bash.js";
 import {
-  buildFishOptionCompletionLine,
-  buildFishSubcommandCompletionLine,
-} from "./completion-fish.js";
+  collectShellCompletionCommandTree,
+  commandNameVariants,
+  completionOptions,
+  visibleCompletionCommands,
+  type ShellCompletionCommandTree,
+} from "./completion-command-tree.js";
 import {
   COMPLETION_SHELLS,
   COMPLETION_SKIP_PLUGIN_COMMANDS_ENV,
@@ -17,56 +22,37 @@ import {
   resolveShellFromEnv,
   type CompletionShell,
 } from "./completion-runtime.js";
-import { getCoreCliCommandNames, registerCoreCliByName } from "./program/command-registry-core.js";
+import { publishOutputFileAtomically } from "./output-file.runtime.js";
+import { getCoreCliCompletionGroups } from "./program/command-registry-core.js";
 import { getProgramContext } from "./program/program-context.js";
-import { getSubCliEntries, registerSubCliByName } from "./program/register.subclis-core.js";
+import { removeCommandGroupNames } from "./program/register-command-groups.js";
+import { getSubCliCompletionGroups } from "./program/register.subclis.js";
+import { quotePowerShellArg } from "./quote-cli-arg.js";
 
 export function getCompletionScript(shell: CompletionShell, program: Command): string {
-  if (shell === "zsh") {
-    return generateZshCompletion(program);
-  }
-  if (shell === "bash") {
-    return generateBashCompletion(program);
-  }
-  if (shell === "powershell") {
-    return generatePowerShellCompletion(program);
-  }
-  return generateFishCompletion(program);
+  return createCompletionScriptGenerator(program)(shell);
 }
 
-async function writeCompletionCache(params: {
-  program: Command;
-  shells: CompletionShell[];
-  binName: string;
-}): Promise<void> {
-  const firstShell = params.shells[0] ?? "zsh";
-  const cacheDir = path.dirname(resolveCompletionCachePath(firstShell, params.binName));
-  await fs.mkdir(cacheDir, { recursive: true });
-  for (const shell of params.shells) {
-    const script = getCompletionScript(shell, params.program);
-    const targetPath = resolveCompletionCachePath(shell, params.binName);
-    await fs.writeFile(targetPath, script, "utf-8");
-  }
+function createCompletionScriptGenerator(program: Command): (shell: CompletionShell) => string {
+  let tree: ShellCompletionCommandTree | undefined;
+  return (shell) => {
+    if (shell === "zsh") {
+      return generateZshCompletion(program);
+    }
+    tree ??= collectShellCompletionCommandTree(program);
+    if (shell === "bash") {
+      return generateBashCompletion(tree);
+    }
+    if (shell === "powershell") {
+      return generatePowerShellCompletion(tree);
+    }
+    return generateFishCompletion(tree);
+  };
 }
 
 function writeCompletionRegistrationWarning(message: string): void {
-  process.stderr.write(`[completion] ${message}\n`);
-}
-
-async function registerSubcommandsForCompletion(program: Command): Promise<void> {
-  const entries = getSubCliEntries();
-  for (const entry of entries) {
-    if (entry.name === "completion") {
-      continue;
-    }
-    try {
-      await registerSubCliByName(program, entry.name, process.argv, { purpose: "completion" });
-    } catch (error) {
-      writeCompletionRegistrationWarning(
-        `skipping subcommand \`${entry.name}\` while building completion cache: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-  }
+  const diagnostic = `[completion] ${message}`;
+  writeConsoleDiagnosticWarning(diagnostic);
 }
 
 export function registerCompletionCli(program: Command) {
@@ -79,9 +65,10 @@ export function registerCompletionCli(program: Command) {
         `\n${theme.muted("Docs:")} ${formatDocsLink("/cli/completion", "docs.openclaw.ai/cli/completion")}\n`,
     )
     .addOption(
-      new Option("-s, --shell <shell>", "Shell to generate completion for (default: zsh)").choices(
-        COMPLETION_SHELLS,
-      ),
+      new Option(
+        "-s, --shell <shell>",
+        "Shell to generate completion for (default: detected)",
+      ).choices(COMPLETION_SHELLS),
     )
     .option("-i, --install", "Install completion script to shell profile")
     .option(
@@ -93,39 +80,76 @@ export function registerCompletionCli(program: Command) {
       // Route logs to stderr so plugin loading messages do not corrupt
       // the completion script written to stdout.
       routeLogsToStderr();
-      const shell = options.shell ?? "zsh";
+
+      // Cached installation needs only the existing script; loading the command tree can
+      // introduce unrelated plugin failures before the cache can be checked or installed.
+      if (options.install && !options.writeState) {
+        const targetShell = options.shell ?? resolveShellFromEnv();
+        await installCompletion(targetShell, false, program.name());
+        return;
+      }
+
+      const shell = options.shell ?? resolveShellFromEnv();
 
       // Completion needs the full Commander command tree (including nested subcommands).
       // Our CLI defaults to lazy registration for perf; force-register core commands here.
       const ctx = getProgramContext(program);
       if (ctx) {
-        for (const name of getCoreCliCommandNames()) {
-          await registerCoreCliByName(program, ctx, name);
+        for (const entry of getCoreCliCompletionGroups(ctx)) {
+          removeCommandGroupNames(program, entry);
+          await entry.register(program);
         }
       }
 
-      // Eagerly register all subcommands except completion itself to build the full tree.
-      await registerSubcommandsForCompletion(program);
+      for (const { name, entry } of getSubCliCompletionGroups()) {
+        try {
+          removeCommandGroupNames(program, entry);
+          await entry.register(program);
+        } catch (error) {
+          writeCompletionRegistrationWarning(
+            `skipping subcommand \`${name}\` while building completion cache: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
 
       if (process.env[COMPLETION_SKIP_PLUGIN_COMMANDS_ENV] !== "1") {
         const { registerPluginCliCommandsFromValidatedConfig } = await import("../plugins/cli.js");
-        await registerPluginCliCommandsFromValidatedConfig(program, undefined, undefined, {
-          mode: "eager",
-        });
+        try {
+          await registerPluginCliCommandsFromValidatedConfig(program, undefined, undefined, {
+            mode: "eager",
+          });
+        } catch (error) {
+          if (!isInvalidConfigError(error)) {
+            throw error;
+          }
+          writeCompletionRegistrationWarning(`skipping plugin commands: ${error.message}`);
+        }
       }
 
       if (options.writeState) {
         const writeShells = options.shell ? [shell] : [...COMPLETION_SHELLS];
-        await writeCompletionCache({
-          program,
-          shells: writeShells,
-          binName: program.name(),
-        });
+        const binName = program.name();
+        const generateScript = createCompletionScriptGenerator(program);
+        for (const writeShell of writeShells) {
+          const script = generateScript(writeShell);
+          // Windows PowerShell otherwise decodes Unicode command and choice literals as ANSI.
+          const content =
+            writeShell === "powershell" && process.platform === "win32" && /\P{ASCII}/u.test(script)
+              ? `\uFEFF${script}`
+              : script;
+          await publishOutputFileAtomically({
+            filePath: resolveCompletionCachePath(writeShell, binName),
+            tempPrefix: ".openclaw-completion-cache",
+            writeTemp: async (tempPath) => {
+              await fs.writeFile(tempPath, content, { encoding: "utf-8", flag: "wx" });
+            },
+          });
+        }
       }
 
       if (options.install) {
         const targetShell = options.shell ?? resolveShellFromEnv();
-        await installCompletion(targetShell, Boolean(options.yes), program.name());
+        await installCompletion(targetShell, false, program.name());
         return;
       }
 
@@ -143,28 +167,12 @@ export function registerCompletionCli(program: Command) {
 
 function generateZshCompletion(program: Command): string {
   const rootCmd = program.name();
-  const script = `
+  return `
 #compdef ${rootCmd}
 
-_${rootCmd}_root_completion() {
-  local -a commands
-  local -a options
-  
-  _arguments -C \\
-    ${generateZshArgs(program)} \\
-    ${generateZshSubcmdList(program)} \\
-    "*::arg:->args"
+${generateZshCommandGroup(program, `_${rootCmd}_root_completion`, `_${rootCmd}_command`)}
 
-  case $state in
-    (args)
-      case $line[1] in
-        ${program.commands.map((cmd) => `(${cmd.name()}) _${rootCmd}_${cmd.name().replace(/-/g, "_")} ;;`).join("\n        ")}
-      esac
-      ;;
-  esac
-}
-
-${generateZshSubcommands(program, rootCmd)}
+${generateZshSubcommands(program, `_${rootCmd}_command`)}
 
 _${rootCmd}_register_completion() {
   if (( ! $+functions[compdef] )); then
@@ -184,257 +192,402 @@ if (( ! $+functions[compdef] )); then
   fi
 fi
 `;
-  return script;
 }
 
 function generateZshArgs(cmd: Command): string {
-  return (cmd.options || [])
-    .map((opt) => {
-      const flags = opt.flags.split(/[ ,|]+/);
-      const name = flags.find((f) => f.startsWith("--")) || flags[0];
-      const short = flags.find((f) => f.startsWith("-") && !f.startsWith("--"));
-      const desc = opt.description
-        .replace(/\\/g, "\\\\")
-        .replace(/"/g, '\\"')
-        .replace(/'/g, "'\\''")
-        .replace(/\[/g, "\\[")
-        .replace(/\]/g, "\\]");
-      if (short) {
-        return `"(${name} ${short})"{${name},${short}}"[${desc}]"`;
+  return completionOptions(cmd)
+    .map(({ option: opt, flags }) => {
+      const name = flags.find((flag) => flag === opt.long) ?? flags[0] ?? opt.flags;
+      const alternate = flags.find((flag) => flag !== name);
+      // `_arguments` hides `!` specs but still skips their values when locating subcommands.
+      const visibility = opt.hidden ? "!" : "";
+      const desc = escapeZshDoubleQuotedDescription(opt.description);
+      const choices = opt.argChoices?.map(escapeZshCompletionChoice).join(" ");
+      const argument =
+        opt.required || opt.optional
+          ? `${opt.optional ? "::" : ":"}${opt.attributeName()}:${choices ? `(${choices})` : ""}`
+          : "";
+      // `=` permits long-option values both after an equals sign and in the next word.
+      const optionSpec = (flag: string) => (argument && flag.startsWith("--") ? `${flag}=` : flag);
+      if (alternate) {
+        return `"${visibility}(${name} ${alternate})"{${optionSpec(name)},${optionSpec(alternate)}}"[${desc}]${argument}"`;
       }
-      return `"${name}[${desc}]"`;
+      return `"${visibility}${optionSpec(name)}[${desc}]${argument}"`;
     })
     .join(" \\\n    ");
 }
 
-function generateZshSubcmdList(cmd: Command): string {
-  const list = cmd.commands
-    .map((c) => {
-      const desc = c
-        .description()
-        .replace(/\\/g, "\\\\")
-        .replace(/'/g, "'\\''")
-        .replace(/\[/g, "\\[")
-        .replace(/\]/g, "\\]");
-      return `'${c.name()}[${desc}]'`;
-    })
-    .join(" ");
-  return `"1: :_values 'command' ${list}"`;
+function escapeZshCompletionChoice(choice: string): string {
+  // `_arguments` parses this list after zsh parses the surrounding double-quoted spec.
+  return escapeZshDoubleQuotedDescription(choice.replace(/([\\\s:()[\]{}*?!|&;<>"'$`])/g, "\\$1"));
 }
 
-function generateZshSubcommands(program: Command, prefix: string): string {
-  const segments: string[] = [];
+function escapeZshDoubleQuotedDescription(description: string): string {
+  return description.replace(/[\\$"`[\]]/g, "\\$&");
+}
 
-  const visit = (current: Command, currentPrefix: string) => {
-    for (const cmd of current.commands) {
-      const cmdName = cmd.name();
-      const nextPrefix = `${currentPrefix}_${cmdName.replace(/-/g, "_")}`;
-      const funcName = `_${nextPrefix}`;
+function zshSubcommandFunctionName(parentFunctionName: string, index: number): string {
+  // Sibling indices preserve node identity across hyphens, underscores, and nested paths.
+  return `${parentFunctionName}_${index}`;
+}
 
-      visit(cmd, nextPrefix);
-
-      const subCommands = cmd.commands;
-      if (subCommands.length > 0) {
-        segments.push(`
-${funcName}() {
+function generateZshCommandGroup(
+  command: Command,
+  functionName: string,
+  childPrefix = functionName,
+): string {
+  const args = generateZshArgs(command);
+  const list = visibleCompletionCommands(command)
+    .flatMap((c) => {
+      const desc = escapeZshDoubleQuotedDescription(c.description()).replace(/'/g, "'\\''");
+      return commandNameVariants(c).map((name) => `'${name}[${desc}]'`);
+    })
+    .join(" ");
+  return `${functionName}() {
   local -a commands
   local -a options
   
-  _arguments -C \\
-    ${generateZshArgs(cmd)} \\
-    ${generateZshSubcmdList(cmd)} \\
+  _arguments -s -C \\
+    ${args} \\
+    "1: :_values 'command' ${list}" \\
     "*::arg:->args"
 
   case $state in
     (args)
       case $line[1] in
-        ${subCommands.map((sub) => `(${sub.name()}) ${funcName}_${sub.name().replace(/-/g, "_")} ;;`).join("\n        ")}
+        ${command.commands.map((cmd, index) => `(${commandNameVariants(cmd).join("|")}) ${zshSubcommandFunctionName(childPrefix, index)} ;;`).join("\n        ")}
       esac
       ;;
   esac
+}`;
 }
-`);
-        continue;
-      }
 
-      segments.push(`
+function generateZshSubcommands(program: Command, parentFunctionName: string): string {
+  return program.commands
+    .map((cmd, index) => {
+      const funcName = zshSubcommandFunctionName(parentFunctionName, index);
+      const body =
+        cmd.commands.length > 0
+          ? `\n${generateZshCommandGroup(cmd, funcName)}\n`
+          : `
 ${funcName}() {
-  _arguments -C \\
+  _arguments -s -C \\
     ${generateZshArgs(cmd)}
 }
-`);
-    }
-  };
-
-  visit(program, prefix);
-  return segments.join("");
-}
-
-function generateBashCompletion(program: Command): string {
-  // Simplified Bash completion using dynamic iteration logic (often hardcoded in static scripts)
-  // For a robust implementation, usually one maps out the tree.
-  // This assumes a simple structure.
-  const rootCmd = program.name();
-
-  // We can use a recursive function to build the case statements
-  return `
-_${rootCmd}_completion() {
-    local cur prev opts
-    COMPREPLY=()
-    cur="\${COMP_WORDS[COMP_CWORD]}"
-    prev="\${COMP_WORDS[COMP_CWORD-1]}"
-    
-    # Simple top-level completion for now
-    opts="${program.commands.map((c) => c.name()).join(" ")} ${program.options.map((o) => o.flags.split(" ")[0]).join(" ")}"
-    
-    case "\${prev}" in
-      ${program.commands.map((cmd) => generateBashSubcommand(cmd)).join("\n      ")}
-    esac
-
-    if [[ \${cur} == -* ]] ; then
-        COMPREPLY=( $(compgen -W "\${opts}" -- \${cur}) )
-        return 0
-    fi
-    
-    COMPREPLY=( $(compgen -W "\${opts}" -- \${cur}) )
-}
-
-complete -F _${rootCmd}_completion ${rootCmd}
 `;
+      return generateZshSubcommands(cmd, funcName) + body;
+    })
+    .join("");
 }
 
-function generateBashSubcommand(cmd: Command): string {
-  // This is a naive implementation; fully recursive bash completion is complex to generate as a single string without improved state tracking.
-  // For now, let's provide top-level command recognition.
-  return `${cmd.name()})
-        opts="${cmd.commands.map((c) => c.name()).join(" ")} ${cmd.options.map((o) => o.flags.split(" ")[0]).join(" ")}"
-        COMPREPLY=( $(compgen -W "\${opts}" -- \${cur}) )
-        return 0
-        ;;`;
-}
+function generatePowerShellCompletion(tree: ShellCompletionCommandTree): string {
+  const { root, descendants: contexts } = tree;
+  const rootCmd = root.command.name();
+  const formatPowerShellArray = (entries: string[]) =>
+    `@(${entries.map(quotePowerShellArg).join(",")})`;
+  const commandPathCases = contexts
+    .flatMap((context) =>
+      context.pathVariants.map(
+        (pathSegments) => `            ${quotePowerShellArg(pathSegments.join(" "))} {
+                $commandPath = $candidatePath
+                $valueOptions = ${formatPowerShellArray(context.valueOptions)}
+                $requiredValueOptions = ${formatPowerShellArray(context.requiredValueOptions)}
+            }`,
+      ),
+    )
+    .join("\n");
+  const commandPathUpdate = commandPathCases
+    ? `        $candidatePath = if ($commandPath -eq '') { $element } else { "$commandPath $element" }
+        switch ($candidatePath) {
+${commandPathCases}
+        }`
+    : "";
 
-function generatePowerShellCompletion(program: Command): string {
-  const rootCmd = program.name();
-  const segments: string[] = [];
-
-  const visit = (cmd: Command, pathSegments: string[]) => {
-    const fullPath = pathSegments.join(" ");
-
-    // Command completion for this level
-    const subCommands = cmd.commands.map((c) => c.name());
-    const options = cmd.options.map((o) => o.flags.split(/[ ,|]+/)[0]); // Take first flag
-    const allCompletions = [...subCommands, ...options].map((s) => `'${s}'`).join(",");
-
-    if (fullPath.length > 0 && allCompletions.length > 0) {
-      segments.push(`
-            if ($commandPath -eq '${fullPath}') {
-                $completions = @(${allCompletions})
+  const completionBodies = contexts
+    .filter((context) => context.completions.length > 0)
+    .flatMap((context) => {
+      const allCompletions = formatPowerShellArray(context.completions);
+      return context.pathVariants
+        .map((segments) => segments.join(" "))
+        .filter(Boolean)
+        .map(
+          (fullPath) => `
+            if ($commandPath -eq ${quotePowerShellArg(fullPath)}) {
+                $completions = ${allCompletions}
                 $completions | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
                     [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterName', $_)
                 }
             }
-`);
-    }
-
-    for (const sub of cmd.commands) {
-      visit(sub, [...pathSegments, sub.name()]);
-    }
-  };
-
-  visit(program, []);
-  const rootBody = segments.join("");
+`,
+        );
+    })
+    .join("");
+  const choiceCompletion = [root, ...contexts]
+    .filter(({ valueChoices }) => valueChoices.length > 0)
+    .flatMap(({ pathVariants, valueChoices }) => {
+      const optionChoiceCases = valueChoices
+        .map(
+          ({
+            flags,
+            choices,
+            requiresValue,
+          }) => `        if ($choiceFlag -in ${formatPowerShellArray(flags)}) {
+            $matchingChoices = @(${formatPowerShellArray(choices)} | Where-Object {
+                $_.StartsWith($choicePrefix, [StringComparison]::OrdinalIgnoreCase)
+            })
+            $matchingChoices | ForEach-Object {
+                $choiceValue = if ($_ -match '^[A-Za-z0-9_./:+-]+$') {
+                    $_
+                } else {
+                    "'" + [regex]::Replace($_, "['‘-‛]", '$0$0') + "'"
+                }
+                $completionText = "$choiceCompletionPrefix$choiceValue"
+                [System.Management.Automation.CompletionResult]::new($completionText, $_, 'ParameterValue', $_)
+            }
+            if (${requiresValue ? "$true" : "$matchingChoices.Count -gt 0 -or $choiceCompletionPrefix -ne '' -or $choicePrefix -notlike '-*'"}) {
+                return
+            }
+        }`,
+        )
+        .join("\n");
+      return pathVariants.map(
+        (pathSegments) => `    if ($commandPath -eq ${quotePowerShellArg(pathSegments.join(" "))}) {
+${optionChoiceCases}
+    }`,
+      );
+    })
+    .join("\n");
 
   return `
 Register-ArgumentCompleter -Native -CommandName ${rootCmd} -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
     
-    $commandElements = $commandAst.CommandElements
+    # Limit context to the cursor; command-path parsing below skips option operands.
+    $commandElements = @($commandAst.CommandElements.Where({ $_.Extent.StartOffset -lt $cursorPosition }))
     $commandPath = ""
-    
-    # Reconstruct command path (simple approximation)
-    # Skip the executable name
-    for ($i = 1; $i -lt $commandElements.Count; $i++) {
-        $element = $commandElements[$i].Extent.Text
-        if ($element -like "-*") { break }
-        if ($i -eq $commandElements.Count - 1 -and $wordToComplete -ne "") { break } # Don't include current word being typed
-        $commandPath += "$element "
+    $valueOptions = ${formatPowerShellArray(root.valueOptions)}
+    $requiredValueOptions = ${formatPowerShellArray(root.requiredValueOptions)}
+    $pendingRequiredValue = $false
+    $hasCurrentWord = $wordToComplete -ne ''
+    $previousElementIndex = if ($hasCurrentWord) { $commandElements.Count - 2 } else { $commandElements.Count - 1 }
+    $previousElement = if ($previousElementIndex -ge 1) { $commandElements[$previousElementIndex].Extent.Text } else { '' }
+    $choiceFlag = $previousElement
+    # Native completion includes the suffix after the cursor in both the word and AST.
+    if ($hasCurrentWord -and $commandElements[-1].Extent.EndOffset -gt $cursorPosition) {
+        $wordPrefix = $commandElements[-1].Extent.Text.Substring(0, $cursorPosition - $commandElements[-1].Extent.StartOffset)
+        $prefixAst = [System.Management.Automation.Language.Parser]::ParseInput("openclaw $wordPrefix", [ref]$null, [ref]$null)
+        $commandElements[-1] = $prefixAst.EndBlock.Statements[0].PipelineElements[0].CommandElements[-1]
+        $wordToComplete = if ($commandElements[-1] -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+            $commandElements[-1].Value
+        } else {
+            $wordPrefix
+        }
     }
-    $commandPath = $commandPath.Trim()
+    $choicePrefix = $wordToComplete
+    # PowerShell retains quotes in wordToComplete, even for an unfinished literal.
+    if ($wordToComplete -ne '' -and $commandElements[-1] -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+        $choicePrefix = $commandElements[-1].Value
+    }
+    $choiceCompletionPrefix = ''
+    if ($wordToComplete -match '^(--[^=]+)=(.*)$') {
+        $choiceFlag = $Matches[1]
+        $choicePrefix = $Matches[2]
+        $choiceCompletionPrefix = "$choiceFlag="
+    }
+
+    for ($i = 1; $i -lt $commandElements.Count; $i++) {
+        $element = if ($commandElements[$i] -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+            $commandElements[$i].Value
+        } else {
+            $commandElements[$i].Extent.Text
+        }
+        if ($i -eq $commandElements.Count - 1 -and $hasCurrentWord) { break }
+        if ($element -like "-*") {
+            $flag = ($element -split '=', 2)[0]
+            if ($element -notlike '*=*' -and $valueOptions -contains $flag) {
+                if ($i -eq $previousElementIndex -and $requiredValueOptions -contains $flag) {
+                    $pendingRequiredValue = $true
+                }
+                $i++
+            }
+            continue
+        }
+
+${commandPathUpdate}
+    }
+
+    if ($previousElement -match '^-[^-].+$') {
+        $shortGroup = $previousElement.Substring(1)
+        for ($shortIndex = 0; $shortIndex -lt $shortGroup.Length; $shortIndex++) {
+            $shortFlag = "-$($shortGroup[$shortIndex])"
+            if ($valueOptions -contains $shortFlag) {
+                if ($shortIndex -eq $shortGroup.Length - 1) {
+                    $choiceFlag = $shortFlag
+                }
+                break
+            }
+        }
+    }
+
+    if ($wordToComplete -match '^-[^-].+$') {
+        $shortGroup = $wordToComplete.Substring(1)
+        for ($shortIndex = 0; $shortIndex -lt $shortGroup.Length; $shortIndex++) {
+            $shortFlag = "-$($shortGroup[$shortIndex])"
+            if ($valueOptions -contains $shortFlag) {
+                $choiceFlag = $shortFlag
+                $choicePrefix = $shortGroup.Substring($shortIndex + 1)
+                $choiceCompletionPrefix = "-$($shortGroup.Substring(0, $shortIndex + 1))"
+                break
+            }
+        }
+    }
+
+${choiceCompletion}
+    if ($pendingRequiredValue) { return }
     
     # Root command
     if ($commandPath -eq "") {
-         $completions = @(${program.commands.map((c) => `'${c.name()}'`).join(",")}, ${program.options.map((o) => `'${o.flags.split(" ")[0]}'`).join(",")}) 
+         $completions = ${formatPowerShellArray(root.completions)}
          $completions | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
             [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterName', $_)
          }
     }
     
-    ${rootBody}
+    ${completionBodies}
 }
 `;
 }
 
-function generateFishCompletion(program: Command): string {
-  const rootCmd = program.name();
-  const segments: string[] = [];
+function escapeFishDescription(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/'/g, "'\\''");
+}
 
-  const visit = (cmd: Command, parents: string[]) => {
-    const cmdName = cmd.name();
+function quoteFishCompletionChoice(value: string): string {
+  // Fish evaluates -a expressions during completion; single quotes keep choices as inert values.
+  return `'${value.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+}
 
-    // Root logic
-    if (parents.length === 0) {
-      // Subcommands of root
-      for (const sub of cmd.commands) {
-        segments.push(
-          buildFishSubcommandCompletionLine({
-            rootCmd,
-            condition: "__fish_use_subcommand",
-            name: sub.name(),
-            description: sub.description(),
-          }),
-        );
+function escapeFishDoubleQuotedArgument(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$/g, "\\$");
+}
+
+function generateFishPathHelper(rootCmd: string, tree: ShellCompletionCommandTree): string {
+  const paths = tree.descendants.flatMap((context) =>
+    context.pathVariants.map((segments) => ({
+      path: quoteFishCompletionChoice(segments.join(" ")),
+      valueOptions: context.valueOptions.map(quoteFishCompletionChoice).join(" "),
+    })),
+  );
+  const pathOptions = paths
+    .map(
+      ({ path, valueOptions }) => `      case ${path}\n        set value_options ${valueOptions}`,
+    )
+    .join("\n");
+  const updatePath = paths.length
+    ? `
+    switch (string join " " $command_tokens)
+${pathOptions}
+    end`
+    : "";
+  const rejectDescendantCommands = paths.length
+    ? `
+  if test (count $command_tokens) -gt (count $expected)
+    set -l next_index (math (count $expected) + 1)
+    set -l candidate_path (string join " " $expected $command_tokens[$next_index])
+    switch "$candidate_path"
+      case ${paths.map(({ path }) => path).join(" ")}
+        return 1
+    end
+  end`
+    : "";
+  // The destination's options cannot describe tokens before a shadowing child.
+  // Advance the active option contract only after consuming each command word.
+  return `
+function __${rootCmd}_command_path_matches
+  set -l expected $argv
+  set -l value_options ${tree.root.valueOptions.map(quoteFishCompletionChoice).join(" ")}
+  set -l tokens (commandline -opc)
+  set -e tokens[1]
+  set -l command_tokens
+  set -l skip_next 0
+  for token in $tokens
+    if test $skip_next -eq 1
+      set skip_next 0
+      continue
+    end
+    set -l flag (string split -m1 "=" -- $token)[1]
+    if contains -- $flag $value_options
+      if not string match -q -- "*=*" $token
+        set skip_next 1
+      end
+      continue
+    end
+    if string match -q -- "-*" $token
+      continue
+    end
+    set -a command_tokens $token
+${updatePath}
+  end
+  if test (count $expected) -gt 0
+    for i in (seq (count $expected))
+      if test "$command_tokens[$i]" != "$expected[$i]"
+        return 1
+      end
+    end
+  end
+${rejectDescendantCommands}
+  return 0
+end
+`;
+}
+
+function generateFishCompletion(tree: ShellCompletionCommandTree): string {
+  const { root, descendants } = tree;
+  const rootCmd = root.command.name();
+  const segments: string[] = [generateFishPathHelper(rootCmd, tree)];
+
+  for (const context of [root, ...descendants]) {
+    const cmd = context.command;
+    // One condition per alias-expanded parent path so completion keeps working
+    // after the user typed an alias segment.
+    const conditions = context.pathVariants.map((parents) =>
+      `__${rootCmd}_command_path_matches ${parents.join(" ")}`.trimEnd(),
+    );
+    for (const condition of conditions) {
+      for (const sub of visibleCompletionCommands(cmd)) {
+        for (const name of commandNameVariants(sub)) {
+          const description = escapeFishDescription(sub.description());
+          segments.push(
+            `complete -c ${rootCmd} -n "${condition}" -a "${name}" -d '${description}'\n`,
+          );
+        }
       }
-      // Options of root
-      for (const opt of cmd.options) {
-        segments.push(
-          buildFishOptionCompletionLine({
-            rootCmd,
-            condition: "__fish_use_subcommand",
-            flags: opt.flags,
-            description: opt.description,
-          }),
-        );
-      }
-    } else {
-      // Subcommands
-      for (const sub of cmd.commands) {
-        segments.push(
-          buildFishSubcommandCompletionLine({
-            rootCmd,
-            condition: `__fish_seen_subcommand_from ${cmdName}`,
-            name: sub.name(),
-            description: sub.description(),
-          }),
-        );
-      }
-      // Options
-      for (const opt of cmd.options) {
-        segments.push(
-          buildFishOptionCompletionLine({
-            rootCmd,
-            condition: `__fish_seen_subcommand_from ${cmdName}`,
-            flags: opt.flags,
-            description: opt.description,
-          }),
-        );
+      for (const { option: opt, flags } of completionOptions(cmd).filter(
+        ({ option }) => !option.hidden,
+      )) {
+        const description = escapeFishDescription(opt.description);
+        const choices = opt.argChoices?.length
+          ? escapeFishDoubleQuotedArgument(opt.argChoices.map(quoteFishCompletionChoice).join(" "))
+          : undefined;
+        let line = `complete -c ${rootCmd} -n "${condition}"`;
+        for (const flag of flags) {
+          line += flag.startsWith("--") ? ` -l ${flag.slice(2)}` : ` -s ${flag.slice(1)}`;
+        }
+        if (opt.required) {
+          line += " -r";
+        }
+        if (choices) {
+          line += ` -f -a "${choices}"`;
+        }
+        line += ` -d '${description}'\n`;
+        if (choices && !opt.required) {
+          // Fish only binds separated values to required options; keep Commander optional values optional.
+          const pendingOption = `contains -- (commandline -opc)[-1] ${flags.join(" ")}`;
+          line += `complete -c ${rootCmd} -n "${condition}; and ${pendingOption}" -f -a "${choices}" -d '${description}'\n`;
+        }
+        segments.push(line);
       }
     }
-
-    for (const sub of cmd.commands) {
-      visit(sub, [...parents, cmdName]);
-    }
-  };
-
-  visit(program, []);
+  }
   return segments.join("");
 }

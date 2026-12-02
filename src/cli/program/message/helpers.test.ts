@@ -1,243 +1,311 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { Command } from "commander";
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest";
+import { addTestHook, createMockPluginRegistry } from "../../../plugins/hooks.test-helpers.js";
+import { ExpectedCliError } from "../../expected-cli-error.js";
+import {
+  applyResolvedCommandOutputMode,
+  withConsoleLogsRoutedToStderrForJson,
+} from "../../json-output-mode.js";
 
-const messageCommandMock = vi.fn(async () => {});
-vi.mock("../../../commands/message.js", () => ({
-  messageCommand: messageCommandMock,
-}));
+const messageCommandMock = vi.fn(
+  async (_options: Record<string, unknown>): Promise<unknown> => undefined,
+);
+// mock-isolation: Parser fixtures capture dispatch without executing channel sends.
+vi.mock("../../../commands/message.js", () => ({ messageCommand: messageCommandMock }));
+
+const ensureConfigReadyMock = vi.fn(async () => {});
+vi.mock("../config-guard.js", () => ({ ensureConfigReady: ensureConfigReadyMock }));
 
 const getChannelPluginMock = vi.fn();
-vi.mock("../../../channels/plugins/index.js", () => ({
-  getChannelPlugin: getChannelPluginMock,
+// mock-isolation: Action support comes from synthetic plugins, not the runtime registry.
+vi.mock("../../../channels/plugins/index.js", () => ({ getChannelPlugin: getChannelPluginMock }));
+
+// mock-isolation: Terminal styling and verbose state must not affect parser output assertions.
+vi.mock("../../../globals.js", () => ({ danger: (s: string) => s, setVerbose: vi.fn() }));
+
+const pluginRegistry = createMockPluginRegistry([]);
+const loadPluginRegistryHandleMock = vi.fn(() => pluginRegistry);
+// mock-isolation: Message helper fixtures use empty config without reading operator state.
+vi.mock("../../../config/config.js", () => ({
+  getRuntimeConfig: () => ({}),
+  loadConfig: () => ({}),
+  captureRuntimeConfigAsyncReader: () => async () => ({}),
+}));
+vi.mock("../../../plugins/channel-plugin-ids.js", () => ({
+  resolveConfiguredChannelPluginIds: () => ["configured-channel"],
+  resolveDiscoverableScopedChannelPluginIds: (params: { channelIds: string[] }) =>
+    params.channelIds,
+}));
+vi.mock("../../../plugins/loader.js", () => ({
+  loadPluginRegistryHandle: loadPluginRegistryHandleMock,
 }));
 
-vi.mock("../../../globals.js", () => ({
-  danger: (s: string) => s,
-  setVerbose: vi.fn(),
-}));
-
-vi.mock("../../plugin-registry.js", () => ({
-  ensurePluginRegistryLoaded: vi.fn(),
-}));
-const { ensurePluginRegistryLoaded } = await import("../../plugin-registry.js");
-
-const hasHooksMock = vi.fn((_hookName: string) => false);
 const runGatewayStopMock = vi.fn(
-  async (_event: { reason?: string }, _ctx: Record<string, unknown>) => {},
+  async (_eventValue: { reason?: string }, _ctx: Record<string, unknown>) => {},
 );
-const runGlobalGatewayStopSafelyMock = vi.fn(
-  async (params: {
-    event: { reason?: string };
-    ctx: Record<string, unknown>;
-    onError?: (err: unknown) => void;
-  }) => {
-    if (!hasHooksMock("gateway_stop")) {
-      return;
-    }
-    try {
-      await runGatewayStopMock(params.event, params.ctx);
-    } catch (err) {
-      params.onError?.(err);
-    }
-  },
-);
-vi.mock("../../../plugins/hook-runner-global.js", () => ({
-  runGlobalGatewayStopSafely: runGlobalGatewayStopSafelyMock,
+const hookErrorMock = vi.hoisted(() => vi.fn());
+// mock-isolation: Hook failures are captured without configuring process-global log sinks.
+vi.mock("../../../logging/subsystem.js", () => ({
+  createSubsystemLogger: () => ({ debug: vi.fn(), warn: hookErrorMock, error: hookErrorMock }),
 }));
 
-const exitMock = vi.fn((): never => {
+function registerStopHook() {
+  addTestHook({
+    registry: pluginRegistry,
+    pluginId: "test-plugin",
+    hookName: "gateway_stop",
+    handler: runGatewayStopMock,
+  });
+}
+
+const exitMock = vi.fn((_code: number): never => {
   throw new Error("exit");
 });
 const errorMock = vi.fn();
 const runtimeMock = { log: vi.fn(), error: errorMock, exit: exitMock };
-vi.mock("../../../runtime.js", () => ({
+vi.mock("../../../runtime.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../runtime.js")>()),
   defaultRuntime: runtimeMock,
 }));
 
-vi.mock("../../deps.js", () => ({
-  createDefaultDeps: () => ({}),
+// Forward to the same synchronous-throwing exit mock: runMessageAction only defers the
+// real exit via the one-shot output drain, which these tests don't exercise directly.
+vi.mock("../../one-shot-exit.js", () => ({
+  requestExitAfterOneShotOutput: (runtime: { exit: (code: number) => never }, exitCode = 0) => {
+    runtime.exit(exitCode);
+    return true;
+  },
 }));
 
-const { createMessageCliHelpers } = await import("./helpers.js");
+// mock-isolation: Captured command dispatch does not need installed runtime providers.
+vi.mock("../../deps.js", () => ({ createDefaultDeps: () => ({}) }));
 
-const baseSendOptions = {
-  channel: "discord",
-  target: "123",
-  message: "hi",
-};
+const { registerMessageCommands } = await import("../register.message.js");
+const { formatCliJsonFailure, ReportedCliCommandError } = await import("../../failure-output.js");
+const { initializeGlobalHookRunner, resetGlobalHookRunner } =
+  await import("../../../plugins/hook-runner-global.js");
+afterEach(resetGlobalHookRunner);
 
-function createRunMessageAction() {
-  const fakeCommand = { help: vi.fn() } as never;
-  return createMessageCliHelpers(fakeCommand, "discord").runMessageAction;
+const baseSendOptions = { channel: "discord", target: "123", message: "hi" };
+
+async function parseAction(action: string, opts: Record<string, unknown>) {
+  const program = new Command().exitOverride().configureOutput({ writeErr: () => undefined });
+  registerMessageCommands(program, {
+    programVersion: "test",
+    messageChannelOptions: "discord|telegram",
+    agentChannelOptions: "last|discord|telegram",
+  });
+  const commandPath = action === "list-pins" ? ["pins"] : action.split("-");
+  let command = program.commands.find((candidate) => candidate.name() === "message");
+  for (const name of commandPath) {
+    command = command?.commands.find((candidate) => candidate.name() === name);
+  }
+  if (!command) {
+    throw new Error(`unknown message fixture action: ${action}`);
+  }
+  const defaults: Record<string, unknown> = {
+    pollQuestion: "Ship it?",
+    pollOption: ["Yes", "No"],
+    threadName: "ops",
+  };
+  const argv = ["message", ...commandPath];
+  for (const [key, value] of Object.entries({ ...defaults, ...opts })) {
+    const option = command.options.find((candidate) => candidate.attributeName() === key);
+    if (!option || value === undefined) {
+      continue;
+    }
+    const flag = option.long;
+    if (!flag) {
+      throw new Error(`missing fixture option flag: ${key}`);
+    }
+    if (value === true) {
+      argv.push(flag);
+    } else if (typeof value === "string" || Array.isArray(value)) {
+      const values = typeof value === "string" ? [value] : value;
+      if (option.variadic) {
+        argv.push(flag, ...values);
+      } else {
+        argv.push(...values.map((item) => `${flag}=${item}`));
+      }
+    } else if (value !== false) {
+      // Exercise typed-invalid values through Commander's public option API.
+      command.setOptionValue(key, value);
+    }
+  }
+  return program.parseAsync(argv, { from: "user" });
 }
 
 async function runSendAction(opts: Record<string, unknown> = {}) {
-  const runMessageAction = createRunMessageAction();
-  await expect(runMessageAction("send", { ...baseSendOptions, ...opts })).rejects.toThrow("exit");
+  await runAction("send", { ...baseSendOptions, ...opts });
 }
 
-function mockChannelExecutionModes(modes: Record<string, "gateway" | "local"> = {}) {
+async function runAction(action: string, opts: Record<string, unknown>) {
+  await expect(parseAction(action, opts)).rejects.toThrow("exit");
+}
+
+function registerRootStopHook() {
+  const rootStop = vi.fn();
+  initializeGlobalHookRunner(
+    createMockPluginRegistry([
+      { hookName: "gateway_stop", handler: rootStop, pluginId: "process-root" },
+    ]),
+  );
+  return rootStop;
+}
+
+function mockChannelExecutionModes(modes: Record<string, "gateway" | "local">) {
   getChannelPluginMock.mockImplementation((id: string) => ({
-    actions: {
-      resolveExecutionMode: () => modes[id] ?? "local",
-    },
+    actions: { resolveExecutionMode: () => modes[id] ?? "local" },
   }));
 }
 
-function expectNoAccountFieldInPassedOptions() {
-  const passedOpts = (
-    messageCommandMock.mock.calls as unknown as Array<[Record<string, unknown>]>
-  )?.[0]?.[0];
-  if (passedOpts === undefined) {
-    throw new Error("expected message command call");
-  }
-  expect(passedOpts).not.toHaveProperty("account");
+function expectMessageCommandOptions(expected: Record<string, unknown>): void {
+  expect(messageCommandMock).toHaveBeenCalledWith(
+    expect.objectContaining(expected),
+    expect.anything(),
+    expect.anything(),
+  );
+  expect(messageCommandMock.mock.calls[0]?.[0]).not.toHaveProperty("account");
 }
 
-function requireRecord(value: unknown, label: string): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new Error(`expected ${label} to be an object`);
-  }
-  return value as Record<string, unknown>;
+function expectRegistryLoad(pluginIds: string[]): void {
+  expect(loadPluginRegistryHandleMock).toHaveBeenCalledWith(
+    expect.objectContaining({ onlyPluginIds: pluginIds, throwOnLoadError: true }),
+  );
+  expect(ensureConfigReadyMock).toHaveBeenCalledBefore(loadPluginRegistryHandleMock);
 }
 
-function expectMessageCommandOptions(expected: Record<string, unknown>, callIndex = 0): void {
-  const call = (messageCommandMock.mock.calls as unknown[][])[callIndex];
-  if (!call) {
-    throw new Error(`expected messageCommand call ${callIndex}`);
-  }
-  const options = requireRecord(call[0], `messageCommand options ${callIndex}`);
-  for (const [key, expectedValue] of Object.entries(expected)) {
-    expect(options[key], `messageCommand options.${key}`).toEqual(expectedValue);
-  }
-  if (call[1] == null) {
-    throw new Error("expected messageCommand runtime");
-  }
-  if (call[2] == null) {
-    throw new Error("expected messageCommand deps");
+function expectConfigReady(action: string, validateConfigOnly: boolean, json = false): void {
+  expect(ensureConfigReadyMock).toHaveBeenCalledExactlyOnceWith({
+    runtime: runtimeMock,
+    commandPath: ["message", action],
+    measure: expect.any(Function),
+    suppressDoctorStdout: json,
+    validateConfigOnly,
+  });
+  if (!json) {
+    expect(ensureConfigReadyMock).toHaveBeenCalledBefore(messageCommandMock);
   }
 }
 
-describe("runMessageAction", () => {
+async function expectRejectedBeforeDispatch(run: Promise<unknown>, error: string): Promise<void> {
+  await expect(run).rejects.toBeInstanceOf(ExpectedCliError);
+  await expect(run).rejects.toThrow(error);
+  expect(loadPluginRegistryHandleMock).not.toHaveBeenCalled();
+  expect(messageCommandMock).not.toHaveBeenCalled();
+}
+
+function mockResult(action: string, payload: unknown, extra: Record<string, unknown> = {}) {
+  messageCommandMock.mockResolvedValueOnce({
+    kind: ["send", "broadcast"].includes(action) ? action : "action",
+    channel: "telegram",
+    action,
+    to: "123",
+    handledBy: "core",
+    payload,
+    dryRun: false,
+    ...extra,
+  });
+}
+
+describe("message actions through the CLI parser", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     getChannelPluginMock.mockReset();
     mockChannelExecutionModes({ telegram: "gateway" });
-    messageCommandMock.mockClear().mockResolvedValue(undefined);
-    hasHooksMock.mockClear().mockReturnValue(false);
-    runGatewayStopMock.mockClear().mockResolvedValue(undefined);
-    runGlobalGatewayStopSafelyMock.mockClear();
-    exitMock.mockClear().mockImplementation((): never => {
-      throw new Error("exit");
-    });
+    ensureConfigReadyMock.mockReset().mockResolvedValue(undefined);
+    messageCommandMock.mockResolvedValue(undefined);
+    pluginRegistry.typedHooks.length = 0;
+    resetGlobalHookRunner();
+    runGatewayStopMock.mockResolvedValue(undefined);
   });
 
-  it("calls exit(0) after successful message delivery", async () => {
-    await runSendAction();
-
-    expect(ensurePluginRegistryLoaded).toHaveBeenCalledWith({
-      scope: "configured-channels",
-      onlyChannelIds: ["discord"],
-    });
-    expect(exitMock).toHaveBeenCalledOnce();
-    expect(exitMock).toHaveBeenCalledWith(0);
-  });
-
-  it("loads configured channel plugins when no target channel is known yet", async () => {
-    await runSendAction({ channel: undefined });
-
-    expect(ensurePluginRegistryLoaded).toHaveBeenCalledWith({
-      scope: "configured-channels",
-    });
-  });
-
-  it("narrows plugin loading from a channel-prefixed target", async () => {
-    await runSendAction({ channel: undefined, target: "discord:channel:12345" });
-
-    expect(ensurePluginRegistryLoaded).toHaveBeenCalledWith({
-      scope: "configured-channels",
-      onlyChannelIds: ["discord"],
-    });
-  });
-
-  it("skips local plugin preload for any gateway-owned scoped channel action", async () => {
-    mockChannelExecutionModes({ discord: "gateway" });
-
-    await runSendAction({ target: "channel:12345" });
-
-    expect(ensurePluginRegistryLoaded).not.toHaveBeenCalled();
-    expectMessageCommandOptions({
-      action: "send",
+  it.each([
+    { name: "sent", status: "sent" as const, exitCode: 0 },
+    { name: "suppressed", status: "suppressed" as const, exitCode: 1 },
+    { name: "failed", status: "failed" as const, exitCode: 1 },
+    { name: "partial_failed", status: "partial_failed" as const, exitCode: 1 },
+    { name: "dry-run", status: undefined, dryRun: true, exitCode: 0 },
+  ])("propagates $name send outcomes", async ({ status, dryRun, exitCode }) => {
+    const sendResult = {
       channel: "discord",
-      target: "channel:12345",
-      message: "hi",
+      to: "channel:123",
+      via: "direct" as const,
+      mediaUrl: null,
+      deliveryStatus: status,
+    };
+    mockResult("send", sendResult, {
+      channel: "discord",
+      to: "channel:123",
+      sendResult,
+      dryRun: Boolean(dryRun),
     });
-    expect(exitMock).toHaveBeenCalledWith(0);
+    await runSendAction({ target: "channel:123", dryRun });
+    expect(exitMock).toHaveBeenCalledWith(exitCode);
   });
 
-  it("keeps broadcast on the local preload path for same-channel prefixed targets", async () => {
-    const runMessageAction = createRunMessageAction();
-
+  it.each(["", "   "])("rejects blank channel %j before startup", async (channel) => {
     await expect(
-      runMessageAction("broadcast", {
-        targets: ["telegram:1", "telegram:2"],
-        message: "hi",
-      }),
-    ).rejects.toThrow("exit");
+      parseAction("send", { ...baseSendOptions, channel, target: "channel:123" }),
+    ).rejects.toThrow("--channel must not be blank");
+    expect(loadPluginRegistryHandleMock).not.toHaveBeenCalled();
+    expect(messageCommandMock).not.toHaveBeenCalled();
+  });
 
-    expect(ensurePluginRegistryLoaded).toHaveBeenCalledWith({
-      scope: "configured-channels",
-      onlyChannelIds: ["telegram"],
-    });
-    expectMessageCommandOptions({
-      action: "broadcast",
-      targets: ["telegram:1", "telegram:2"],
-      message: "hi",
-    });
+  it.each([
+    ["disabled reaction", "react", { ok: false, hint: "Reactions are disabled." }, 1],
+    ["rejected added reaction", "react", { ok: false, warning: "Unavailable", added: "✅" }, 1],
+    ["rejected delete", "delete", { ok: false, deleted: false, warning: "Not deleted" }, 1],
+    ["rejected send", "send", { ok: false, error: "Message rejected" }, 1],
+    ["successful reaction", "react", { ok: true, added: "✅" }, 0],
+    ["legacy reaction", "react", { added: "✅" }, 0],
+    ["non-boolean outcome", "react", { ok: "false", added: "✅" }, 0],
+    ["dry-run", "react", { ok: false, error: "Not executed" }, 0],
+  ] as const)("propagates %s", async (name, action, payload, exitCode) => {
+    const dryRun = name === "dry-run";
+    mockResult(action, payload, { handledBy: "plugin", dryRun });
+    const opts = {
+      react: { messageId: "456", emoji: "✅" },
+      delete: { messageId: "456" },
+      send: { message: "hello" },
+    }[action];
+    await runAction(action, { channel: "telegram", target: "123", ...opts, dryRun });
+    expect(exitMock).toHaveBeenCalledWith(exitCode);
+  });
+
+  it.each([
+    ["123", "configured-channel"],
+    ["discord:channel:12345", "discord"],
+  ])("scopes plugin loading for target %s", async (target, pluginId) => {
+    await runSendAction({ channel: undefined, target });
+    expectRegistryLoad([pluginId]);
   });
 
   it("keeps unknown actions on the local preload path", async () => {
-    mockChannelExecutionModes({ discord: "gateway" });
-    const runMessageAction = createRunMessageAction();
-
-    await expect(
-      runMessageAction("custom-action", {
-        ...baseSendOptions,
-        target: "channel:12345",
-      }),
-    ).rejects.toThrow("exit");
-
-    expect(ensurePluginRegistryLoaded).toHaveBeenCalledWith({
-      scope: "configured-channels",
-      onlyChannelIds: ["discord"],
+    getChannelPluginMock.mockReturnValue({
+      actions: {
+        resolveExecutionMode: () => "gateway",
+        resolveCliActionRequest: ({ args }: { args: Record<string, unknown> }) => ({
+          action: "custom-action",
+          args,
+        }),
+      },
     });
+    await runAction("thread-create", { ...baseSendOptions, target: "channel:12345" });
+    expectRegistryLoad(["discord"]);
     expectMessageCommandOptions({ action: "custom-action" });
   });
 
   it("preloads when the scoped channel plugin is not cheaply available", async () => {
     getChannelPluginMock.mockReturnValue(undefined);
-
     await runSendAction({ target: "channel:12345" });
-
-    expect(ensurePluginRegistryLoaded).toHaveBeenCalledWith({
-      scope: "configured-channels",
-      onlyChannelIds: ["discord"],
-    });
+    expectRegistryLoad(["discord"]);
   });
 
-  it("keeps target-prefixed Telegram sends from local plugin preload", async () => {
-    await runSendAction({ channel: undefined, target: "telegram:12345" });
-
-    expect(ensurePluginRegistryLoaded).not.toHaveBeenCalled();
-    expectMessageCommandOptions({
-      action: "send",
-      target: "telegram:12345",
-      message: "hi",
-    });
-    expect(exitMock).toHaveBeenCalledWith(0);
-  });
-
-  it("keeps explicit Telegram sends on the normal command path without local plugin preload", async () => {
-    await runSendAction({
+  it.each([
+    { channel: "discord", target: "channel:12345" },
+    { channel: undefined, target: "telegram:12345" },
+    {
       channel: "telegram",
       account: "default",
       target: "@ops",
@@ -245,211 +313,184 @@ describe("runMessageAction", () => {
       presentation: '{"blocks":[{"type":"buttons","buttons":[{"label":"OK","value":"ok"}]}]}',
       delivery: '{"pin":true}',
       forceDocument: true,
-    });
-
-    expect(ensurePluginRegistryLoaded).not.toHaveBeenCalled();
+    },
+  ])("skips local preload for gateway-owned send to $target", async (options) => {
+    const rootStop = registerRootStopHook();
+    mockChannelExecutionModes({ discord: "gateway", telegram: "gateway" });
+    const { account, media, ...opts } = { account: undefined, media: undefined, ...options };
+    await runSendAction({ account, media, ...opts });
+    expectConfigReady("send", true);
+    expect(loadPluginRegistryHandleMock).not.toHaveBeenCalled();
+    const { channel, ...expectedOpts } = opts;
     expectMessageCommandOptions({
       action: "send",
-      channel: "telegram",
-      accountId: "default",
-      target: "@ops",
+      ...expectedOpts,
+      ...(channel === undefined ? {} : { channel }),
+      accountId: account,
       message: "hi",
-      media: "./diagram.png",
-      presentation: '{"blocks":[{"type":"buttons","buttons":[{"label":"OK","value":"ok"}]}]}',
-      delivery: '{"pin":true}',
-      forceDocument: true,
+      mediaUrls: media ? [media] : undefined,
     });
-    expectNoAccountFieldInPassedOptions();
+    expect(rootStop).not.toHaveBeenCalled();
     expect(exitMock).toHaveBeenCalledWith(0);
   });
 
   it("keeps Telegram dry-runs on the local preload path for local validation", async () => {
-    await runSendAction({
-      channel: "telegram",
-      target: "@ops",
-      dryRun: true,
-    });
-
-    expect(ensurePluginRegistryLoaded).toHaveBeenCalledWith({
-      scope: "configured-channels",
-      onlyChannelIds: ["telegram"],
-    });
+    await runSendAction({ channel: "telegram", target: "@ops", dryRun: true });
+    expectConfigReady("send", false);
+    expectRegistryLoad(["telegram"]);
     expect(messageCommandMock).toHaveBeenCalledTimes(1);
   });
 
-  it("loads configured channel plugins for mixed broadcast target prefixes", async () => {
-    const runMessageAction = createRunMessageAction();
-
-    await expect(
-      runMessageAction("broadcast", {
-        targets: ["discord:channel:1", "telegram:123"],
-        message: "hi",
-      }),
-    ).rejects.toThrow("exit");
-
-    expect(ensurePluginRegistryLoaded).toHaveBeenCalledWith({
-      scope: "configured-channels",
-    });
-  });
-
   it("exits with failure when plugin registry loading fails before dispatch", async () => {
-    vi.mocked(ensurePluginRegistryLoaded).mockImplementationOnce(() => {
+    loadPluginRegistryHandleMock.mockImplementationOnce(() => {
       throw new Error("plugin load failed");
     });
-
     await runSendAction();
-
     expect(messageCommandMock).not.toHaveBeenCalled();
-    expect(errorMock).toHaveBeenCalledWith("Error: plugin load failed");
-    expect(exitMock).toHaveBeenCalledOnce();
-    expect(exitMock).toHaveBeenCalledWith(1);
-    expect(exitMock).not.toHaveBeenCalledWith(0);
+    expect(errorMock).toHaveBeenCalledWith("plugin load failed");
+    expect(exitMock).toHaveBeenCalledExactlyOnceWith(1);
   });
 
-  it("runs gateway_stop hooks before exit when registered", async () => {
-    hasHooksMock.mockReturnValueOnce(true);
-    await runSendAction();
+  it("reports JSON config failures once before plugin loading or message dispatch", async () => {
+    const error = new Error("config admission failed");
+    ensureConfigReadyMock.mockRejectedValueOnce(error);
+    await withConsoleLogsRoutedToStderrForJson(
+      ["node", "openclaw", "message", "send", "--json"],
+      async () => {
+        applyResolvedCommandOutputMode(true);
+        const caught = await parseAction("send", { ...baseSendOptions, json: true }).catch(
+          (err: unknown) => err,
+        );
+        assert.instanceOf(caught, ReportedCliCommandError);
+        expect(caught.cause).toBe(error);
+        expect(formatCliJsonFailure(caught)).toEqual({
+          ok: false,
+          error: { type: "cli_error", message: "config admission failed" },
+        });
+      },
+    );
+    expectConfigReady("send", false, true);
+    expect(loadPluginRegistryHandleMock).not.toHaveBeenCalled();
+    expect(messageCommandMock).not.toHaveBeenCalled();
+    expect(errorMock).toHaveBeenCalledExactlyOnceWith("config admission failed");
+    expect(exitMock).not.toHaveBeenCalled();
+  });
 
-    expect(runGatewayStopMock).toHaveBeenCalledWith({ reason: "cli message action complete" }, {});
+  it("rejects conflicting poll visibility flags before loading channel plugins", async () => {
+    const opts = { channel: "telegram", target: "123", pollAnonymous: true, pollPublic: true };
+    const error = "--poll-anonymous and --poll-public are mutually exclusive.";
+    await expectRejectedBeforeDispatch(parseAction("poll", opts), error);
+  });
+
+  it.each([
+    ["poll", "pollDurationHours", "1.5", "--poll-duration-hours must be a positive integer."],
+    ["poll", "pollDurationSeconds", "60s", "--poll-duration-seconds must be a positive integer."],
+    ["timeout", "durationMin", "5m", "--duration-min must be a non-negative integer."],
+    ["ban", "deleteDays", "7d", "--delete-days must be a non-negative integer."],
+    ["read", "limit", "10x", "--limit must be a positive integer."],
+    ["search", "limit", "10x", "--limit must be a positive integer."],
+    ["list-pins", "limit", "10x", "--limit must be a positive integer."],
+    ["reactions", "limit", "10x", "--limit must be a positive integer."],
+    ["thread-create", "autoArchiveMin", "60m", "--auto-archive-min must be a positive integer."],
+    ["thread-list", "limit", "10x", "--limit must be a positive integer."],
+    ["poll", "pollDurationHours", "0", "--poll-duration-hours must be a positive integer."],
+    ["poll", "pollDurationSeconds", "-1", "--poll-duration-seconds must be a positive integer."],
+    ["timeout", "durationMin", "", "--duration-min must be a non-negative integer."],
+    ["ban", "deleteDays", Number.NaN, "--delete-days must be a non-negative integer."],
+    ["read", "limit", 1.2, "--limit must be a positive integer."],
+    ["thread-create", "autoArchiveMin", null, "--auto-archive-min must be a positive integer."],
+  ] as const)("rejects invalid %s %s=%s", async (action, key, value, error) => {
+    await expectRejectedBeforeDispatch(
+      parseAction(action, {
+        ...baseSendOptions,
+        guildId: "g",
+        userId: "u",
+        query: "hello",
+        messageId: "m",
+        [key]: value,
+      }),
+      error,
+    );
+  });
+
+  it.each([
+    ["ban", "deleteDays"],
+    ["timeout", "durationMin"],
+  ])("allows zero %s duration", async (action, key) => {
+    const opts = { guildId: "g", userId: "u", [key]: "0" };
+    await runAction(action, opts);
+    expect(errorMock).not.toHaveBeenCalled();
+    expectMessageCommandOptions({ action, ...opts });
     expect(exitMock).toHaveBeenCalledWith(0);
   });
 
+  it("finalizes only the command's registry when a process root also has hooks", async () => {
+    const rootStop = registerRootStopHook();
+    registerStopHook();
+    await runSendAction();
+    expectConfigReady("send", false);
+    expectRegistryLoad(["discord"]);
+    expect(exitMock).toHaveBeenCalledExactlyOnceWith(0);
+    expect(runGatewayStopMock).toHaveBeenCalledOnce();
+    expect(runGatewayStopMock).toHaveBeenCalledWith({ reason: "cli message action complete" }, {});
+    expect(runGatewayStopMock).toHaveBeenCalledBefore(exitMock);
+    expect(rootStop).not.toHaveBeenCalled();
+  });
+
   it("skips gateway_stop hooks for read-only message reads", async () => {
-    hasHooksMock.mockReturnValueOnce(true);
-    const runMessageAction = createRunMessageAction();
-
-    await expect(
-      runMessageAction("read", {
-        channel: "discord",
-        target: "channel:123",
-        limit: 1,
-      }),
-    ).rejects.toThrow("exit");
-
-    expect(runGlobalGatewayStopSafelyMock).not.toHaveBeenCalled();
+    registerStopHook();
+    await runAction("read", { channel: "discord", target: "channel:123", limit: 1 });
     expect(runGatewayStopMock).not.toHaveBeenCalled();
     expect(exitMock).toHaveBeenCalledWith(0);
   });
 
-  it("bounds gateway_stop hooks so message actions still exit", async () => {
-    vi.useFakeTimers();
-    try {
-      hasHooksMock.mockReturnValueOnce(true);
-      runGatewayStopMock.mockImplementationOnce(() => new Promise(() => undefined));
-      const runMessageAction = createRunMessageAction();
-
-      const pending = expect(runMessageAction("send", baseSendOptions)).rejects.toThrow("exit");
-      await vi.advanceTimersByTimeAsync(2500);
-      await pending;
-
-      expect(errorMock).toHaveBeenCalledWith("gateway_stop hook exceeded 2500ms; continuing");
-      expect(exitMock).toHaveBeenCalledWith(0);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("calls exit(1) when message delivery fails", async () => {
-    messageCommandMock.mockRejectedValueOnce(new Error("send failed"));
-    await runSendAction();
-
-    expect(errorMock).toHaveBeenCalledWith("Error: send failed");
-    expect(exitMock).toHaveBeenCalledOnce();
-    expect(exitMock).toHaveBeenCalledWith(1);
-  });
-
   it("runs gateway_stop hooks on failure before exit(1)", async () => {
-    hasHooksMock.mockReturnValueOnce(true);
+    registerStopHook();
     messageCommandMock.mockRejectedValueOnce(new Error("send failed"));
     await runSendAction();
-
     expect(runGatewayStopMock).toHaveBeenCalledWith({ reason: "cli message action complete" }, {});
-    expect(exitMock).toHaveBeenCalledWith(1);
+    expect(runGatewayStopMock).toHaveBeenCalledBefore(exitMock);
+    expect(errorMock).toHaveBeenCalledWith("send failed");
+    expect(exitMock).toHaveBeenCalledExactlyOnceWith(1);
   });
 
-  it("logs gateway_stop failure and still exits with success code", async () => {
-    hasHooksMock.mockReturnValueOnce(true);
-    runGatewayStopMock.mockRejectedValueOnce(new Error("hook failed"));
-    await runSendAction();
-
-    expect(errorMock).toHaveBeenCalledWith("gateway_stop hook failed: Error: hook failed");
-    expect(exitMock).toHaveBeenCalledWith(0);
-  });
-
-  it("logs gateway_stop failure and preserves failure exit code when send fails", async () => {
-    hasHooksMock.mockReturnValueOnce(true);
-    messageCommandMock.mockRejectedValueOnce(new Error("send failed"));
-    runGatewayStopMock.mockRejectedValueOnce(new Error("hook failed"));
-    await runSendAction();
-
-    expect(errorMock).toHaveBeenNthCalledWith(1, "Error: send failed");
-    expect(errorMock).toHaveBeenNthCalledWith(2, "gateway_stop hook failed: Error: hook failed");
-    expect(exitMock).toHaveBeenCalledWith(1);
-  });
-
-  it("does not call exit(0) when the action throws", async () => {
-    messageCommandMock.mockRejectedValueOnce(new Error("boom"));
-    await runSendAction();
-
-    // exit should only be called once with code 1, never with 0
-    expect(exitMock).toHaveBeenCalledOnce();
-    expect(exitMock).not.toHaveBeenCalledWith(0);
-  });
-
-  it("does not call exit(0) if the error path returns", async () => {
-    messageCommandMock.mockRejectedValueOnce(new Error("boom"));
-    exitMock.mockClear().mockImplementation(() => undefined as never);
-    const runMessageAction = createRunMessageAction();
-    await expect(runMessageAction("send", baseSendOptions)).resolves.toBeUndefined();
-
-    expect(errorMock).toHaveBeenCalledWith("Error: boom");
-    expect(exitMock).toHaveBeenCalledOnce();
-    expect(exitMock).toHaveBeenCalledWith(1);
-    expect(exitMock).not.toHaveBeenCalledWith(0);
-  });
-
-  it("passes action and maps account to accountId", async () => {
-    const fakeCommand = { help: vi.fn() } as never;
-    const { runMessageAction } = createMessageCliHelpers(fakeCommand, "discord");
-
-    await expect(
-      runMessageAction("poll", {
-        channel: "discord",
-        target: "456",
-        account: "acct-1",
-        message: "hi",
-      }),
-    ).rejects.toThrow("exit");
-
-    expectMessageCommandOptions({
-      action: "poll",
-      channel: "discord",
-      target: "456",
-      accountId: "acct-1",
+  it("runs gateway_stop hooks before exit(1) for a failed broadcast result", async () => {
+    registerStopHook();
+    mockResult("broadcast", {
+      results: [
+        { channel: "telegram", to: "123", ok: true },
+        { channel: "telegram", to: "456", ok: false, error: "delivery failed" },
+      ],
+    });
+    await runAction("broadcast", {
+      channel: "telegram",
+      targets: ["123", "456"],
       message: "hi",
     });
-    // account key should be stripped in favor of accountId
-    expectNoAccountFieldInPassedOptions();
+    expect(runGatewayStopMock).toHaveBeenCalledOnce();
+    expect(runGatewayStopMock).toHaveBeenCalledBefore(exitMock);
+    expect(exitMock).toHaveBeenCalledExactlyOnceWith(1);
   });
 
-  it("strips non-string account values instead of passing accountId", async () => {
-    const runMessageAction = createRunMessageAction();
+  it.each([0, 1])("logs gateway_stop failure and preserves exit code %s", async (exitCode) => {
+    registerStopHook();
+    if (exitCode === 1) {
+      messageCommandMock.mockRejectedValueOnce(new Error("send failed"));
+    }
+    runGatewayStopMock.mockRejectedValueOnce(new Error("hook failed"));
+    await runSendAction();
+    if (exitCode === 1) {
+      expect(errorMock).toHaveBeenCalledWith("send failed");
+    }
+    expect(hookErrorMock).toHaveBeenCalledWith(expect.stringContaining("hook failed"));
+    expect(exitMock).toHaveBeenCalledWith(exitCode);
+  });
 
-    await expect(
-      runMessageAction("send", {
-        channel: "discord",
-        target: "789",
-        account: 42,
-        message: "hi",
-      }),
-    ).rejects.toThrow("exit");
-
-    expectMessageCommandOptions({
-      action: "send",
-      channel: "discord",
-      target: "789",
-      accountId: undefined,
-    });
-    expectNoAccountFieldInPassedOptions();
+  it.each([
+    ["poll", "acct-1", "acct-1"],
+    ["send", 42, undefined],
+  ] as const)("maps the %s account %s to accountId", async (action, account, accountId) => {
+    await runAction(action, { ...baseSendOptions, account });
+    expectMessageCommandOptions({ action, ...baseSendOptions, accountId });
   });
 });

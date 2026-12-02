@@ -1,15 +1,12 @@
-import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, expect, it, vi } from "vitest";
 
 const { createGoogleGenAIMock, generateContentMock } = vi.hoisted(() => {
-  const generateContentMock = vi.fn();
-  const createGoogleGenAIMock = vi.fn(() => {
-    return {
-      models: {
-        generateContent: generateContentMock,
-      },
-    };
-  });
-  return { createGoogleGenAIMock, generateContentMock };
+  const generateContent =
+    vi.fn<(request: GenerateContentRequest) => Promise<GoogleGenerateContentResponse>>();
+  const createGoogleGenAI = vi.fn((_config: GoogleGenAIConfig) => ({
+    models: { generateContent },
+  }));
+  return { createGoogleGenAIMock: createGoogleGenAI, generateContentMock: generateContent };
 });
 
 vi.mock("./google-genai-runtime.js", () => ({
@@ -18,261 +15,230 @@ vi.mock("./google-genai-runtime.js", () => ({
 
 import * as providerAuthRuntime from "openclaw/plugin-sdk/provider-auth-runtime";
 import { expectExplicitMusicGenerationCapabilities } from "openclaw/plugin-sdk/provider-test-contracts";
-import { buildGoogleMusicGenerationProvider } from "./music-generation-provider.js";
+import type { GoogleGenerateContentResponse } from "./generate-content-response.js";
+import { createGoogleMusicGenerationProviderMetadata } from "./generation-provider-metadata.js";
+import { googleMusicGenerationProvider } from "./music-generation-provider.js";
 
 type GoogleGenAIConfig = {
   apiKey?: string;
-  httpOptions?: {
-    baseUrl?: string;
+  httpOptions?: { baseUrl?: string; apiVersion?: string; timeout?: number };
+};
+type GenerateContentRequest = { model?: string; config?: unknown };
+
+type GoogleMusicCandidate = NonNullable<GoogleGenerateContentResponse["candidates"]>[number];
+
+function googleMusicResponse(
+  parts: NonNullable<GoogleMusicCandidate["content"]>["parts"],
+  finishReason?: string,
+): GoogleGenerateContentResponse {
+  return {
+    candidates: [{ content: { parts }, ...(finishReason === undefined ? {} : { finishReason }) }],
   };
-};
-
-type GenerateContentRequest = {
-  model?: string;
-  config?: unknown;
-};
-
-function lastGoogleGenAIConfig(): GoogleGenAIConfig {
-  const calls = createGoogleGenAIMock.mock.calls as unknown[][];
-  const config = calls.at(-1)?.[0];
-  if (!config) {
-    throw new Error("Expected GoogleGenAI config");
-  }
-  return config as GoogleGenAIConfig;
 }
 
-function firstGenerateContentRequest(): GenerateContentRequest {
-  const calls = generateContentMock.mock.calls as unknown[][];
-  const request = calls[0]?.[0];
-  if (!request) {
-    throw new Error("Expected generateContent request");
-  }
-  return request as GenerateContentRequest;
+function googleMusicAudioResponse(bytes = "mp3-bytes") {
+  return googleMusicResponse(
+    [{ inlineData: { data: Buffer.from(bytes).toString("base64"), mimeType: "audio/mpeg" } }],
+    "STOP",
+  );
 }
 
-describe("google music generation provider", () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-    generateContentMock.mockReset();
-    createGoogleGenAIMock.mockClear();
+async function expectGenerationError(message: string, calls = 1) {
+  await expect(generateMusic()).rejects.toThrow(message);
+  expect(generateContentMock).toHaveBeenCalledTimes(calls);
+}
+
+type GenerateMusicRequest = Parameters<(typeof googleMusicGenerationProvider)["generateMusic"]>[0];
+
+function generateMusic(overrides: Partial<GenerateMusicRequest> = {}) {
+  vi.spyOn(providerAuthRuntime, "resolveApiKeyForProvider").mockResolvedValue({
+    apiKey: "google-key",
+    source: "env",
+    mode: "api-key",
   });
-
-  afterAll(() => {
-    vi.doUnmock("./google-genai-runtime.js");
-    vi.resetModules();
+  return googleMusicGenerationProvider.generateMusic({
+    provider: "google",
+    model: "lyria-3-clip-preview",
+    prompt: "upbeat synthpop anthem",
+    cfg: {},
+    ...overrides,
   });
+}
 
-  it("declares explicit mode capabilities", () => {
-    expectExplicitMusicGenerationCapabilities(buildGoogleMusicGenerationProvider());
-  });
+function googleConfig(google: { apiKey?: string; baseUrl: string }): GenerateMusicRequest["cfg"] {
+  return { models: { providers: { google: { models: [], ...google } } } };
+}
 
-  it("submits generation and returns inline audio bytes plus lyrics", async () => {
-    vi.spyOn(providerAuthRuntime, "resolveApiKeyForProvider").mockResolvedValue({
-      apiKey: "google-key",
-      source: "env",
-      mode: "api-key",
+afterEach(() => {
+  vi.restoreAllMocks();
+  generateContentMock.mockReset();
+  createGoogleGenAIMock.mockClear();
+});
+
+afterAll(() => {
+  vi.doUnmock("./google-genai-runtime.js");
+  vi.resetModules();
+});
+
+it("keeps music format metadata independent between modes and provider instances", () => {
+  const metadata = [
+    createGoogleMusicGenerationProviderMetadata(),
+    createGoogleMusicGenerationProviderMetadata(),
+  ];
+  const formatsByMode = metadata.flatMap(({ capabilities }) => [
+    capabilities.generate?.supportedFormatsByModel,
+    capabilities.edit?.supportedFormatsByModel,
+  ]);
+  for (const formats of formatsByMode) {
+    expect(formats).toEqual({
+      "lyria-3-clip-preview": ["mp3"],
+      "lyria-3-pro-preview": ["mp3", "wav"],
     });
-    generateContentMock.mockResolvedValue({
-      candidates: [
-        {
-          content: {
-            parts: [
-              { text: "wake the city up" },
-              {
-                inlineData: {
-                  data: Buffer.from("mp3-bytes").toString("base64"),
-                  mimeType: "audio/mpeg",
-                },
-              },
-            ],
-          },
-        },
-      ],
-    });
+  }
+  expect(new Set(formatsByMode).size).toBe(4);
+  for (const model of ["lyria-3-clip-preview", "lyria-3-pro-preview"]) {
+    expect(new Set(formatsByMode.map((formats) => formats?.[model])).size).toBe(4);
+  }
+});
 
-    const provider = buildGoogleMusicGenerationProvider();
-    const result = await provider.generateMusic({
-      provider: "google",
-      model: "lyria-3-clip-preview",
-      prompt: "upbeat synthpop anthem",
-      cfg: {},
-      instrumental: true,
-    });
+it.each<{ model: string; format: NonNullable<GenerateMusicRequest["format"]> }>([
+  { model: "lyria-3-pro-preview", format: "wav" },
+  { model: "unlisted-lyria-model", format: "mp3" },
+])("accepts $format requests for $model", async ({ model, format }) => {
+  generateContentMock.mockResolvedValue(googleMusicAudioResponse());
 
-    const generateRequest = firstGenerateContentRequest();
-    expect(generateRequest.model).toBe("lyria-3-clip-preview");
-    expect(generateRequest.config).toEqual({
-      responseModalities: ["AUDIO", "TEXT"],
-    });
-    expect(result.tracks).toHaveLength(1);
-    expect(result.tracks[0]?.mimeType).toBe("audio/mpeg");
-    expect(result.lyrics).toEqual(["wake the city up"]);
-    expect(lastGoogleGenAIConfig().apiKey).toBe("google-key");
-  });
+  const result = await generateMusic({ model, format });
 
-  it("strips /v1beta suffix from configured baseUrl before passing to GoogleGenAI SDK", async () => {
-    vi.spyOn(providerAuthRuntime, "resolveApiKeyForProvider").mockResolvedValue({
-      apiKey: "google-key",
-      source: "env",
-      mode: "api-key",
-    });
-    generateContentMock.mockResolvedValue({
-      candidates: [
-        {
-          content: {
-            parts: [
-              {
-                inlineData: {
-                  data: Buffer.from("mp3-bytes").toString("base64"),
-                  mimeType: "audio/mpeg",
-                },
-              },
-            ],
-          },
-        },
-      ],
-    });
+  expect(result.tracks[0]?.buffer).toEqual(Buffer.from("mp3-bytes"));
+  expect(result.model).toBe(model);
+});
 
-    const provider = buildGoogleMusicGenerationProvider();
-    await provider.generateMusic({
-      provider: "google",
-      model: "lyria-3-clip-preview",
-      prompt: "ambient ocean",
-      cfg: {
-        models: {
-          providers: {
-            google: { baseUrl: "https://generativelanguage.googleapis.com/v1beta", models: [] },
-          },
-        },
-      },
-      instrumental: true,
-    });
+it("keeps unknown music models restricted to mp3 output", async () => {
+  await expect(generateMusic({ model: "unlisted-lyria-model", format: "wav" })).rejects.toThrow(
+    "Google music generation model unlisted-lyria-model supports mp3 output.",
+  );
+  expect(generateContentMock).not.toHaveBeenCalled();
+});
 
-    expect(lastGoogleGenAIConfig().httpOptions?.baseUrl).toBe(
-      "https://generativelanguage.googleapis.com",
-    );
-  });
-
-  it("does NOT strip /v1beta when it appears mid-path (end-anchor proof)", async () => {
-    vi.spyOn(providerAuthRuntime, "resolveApiKeyForProvider").mockResolvedValue({
-      apiKey: "google-key",
-      source: "env",
-      mode: "api-key",
-    });
-    generateContentMock.mockResolvedValue({
-      candidates: [
-        {
-          content: {
-            parts: [
-              { inlineData: { data: Buffer.from("x").toString("base64"), mimeType: "audio/mpeg" } },
-            ],
-          },
-        },
-      ],
-    });
-
-    const provider = buildGoogleMusicGenerationProvider();
-    await provider.generateMusic({
-      provider: "google",
-      model: "lyria-3-clip-preview",
-      prompt: "test",
-      cfg: {
-        models: {
-          providers: { google: { baseUrl: "https://proxy.example.com/v1beta/route", models: [] } },
-        },
-      },
-      instrumental: true,
-    });
-
-    expect(lastGoogleGenAIConfig().httpOptions?.baseUrl).toBe(
-      "https://proxy.example.com/v1beta/route",
-    );
-  });
-
-  it("passes baseUrl unchanged when no /v1beta suffix is present", async () => {
-    vi.spyOn(providerAuthRuntime, "resolveApiKeyForProvider").mockResolvedValue({
-      apiKey: "google-key",
-      source: "env",
-      mode: "api-key",
-    });
-    generateContentMock.mockResolvedValue({
-      candidates: [
-        {
-          content: {
-            parts: [
-              { inlineData: { data: Buffer.from("x").toString("base64"), mimeType: "audio/mpeg" } },
-            ],
-          },
-        },
-      ],
-    });
-
-    const provider = buildGoogleMusicGenerationProvider();
-    await provider.generateMusic({
-      provider: "google",
-      model: "lyria-3-clip-preview",
-      prompt: "test",
-      cfg: {
-        models: {
-          providers: {
-            google: { baseUrl: "https://generativelanguage.googleapis.com", models: [] },
-          },
-        },
-      },
-      instrumental: true,
-    });
-
-    expect(lastGoogleGenAIConfig().httpOptions?.baseUrl).toBe(
-      "https://generativelanguage.googleapis.com",
-    );
-  });
-
-  it("does not set baseUrl when none is configured", async () => {
-    vi.spyOn(providerAuthRuntime, "resolveApiKeyForProvider").mockResolvedValue({
-      apiKey: "google-key",
-      source: "env",
-      mode: "api-key",
-    });
-    generateContentMock.mockResolvedValue({
-      candidates: [
-        {
-          content: {
-            parts: [
-              { inlineData: { data: Buffer.from("x").toString("base64"), mimeType: "audio/mpeg" } },
-            ],
-          },
-        },
-      ],
-    });
-
-    const provider = buildGoogleMusicGenerationProvider();
-    await provider.generateMusic({
-      provider: "google",
-      model: "lyria-3-clip-preview",
-      prompt: "test",
-      cfg: {},
-      instrumental: true,
-    });
-
-    expect(lastGoogleGenAIConfig().httpOptions?.baseUrl).toBeUndefined();
-  });
-
-  it("rejects unsupported wav output on clip model", async () => {
-    vi.spyOn(providerAuthRuntime, "resolveApiKeyForProvider").mockResolvedValue({
-      apiKey: "google-key",
-      source: "env",
-      mode: "api-key",
-    });
-    const provider = buildGoogleMusicGenerationProvider();
-
-    await expect(
-      provider.generateMusic({
-        provider: "google",
-        model: "lyria-3-clip-preview",
-        prompt: "ambient ocean",
-        cfg: {},
-        format: "wav",
+it("advertises Gemini music generation with a config-only Google API key", async () => {
+  expect(
+    await googleMusicGenerationProvider.isConfiguredAsync?.({
+      cfg: googleConfig({
+        apiKey: "google-config-only-key",
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta",
       }),
-    ).rejects.toThrow("supports mp3 output");
+    }),
+  ).toBe(true);
+});
+
+it("submits generation and returns inline audio bytes plus lyrics", async () => {
+  expectExplicitMusicGenerationCapabilities(googleMusicGenerationProvider);
+  const audio = Buffer.from([0xfb, 0xff, 0x49, 0x44, 0x33, 0x04, 0x00, 0x00]);
+  generateContentMock.mockResolvedValue(
+    googleMusicResponse([
+      { text: "wake the city up" },
+      { inlineData: { data: audio.toString("base64url"), mimeType: "audio/mpeg" } },
+    ]),
+  );
+
+  const result = await generateMusic({
+    instrumental: true,
+    cfg: googleConfig({ baseUrl: "https://proxy.example.com/v1beta/route" }),
   });
+  expect(createGoogleGenAIMock.mock.calls.at(-1)?.[0].httpOptions).toMatchObject({
+    baseUrl: "https://proxy.example.com/v1beta/route",
+    apiVersion: "",
+  });
+  expect(generateContentMock.mock.calls[0]?.[0]).toEqual({
+    model: "lyria-3-clip-preview",
+    contents: expect.anything(),
+    config: { responseModalities: ["AUDIO", "TEXT"] },
+  });
+  expect(result.tracks).toHaveLength(1);
+  expect(result).toMatchObject({
+    tracks: [{ buffer: audio, mimeType: "audio/mpeg" }],
+    lyrics: ["wake the city up"],
+  });
+  expect(createGoogleGenAIMock.mock.calls.at(-1)?.[0].apiKey).toBe("google-key");
+});
+
+it.each([
+  [undefined, undefined, "v1beta"],
+  ["https://proxy.example.com", "https://proxy.example.com", "v1beta"],
+  ["https://proxy.example.com/v1beta", "https://proxy.example.com/v1beta", ""],
+  ["https://proxy.example.com/v1alpha", "https://proxy.example.com/v1alpha", ""],
+  ["https://proxy.example.com/v1", "https://proxy.example.com/v1", ""],
+])(
+  "preserves the SDK API version for base URL %s",
+  async (baseUrl, expectedBaseUrl, apiVersion) => {
+    generateContentMock.mockResolvedValue(googleMusicAudioResponse());
+
+    await generateMusic({ cfg: baseUrl ? googleConfig({ baseUrl }) : {} });
+
+    const httpOptions = createGoogleGenAIMock.mock.calls.at(-1)?.[0].httpOptions;
+    expect(httpOptions).toMatchObject({ apiVersion });
+    if (expectedBaseUrl) {
+      expect(httpOptions?.baseUrl).toBe(expectedBaseUrl);
+    } else {
+      expect(httpOptions).not.toHaveProperty("baseUrl");
+    }
+  },
+);
+
+it.each([
+  ["non-canonical pad bits", "ZE=="],
+  ["mixed alphabet", "aGVsbG8+_"],
+])("rejects %s in inline audio", async (_scenario, data) => {
+  generateContentMock.mockResolvedValue(
+    googleMusicResponse([{ inlineData: { data, mimeType: "audio/mpeg" } }], "STOP"),
+  );
+
+  await expectGenerationError("Generated music asset contains malformed base64 audio data");
+});
+
+it("shares the configured timeout budget across a no-audio retry", async () => {
+  vi.spyOn(performance, "now")
+    .mockReturnValueOnce(1_000)
+    .mockReturnValueOnce(1_000)
+    .mockReturnValue(2_500);
+  generateContentMock
+    .mockResolvedValueOnce(googleMusicResponse([{ text: "[Verse]\nNeon lights" }], "STOP"))
+    .mockResolvedValueOnce(googleMusicAudioResponse("recovered-audio"));
+
+  const result = await generateMusic({ timeoutMs: 5_000 });
+
+  expect(generateContentMock).toHaveBeenCalledTimes(2);
+  expect(result.tracks[0]?.buffer).toEqual(Buffer.from("recovered-audio"));
+  expect(createGoogleGenAIMock.mock.calls.map(([config]) => config.httpOptions?.timeout)).toEqual([
+    5_000, 3_500,
+  ]);
+});
+
+it("fails after one retry when Lyria keeps returning no audio", async () => {
+  generateContentMock.mockResolvedValue(
+    googleMusicResponse([{ text: "[Verse]\nStill no audio" }], "STOP"),
+  );
+
+  await expectGenerationError("Google music generation response missing audio data", 2);
+});
+
+it.each([
+  ["prompt blocked (SAFETY)", { promptFeedback: { blockReason: "SAFETY" } }],
+  ["generation stopped (SAFETY)", { candidates: [{ finishReason: "SAFETY" }] }],
+] satisfies Array<[string, GoogleGenerateContentResponse]>)(
+  "does not retry %s",
+  async (expectedError, response) => {
+    generateContentMock.mockResolvedValue(response);
+    await expectGenerationError(expectedError);
+  },
+);
+
+it("does not retry request errors", async () => {
+  generateContentMock.mockRejectedValue(new Error("HTTP 400 invalid request"));
+
+  await expectGenerationError("HTTP 400 invalid request");
+});
+
+it("rejects unsupported wav output on clip model", async () => {
+  await expect(generateMusic({ format: "wav" })).rejects.toThrow("supports mp3 output");
 });

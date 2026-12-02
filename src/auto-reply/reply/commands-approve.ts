@@ -1,33 +1,107 @@
+import { expectDefined } from "@openclaw/normalization-core";
+// Implements approval commands for pending exec, plugin, and OpenClaw change requests.
+import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
 import {
   getChannelPlugin,
   resolveChannelApprovalCapability,
 } from "../../channels/plugins/index.js";
-import { callGateway } from "../../gateway/call.js";
-import { GATEWAY_CLIENT_MODES, GATEWAY_CLIENT_NAMES } from "../../gateway/protocol/client-info.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { logVerbose } from "../../globals.js";
+import { canChannelEnforcePluginReviewerPolicy } from "../../infra/approval-channel-policy-support.js";
 import { isApprovalNotFoundError } from "../../infra/approval-errors.js";
-import { resolveApprovalCommandAuthorization } from "../../infra/channel-approval-auth.js";
+import {
+  isPendingSystemAgentApprovalOverGateway,
+  resolveApprovalOverGateway,
+} from "../../infra/approval-gateway-resolver.js";
+import type { ChannelApprovalKind } from "../../infra/approval-types.js";
 import { formatErrorMessage } from "../../infra/errors.js";
-import { normalizeLowercaseStringOrEmpty } from "../../shared/string-coerce.js";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
+import { isImplicitSameChatApprovalAuthorization } from "../../plugin-sdk/approval-auth-helpers.js";
+import { normalizeMessageChannel } from "../../utils/message-channel.js";
 import { resolveChannelAccountId } from "./channel-context.js";
-import { requireGatewayClientScope } from "./command-gates.js";
+import { commandReply, requireGatewayClientScope } from "./command-gates.js";
 import type { CommandHandler } from "./commands-types.js";
+
+type ApprovalCommandAuthorization = {
+  authorized: boolean;
+  reason?: string;
+  explicit: boolean;
+};
+
+/** Resolves whether a chat `/approve` command is authorized by channel-specific approval policy. */
+async function resolveApprovalCommandAuthorization(params: {
+  cfg: OpenClawConfig;
+  channel?: string | null;
+  accountId?: string | null;
+  senderId?: string | null;
+  kind: ChannelApprovalKind;
+}): Promise<ApprovalCommandAuthorization> {
+  const channel = normalizeMessageChannel(params.channel);
+  if (!channel) {
+    // Non-channel command paths keep legacy behavior: allow, but do not count as explicit chat auth.
+    return { authorized: true, explicit: false };
+  }
+  const approvalCapability = resolveChannelApprovalCapability(getChannelPlugin(channel));
+  if (
+    params.kind === "plugin" &&
+    !canChannelEnforcePluginReviewerPolicy(params.cfg, channel, approvalCapability)
+  ) {
+    return {
+      authorized: false,
+      explicit: true,
+      reason: `Plugin approvals on ${channel} require an updated channel plugin for the configured reviewer policy.`,
+    };
+  }
+  const authorize =
+    approvalCapability?.authorizeActorActionAsync ?? approvalCapability?.authorizeActorAction;
+  const resolved = await authorize?.({
+    cfg: params.cfg,
+    accountId: params.accountId,
+    senderId: params.senderId,
+    action: "approve",
+    approvalKind: params.kind,
+  });
+  if (!resolved) {
+    return { authorized: true, explicit: false };
+  }
+  // Keep `resolved` by reference; cloning before this check would drop the
+  // non-enumerable implicit-fallback marker.
+  const implicitSameChatAuthorization = isImplicitSameChatApprovalAuthorization(resolved);
+  const availability = await (
+    approvalCapability?.getActionAvailabilityStateAsync ??
+    approvalCapability?.getActionAvailabilityState
+  )?.({
+    cfg: params.cfg,
+    accountId: params.accountId,
+    action: "approve",
+    approvalKind: params.kind,
+  });
+  return {
+    authorized: resolved.authorized,
+    reason: resolved.reason,
+    explicit: resolved.authorized
+      ? !implicitSameChatAuthorization && availability?.kind !== "disabled"
+      : true,
+  };
+}
+
+const log = createSubsystemLogger("auto-reply/commands-approve");
 
 const COMMAND_REGEX = /^\/?approve(?:\s|$)/i;
 const FOREIGN_COMMAND_MENTION_REGEX = /^\/approve@([^\s]+)(?:\s|$)/i;
 
-const DECISION_ALIASES: Record<string, "allow-once" | "allow-always" | "deny"> = {
-  allow: "allow-once",
-  once: "allow-once",
-  "allow-once": "allow-once",
-  allowonce: "allow-once",
-  always: "allow-always",
-  "allow-always": "allow-always",
-  allowalways: "allow-always",
-  deny: "deny",
-  reject: "deny",
-  block: "deny",
-};
+const DECISION_ALIASES = new Map<string, "allow-once" | "allow-always" | "deny">([
+  ["allow", "allow-once"],
+  ["once", "allow-once"],
+  ["allow-once", "allow-once"],
+  ["allowonce", "allow-once"],
+  ["always", "allow-always"],
+  ["allow-always", "allow-always"],
+  ["allowalways", "allow-always"],
+  ["deny", "deny"],
+  ["reject", "deny"],
+  ["block", "deny"],
+]);
 
 type ParsedApproveCommand =
   | { ok: true; id: string; decision: "allow-once" | "allow-always" | "deny" }
@@ -46,10 +120,7 @@ function parseApproveCommand(raw: string): ParsedApproveCommand | null {
     return null;
   }
   const rest = trimmed.slice(commandMatch[0].length).trim();
-  if (!rest) {
-    return { ok: false, error: APPROVE_USAGE_TEXT };
-  }
-  const tokens = rest.split(/\s+/).filter(Boolean);
+  const tokens = rest.split(/\s+/);
   if (tokens.length < 2) {
     return { ok: false, error: APPROVE_USAGE_TEXT };
   }
@@ -57,73 +128,29 @@ function parseApproveCommand(raw: string): ParsedApproveCommand | null {
   const first = normalizeLowercaseStringOrEmpty(tokens[0]);
   const second = normalizeLowercaseStringOrEmpty(tokens[1]);
 
-  if (DECISION_ALIASES[first]) {
+  const firstDecision = DECISION_ALIASES.get(first);
+  const decision = firstDecision ?? DECISION_ALIASES.get(second);
+  if (decision) {
     return {
       ok: true,
-      decision: DECISION_ALIASES[first],
-      id: tokens.slice(1).join(" ").trim(),
-    };
-  }
-  if (DECISION_ALIASES[second]) {
-    return {
-      ok: true,
-      decision: DECISION_ALIASES[second],
-      id: tokens[0],
+      decision,
+      id: firstDecision ? tokens.slice(1).join(" ") : expectDefined(tokens[0], "tokens entry at 0"),
     };
   }
   return { ok: false, error: APPROVE_USAGE_TEXT };
 }
 
-function buildResolvedByLabel(params: Parameters<CommandHandler>[0]): string {
-  const channel = params.command.channel;
-  const sender = params.command.senderId ?? "unknown";
-  return `${channel}:${sender}`;
-}
+type ApproveCommandParams = Pick<Parameters<CommandHandler>[0], "cfg" | "command" | "ctx">;
 
-function formatApprovalSubmitError(error: unknown): string {
-  return formatErrorMessage(error);
-}
+type ApproveCommandBehavior =
+  | { kind: "allow" }
+  | { kind: "ignore" }
+  | { kind: "reply"; text: string };
 
-type ApprovalMethod = "exec.approval.resolve" | "plugin.approval.resolve";
-
-function resolveApprovalMethods(params: {
-  approvalId: string;
-  execAuthorization: ReturnType<typeof resolveApprovalCommandAuthorization>;
-  pluginAuthorization: ReturnType<typeof resolveApprovalCommandAuthorization>;
-}): ApprovalMethod[] {
-  if (params.approvalId.startsWith("plugin:")) {
-    return params.pluginAuthorization.authorized ? ["plugin.approval.resolve"] : [];
-  }
-  if (params.execAuthorization.authorized && params.pluginAuthorization.authorized) {
-    return ["exec.approval.resolve", "plugin.approval.resolve"];
-  }
-  if (params.execAuthorization.authorized) {
-    return ["exec.approval.resolve"];
-  }
-  if (params.pluginAuthorization.authorized) {
-    return ["plugin.approval.resolve"];
-  }
-  return [];
-}
-
-function resolveApprovalAuthorizationError(params: {
-  approvalId: string;
-  execAuthorization: ReturnType<typeof resolveApprovalCommandAuthorization>;
-  pluginAuthorization: ReturnType<typeof resolveApprovalCommandAuthorization>;
-}): string {
-  if (params.approvalId.startsWith("plugin:")) {
-    return (
-      params.pluginAuthorization.reason ?? "❌ You are not authorized to approve this request."
-    );
-  }
-  return (
-    params.execAuthorization.reason ??
-    params.pluginAuthorization.reason ??
-    "❌ You are not authorized to approve this request."
-  );
-}
-
-export const handleApproveCommand: CommandHandler = async (params, allowTextCommands) => {
+export async function handleApproveCommandFromContext(
+  params: ApproveCommandParams,
+  allowTextCommands: boolean,
+) {
   if (!allowTextCommands) {
     return null;
   }
@@ -133,47 +160,44 @@ export const handleApproveCommand: CommandHandler = async (params, allowTextComm
     return null;
   }
   if (!parsed.ok) {
-    return { shouldContinue: false, reply: { text: parsed.error } };
+    return commandReply(parsed.error);
   }
 
-  const isPluginId = parsed.id.startsWith("plugin:");
-  const effectiveAccountId = resolveChannelAccountId({
-    cfg: params.cfg,
-    ctx: params.ctx,
-    command: params.command,
-  });
+  const effectiveAccountId = resolveChannelAccountId(params);
   const approvalCapability = resolveChannelApprovalCapability(
     getChannelPlugin(params.command.channel),
   );
-  const approveCommandBehavior = approvalCapability?.resolveApproveCommandBehavior?.({
-    cfg: params.cfg,
-    accountId: effectiveAccountId,
-    senderId: params.command.senderId,
-    approvalKind: isPluginId ? "plugin" : "exec",
-  });
-  if (approveCommandBehavior?.kind === "ignore") {
-    return { shouldContinue: false };
-  }
-  if (approveCommandBehavior?.kind === "reply") {
-    return { shouldContinue: false, reply: { text: approveCommandBehavior.text } };
-  }
-  const execApprovalAuthorization = resolveApprovalCommandAuthorization({
-    cfg: params.cfg,
-    channel: params.command.channel,
-    accountId: effectiveAccountId,
-    senderId: params.command.senderId,
-    kind: "exec",
-  });
-  const pluginApprovalAuthorization = resolveApprovalCommandAuthorization({
-    cfg: params.cfg,
-    channel: params.command.channel,
-    accountId: effectiveAccountId,
-    senderId: params.command.senderId,
-    kind: "plugin",
-  });
-  const hasExplicitApprovalAuthorization =
-    (execApprovalAuthorization.explicit && execApprovalAuthorization.authorized) ||
-    (pluginApprovalAuthorization.explicit && pluginApprovalAuthorization.authorized);
+  const pluginReviewerSenderId =
+    approvalCapability?.resolveReviewerSenderId?.({
+      cfg: params.cfg,
+      accountId: effectiveAccountId,
+      senderId: params.command.senderId,
+      spaceId: params.ctx.GroupSpace,
+    }) ?? params.command.senderId;
+  // Probe order: legacy exec/plugin resolution reports not-found for other
+  // owners; system-agent resolution reads the owner first (see below).
+  const approvalKinds = ["exec", "plugin", "system-agent"] as const;
+  const authorize = (kind: ChannelApprovalKind) =>
+    resolveApprovalCommandAuthorization({
+      cfg: params.cfg,
+      channel: params.command.channel,
+      accountId: effectiveAccountId,
+      senderId: kind === "plugin" ? pluginReviewerSenderId : params.command.senderId,
+      kind,
+    });
+  const [exec, plugin, systemAgent] = await Promise.all([
+    authorize("exec"),
+    authorize("plugin"),
+    authorize("system-agent"),
+  ]);
+  const authorizations: Record<(typeof approvalKinds)[number], ApprovalCommandAuthorization> = {
+    exec,
+    plugin,
+    "system-agent": systemAgent,
+  };
+  const hasExplicitApprovalAuthorization = Object.values(authorizations).some(
+    (authorization) => authorization.explicit && authorization.authorized,
+  );
   if (!params.command.isAuthorizedSender && !hasExplicitApprovalAuthorization) {
     logVerbose(
       `Ignoring /approve from unauthorized sender: ${params.command.senderId || "<unknown>"}`,
@@ -190,62 +214,123 @@ export const handleApproveCommand: CommandHandler = async (params, allowTextComm
     return missingScope;
   }
 
-  const resolvedBy = buildResolvedByLabel(params);
-  const callApprovalMethod = async (method: string): Promise<void> => {
-    await callGateway({
-      method,
-      params: { id: parsed.id, decision: parsed.decision },
-      clientName: GATEWAY_CLIENT_NAMES.GATEWAY_CLIENT,
-      clientDisplayName: `Chat approval (${resolvedBy})`,
-      mode: GATEWAY_CLIENT_MODES.BACKEND,
-    });
+  // Channels with reviewer custody let the Gateway judge the actor; elsewhere an
+  // OpenClaw change needs the current configured owner, like the tool that proposed it.
+  const systemAgentNeedsOwner =
+    !approvalCapability?.authorizeActorActionAsync && !approvalCapability?.authorizeActorAction;
+  const commandBehaviors = new Map<ChannelApprovalKind, ApproveCommandBehavior | undefined>();
+  for (const approvalKind of approvalKinds) {
+    commandBehaviors.set(
+      approvalKind,
+      approvalCapability?.resolveApproveCommandBehavior?.({
+        cfg: params.cfg,
+        accountId: effectiveAccountId,
+        senderId: params.command.senderId,
+        approvalKind,
+      }),
+    );
+  }
+  const blockedCommandResult = (): Awaited<ReturnType<CommandHandler>> => {
+    const replyBehavior = Array.from(commandBehaviors.values()).find(
+      (behavior) => behavior?.kind === "reply",
+    );
+    if (replyBehavior?.kind === "reply") {
+      return commandReply(replyBehavior.text);
+    }
+    if (Array.from(commandBehaviors.values()).some((behavior) => behavior?.kind === "ignore")) {
+      return { shouldContinue: false };
+    }
+    return systemAgentRefusedForOwner ? ownerOnlyResult : null;
   };
 
-  const methods = resolveApprovalMethods({
-    approvalId: parsed.id,
-    execAuthorization: execApprovalAuthorization,
-    pluginAuthorization: pluginApprovalAuthorization,
+  const resolvedBy = `${params.command.channel}:${params.command.senderId ?? "unknown"}`;
+  const callApprovalMethod = async (approvalKind: ChannelApprovalKind): Promise<void> => {
+    // Channel senders deciding an OpenClaw change carry their identity so the
+    // Gateway's final decision guard rechecks live custody (channel approvers,
+    // or else configured owner). Gateway clients are authorized by their scopes.
+    const reviewer =
+      approvalCapability?.authorizeActorActionAsync ||
+      approvalCapability?.authorizeActorAction ||
+      (approvalKind === "system-agent" && !Array.isArray(params.ctx.GatewayClientScopes))
+        ? {
+            channel: params.command.channel,
+            accountId: effectiveAccountId,
+            senderId: approvalKind === "plugin" ? pluginReviewerSenderId : params.command.senderId,
+          }
+        : {};
+    const clientDisplayName = `Chat approval (${resolvedBy})`;
+    if (approvalKind === "system-agent") {
+      // Canonical resolution denies an approval addressed with the wrong owner,
+      // so confirm the owner before submitting the decision.
+      const isSystemAgentApproval = await isPendingSystemAgentApprovalOverGateway({
+        cfg: params.cfg,
+        approvalId: parsed.id,
+        clientDisplayName,
+      });
+      if (!isSystemAgentApproval) {
+        throw new Error("unknown or expired approval id");
+      }
+    }
+    const request = {
+      cfg: params.cfg,
+      approvalId: parsed.id,
+      decision: parsed.decision,
+      ...reviewer,
+      clientDisplayName,
+    };
+    await (approvalKind === "system-agent"
+      ? resolveApprovalOverGateway({ ...request, approvalKind })
+      : resolveApprovalOverGateway({ ...request, resolveMethod: approvalKind }));
+  };
+
+  const systemAgentRefusedForOwner =
+    systemAgentNeedsOwner &&
+    !params.command.senderIsOwner &&
+    authorizations["system-agent"].authorized;
+  const ownerOnlyResult = commandReply(
+    "❌ Only the owner can approve OpenClaw changes in this chat.",
+  );
+  const methods = approvalKinds.filter((approvalKind) => {
+    if (approvalKind === "system-agent" && systemAgentRefusedForOwner) {
+      return false;
+    }
+    const behavior = commandBehaviors.get(approvalKind);
+    return authorizations[approvalKind].authorized && (!behavior || behavior.kind === "allow");
   });
   if (methods.length === 0) {
-    return {
-      shouldContinue: false,
-      reply: {
-        text: resolveApprovalAuthorizationError({
-          approvalId: parsed.id,
-          execAuthorization: execApprovalAuthorization,
-          pluginAuthorization: pluginApprovalAuthorization,
-        }),
-      },
-    };
+    const blocked = blockedCommandResult();
+    if (blocked) {
+      return blocked;
+    }
+    return commandReply(
+      Object.values(authorizations).find((authorization) => authorization.reason)?.reason ??
+        "❌ You are not authorized to approve this request.",
+    );
   }
 
-  let lastError: unknown = null;
   for (const [index, method] of methods.entries()) {
     try {
       await callApprovalMethod(method);
-      lastError = null;
       break;
     } catch (error) {
-      lastError = error;
-      const isLastMethod = index === methods.length - 1;
-      if (!isApprovalNotFoundError(error) || isLastMethod) {
-        return {
-          shouldContinue: false,
-          reply: { text: `❌ Failed to submit approval: ${formatApprovalSubmitError(error)}` },
-        };
+      if (isApprovalNotFoundError(error)) {
+        if (index < methods.length - 1) {
+          continue;
+        }
+        const blocked = blockedCommandResult();
+        if (blocked) {
+          return blocked;
+        }
+        return commandReply(
+          "That approval is no longer available. Check the request in the OpenClaw app.",
+        );
       }
+      log.warn(`Approval submission failed: ${formatErrorMessage(error)}`);
+      return commandReply(
+        "⚠️ Couldn't confirm that approval. Check the request in the OpenClaw app before trying again.",
+      );
     }
   }
 
-  if (lastError) {
-    return {
-      shouldContinue: false,
-      reply: { text: `❌ Failed to submit approval: ${formatApprovalSubmitError(lastError)}` },
-    };
-  }
-
-  return {
-    shouldContinue: false,
-    reply: { text: `✅ Approval ${parsed.decision} submitted for ${parsed.id}.` },
-  };
-};
+  return commandReply(`✅ Approval ${parsed.decision} submitted for ${parsed.id}.`);
+}

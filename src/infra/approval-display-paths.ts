@@ -1,30 +1,18 @@
+/** Formats user-home paths compactly for approval prompts without normalizing unsafe paths. */
 export function formatApprovalDisplayPath(value: string): string {
   const normalized = value.trim();
-  if (!normalized || hasRelativePathSegment(normalized)) {
+  // Do not compact paths containing `.` or `..`; hiding those segments would make approval prompts
+  // less precise than the path that will actually be evaluated.
+  if (!normalized || /(^|[\\/])\.{1,2}(?=[\\/]|$)/.test(normalized)) {
     return normalized;
   }
 
-  const unixHomeMatch = normalized.match(/^\/(?:home|Users)\/([^/]+)(.*)$/);
-  if (unixHomeMatch && isSafeHomeSegment(unixHomeMatch[1])) {
-    return compactHomeSuffix(unixHomeMatch[2] ?? "");
-  }
-
-  const windowsHomeMatch = normalized.match(/^[A-Za-z]:[\\/]Users[\\/]([^\\/]+)(.*)$/i);
-  if (windowsHomeMatch && isSafeHomeSegment(windowsHomeMatch[1])) {
-    return compactHomeSuffix(windowsHomeMatch[2] ?? "");
-  }
-
-  return normalized;
-}
-
-function compactHomeSuffix(suffix: string): string {
-  return `~${suffix.replace(/\\/g, "/")}`;
-}
-
-function isSafeHomeSegment(segment: string | undefined): boolean {
-  return segment !== undefined && segment !== "." && segment !== "..";
-}
-
-function hasRelativePathSegment(value: string): boolean {
-  return /(^|[\\/])\.{1,2}(?=[\\/]|$)/.test(value);
+  const homeMatch =
+    normalized.match(/^\/(?:home|Users)\/([^/]+)(.*)$/) ??
+    normalized.match(/^[A-Za-z]:[\\/]Users[\\/]([^\\/]+)(.*)$/i);
+  // Display-only compaction leaves the original path available for approval matching.
+  const homeSegment = homeMatch?.[1];
+  return homeMatch && homeSegment !== undefined && homeSegment !== "." && homeSegment !== ".."
+    ? `~${(homeMatch[2] ?? "").replaceAll("\\", "/")}`
+    : normalized;
 }

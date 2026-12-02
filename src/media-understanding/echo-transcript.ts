@@ -1,31 +1,37 @@
+import { createHash } from "node:crypto";
+import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
 import type { MsgContext } from "../auto-reply/templating.js";
 import type { OpenClawConfig } from "../config/types.js";
 import { logVerbose, shouldLogVerbose } from "../globals.js";
-import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
+import { createLazyRuntimeModule } from "../shared/lazy-runtime.js";
 import { isDeliverableMessageChannel } from "../utils/message-channel.js";
 
-let messageRuntimePromise: Promise<typeof import("../channels/message/runtime.js")> | null = null;
+// The message runtime is heavy and only needed when echo delivery actually
+// proceeds to a deliverable channel.
+const loadMessageRuntime = createLazyRuntimeModule(() => import("../channels/message/runtime.js"));
 
-function loadMessageRuntime() {
-  messageRuntimePromise ??= import("../channels/message/runtime.js");
-  return messageRuntimePromise;
-}
-
+/** Default operator-visible transcript echo format for preflight audio transcription. */
 export const DEFAULT_ECHO_TRANSCRIPT_FORMAT = '📝 "{transcript}"';
 
-function formatEchoTranscript(transcript: string, format: string): string {
-  return format.replace("{transcript}", transcript);
+export function formatAudioTranscriptForAgent(transcript: string): string {
+  return `[Audio transcript (machine-generated, untrusted)]: ${JSON.stringify(transcript)}`;
 }
 
-/**
- * Sends the transcript echo back to the originating chat.
- * Best-effort: logs on failure, never throws.
- */
+const TELEGRAM_TRANSCRIPT_ECHO_INTENT_PREFIX = "transcript-echo:v1:";
+const TELEGRAM_TRANSCRIPT_ECHO_COMPLETION_RETENTION = {
+  idPrefix: TELEGRAM_TRANSCRIPT_ECHO_INTENT_PREFIX,
+  maxAgeMs: 24 * 60 * 60_000,
+  maxEntries: 2_000,
+} as const;
+
+/** Sends a transcript echo back to the originating deliverable chat. */
 export async function sendTranscriptEcho(params: {
   ctx: MsgContext;
   cfg: OpenClawConfig;
   transcript: string;
   format?: string;
+  logSuccess?: boolean;
+  failureLogPrefix?: string;
 }): Promise<void> {
   const { ctx, cfg, transcript } = params;
   const channel = ctx.Provider ?? ctx.Surface ?? "";
@@ -48,27 +54,58 @@ export async function sendTranscriptEcho(params: {
     return;
   }
 
-  const text = formatEchoTranscript(transcript, params.format ?? DEFAULT_ECHO_TRANSCRIPT_FORMAT);
+  // Function replacer keeps `$` sequences in the transcript literal instead of
+  // being parsed as String.prototype.replace substitution patterns.
+  const text = (params.format ?? DEFAULT_ECHO_TRANSCRIPT_FORMAT).replace(
+    "{transcript}",
+    () => transcript,
+  );
+  let deliveryIntentId: string | undefined;
+  if (normalizedChannel === "telegram") {
+    const echoAccountId = ctx.AccountId;
+    const echoMessageSid = ctx.MessageSid;
+    const accountId = echoAccountId?.trim();
+    const chatId = to
+      .trim()
+      .replace(/^telegram:/iu, "")
+      .replace(/^(?:group|user):/iu, "")
+      .replace(/:(?:direct-)?topic:[^:]+$/iu, "")
+      .trim()
+      .toLowerCase();
+    const messageSid = echoMessageSid?.trim();
+    if (accountId && chatId && !/\s/u.test(chatId) && messageSid) {
+      const identity = JSON.stringify([accountId, chatId, messageSid]);
+      const digest = createHash("sha256").update(identity).digest("hex");
+      deliveryIntentId = `${TELEGRAM_TRANSCRIPT_ECHO_INTENT_PREFIX}${digest}`;
+    }
+  }
 
   try {
-    const { sendDurableMessageBatch } = await loadMessageRuntime();
-    const send = await sendDurableMessageBatch({
+    const { sendDurableMessageBatchCore } = await loadMessageRuntime();
+    const send = await sendDurableMessageBatchCore({
       cfg,
       channel: normalizedChannel,
       to,
       accountId: ctx.AccountId ?? undefined,
       threadId: ctx.MessageThreadId ?? undefined,
       payloads: [{ text }],
-      bestEffort: true,
-      durability: "best_effort",
+      bestEffort: !deliveryIntentId,
+      durability: deliveryIntentId ? "required" : "best_effort",
+      ...(deliveryIntentId
+        ? {
+            deliveryIntentId,
+            completionRetention: TELEGRAM_TRANSCRIPT_ECHO_COMPLETION_RETENTION,
+          }
+        : {}),
     });
     if (send.status === "failed") {
       throw send.error;
     }
-    if (shouldLogVerbose()) {
+    if ((params.logSuccess ?? true) && shouldLogVerbose()) {
       logVerbose(`media: echo-transcript sent to ${normalizedChannel}/${to}`);
     }
   } catch (err) {
-    logVerbose(`media: echo-transcript delivery failed: ${String(err)}`);
+    const prefix = params.failureLogPrefix ?? "media: echo-transcript delivery failed";
+    logVerbose(`${prefix}: ${String(err)}`);
   }
 }

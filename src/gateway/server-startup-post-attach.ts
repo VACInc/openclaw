@@ -1,872 +1,230 @@
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import type { AmbientEnvTriggerPolicy } from "../channels/config-presence.js";
 import type { CliDeps } from "../cli/deps.types.js";
-import type { GatewayTailscaleMode } from "../config/types.gateway.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { hasConfiguredInternalHooks } from "../hooks/configured.js";
-import { isTruthyEnvValue } from "../infra/env.js";
-import type { scheduleGatewayUpdateCheck } from "../infra/update-startup.js";
-import type { getGlobalHookRunner } from "../plugins/hook-runner-global.js";
-import type { PluginHookGatewayCronService } from "../plugins/hook-types.js";
-import type { loadOpenClawPlugins } from "../plugins/loader.js";
+import { resolveInternalHookSelection } from "../hooks/configured.js";
+import { captureDeliveryQueueStateContext } from "../infra/delivery-queue-state-context.js";
+import type { GatewayActiveWorkInspectors } from "../infra/gateway-active-work.js";
+import type { GatewayScheduler } from "../infra/gateway-scheduler.js";
+import type { PluginHookGatewayCronService } from "../plugins/hook-gateway.types.js";
+import type { PluginManifestRecord } from "../plugins/manifest-registry.js";
+import type { PluginMetadataSnapshot } from "../plugins/plugin-metadata-snapshot.types.js";
 import { getPluginModuleLoaderStats } from "../plugins/plugin-module-loader-cache.js";
 import type { PluginRegistry } from "../plugins/registry.js";
-import type { PluginServicesHandle } from "../plugins/services.js";
+import { getPluginRegistryVersion } from "../plugins/runtime-state.js";
 import {
-  GATEWAY_EVENT_UPDATE_AVAILABLE,
-  type GatewayUpdateAvailableEventPayload,
-} from "./events.js";
-import { STARTUP_UNAVAILABLE_GATEWAY_METHODS } from "./methods/core-descriptors.js";
-import type { refreshLatestUpdateRestartSentinel } from "./server-restart-sentinel.js";
-import type { logGatewayStartup } from "./server-startup-log.js";
-import type { startGatewayTailscaleExposure } from "./server-tailscale.js";
-
-const ACP_BACKEND_READY_TIMEOUT_MS = 5_000;
-const ACP_BACKEND_READY_POLL_MS = 50;
-const PRIMARY_MODEL_PREWARM_TIMEOUT_MS = 5_000;
-const STARTUP_PROVIDER_DISCOVERY_TIMEOUT_MS = 5_000;
-const SKIP_STARTUP_MODEL_PREWARM_ENV = "OPENCLAW_SKIP_STARTUP_MODEL_PREWARM";
-const QMD_STARTUP_IDLE_DELAY_MS = 120_000;
-const RESTART_SENTINEL_FILENAME = "restart-sentinel.json";
-
+  getGatewayContextLifetime,
+  withPluginRuntimeGatewayContextResolver,
+} from "../plugins/runtime/gateway-request-scope.js";
+import type { PluginServiceCronHost } from "../plugins/service-cron.js";
+import type { PluginServicesHandle } from "../plugins/services.js";
+import { createDeferredCore } from "../shared/deferred.js";
+import { broadcastPluginRegistryChanged } from "./events.js";
+import type { PreparedReadinessChecker } from "./health/types.js";
+import type { GatewayBroadcastFn, GatewayBroadcastToConnIdsFn } from "./server-broadcast-types.js";
+import type { GatewayControlUiRootLifecycle } from "./server-control-ui-root.js";
+import type { GatewayClient, GatewayContextResolver } from "./server-methods/shared-types.js";
+import type { GatewaySidecarStartupMode } from "./server-sidecar-startup-mode.js";
+import { scheduleGatewayPrewarm } from "./server-startup-handler-prewarm.js";
+import { runGatewayStartupObservers } from "./server-startup-observers.js";
+import {
+  createGatewayStartupOutcomeRecorder,
+  formatGatewayStartupOutcomes,
+} from "./server-startup-outcomes.js";
+import { logGatewayReady, logGatewaySidecarsReady } from "./server-startup-readiness.js";
+import {
+  schedulePostReadySidecarTask,
+  type GatewayPostReadySidecarHandle,
+} from "./server-startup-sidecar-scheduler.js";
+import { startGatewaySidecars } from "./server-startup-sidecars.js";
+import { measureStartup, type GatewayStartupTrace } from "./server-startup-trace.js";
+import { scheduleTranscriptsSidecar } from "./server-startup-transcripts.js";
+import { createDeferredGatewayUpdateCheck } from "./server-startup-update-check.js";
+import { beginMacOSSystemCaWarmupOnce } from "./system-ca-warmup.js";
 type Awaitable<T> = T | Promise<T>;
 
-type GatewayStartupTrace = {
-  detail: (name: string, metrics: ReadonlyArray<readonly [string, number | string]>) => void;
-  mark: (name: string) => void;
-  measure: <T>(name: string, run: () => Awaitable<T>) => Promise<T>;
-};
-
-type GatewayMemoryStartupPolicy =
-  | { mode: "off" }
-  | { mode: "immediate" }
-  | { mode: "idle"; delayMs: number };
-
-export type GatewayPostReadySidecarHandle = {
-  stop: () => void;
-};
-
-export function stopPostReadySidecarsAfterCloseStarted(params: {
-  postReadySidecars: readonly GatewayPostReadySidecarHandle[];
-  closeStarted: boolean;
-}): void {
-  if (!params.closeStarted) {
-    return;
-  }
-  for (const postReadySidecar of params.postReadySidecars) {
-    postReadySidecar.stop();
-  }
-}
-
-async function measureStartup<T>(
-  startupTrace: GatewayStartupTrace | undefined,
-  name: string,
-  run: () => Awaitable<T>,
-): Promise<T> {
-  return startupTrace ? startupTrace.measure(name, run) : await run();
-}
-
-function shouldCheckRestartSentinel(env: NodeJS.ProcessEnv = process.env): boolean {
-  return !env.VITEST && env.NODE_ENV !== "test";
-}
-
-function shouldSkipStartupModelPrewarm(env: NodeJS.ProcessEnv = process.env): boolean {
-  const raw = env[SKIP_STARTUP_MODEL_PREWARM_ENV]?.trim().toLowerCase();
-  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
-}
-
-function resolveGatewayMemoryStartupPolicy(cfg: OpenClawConfig): GatewayMemoryStartupPolicy {
-  if (cfg.memory?.backend !== "qmd") {
-    return { mode: "off" };
-  }
-  if (cfg.memory.qmd?.update?.onBoot === false) {
-    return { mode: "off" };
-  }
-  const startup = cfg.memory.qmd?.update?.startup;
-  if (startup === "immediate") {
-    return { mode: "immediate" };
-  }
-  if (startup === "idle") {
-    const rawDelayMs = cfg.memory.qmd?.update?.startupDelayMs;
-    const delayMs =
-      typeof rawDelayMs === "number" && Number.isFinite(rawDelayMs) && rawDelayMs >= 0
-        ? Math.floor(rawDelayMs)
-        : QMD_STARTUP_IDLE_DELAY_MS;
-    return { mode: "idle", delayMs };
-  }
-  return { mode: "off" };
-}
-
-function scheduleGatewayMemoryBackend(params: {
-  cfg: OpenClawConfig;
-  log: { warn: (msg: string) => void };
-  policy: GatewayMemoryStartupPolicy;
-}): void {
-  if (params.policy.mode === "off") {
-    return;
-  }
-  const start = () => {
-    void import("./server-startup-memory.js")
-      .then(({ startGatewayMemoryBackend }) =>
-        startGatewayMemoryBackend({ cfg: params.cfg, log: params.log }),
-      )
-      .catch((err) => {
-        params.log.warn(`qmd memory startup initialization failed: ${String(err)}`);
-      });
+/** Start work that depends on the HTTP server being attached and visible. */
+export async function startGatewayPostAttachRuntime(params: {
+  scheduler: GatewayScheduler;
+  minimalTestGateway: boolean;
+  updateCanary?: boolean;
+  cfgAtStart: OpenClawConfig;
+  getConfig: () => OpenClawConfig;
+  port: number;
+  log: {
+    info: (msg: string) => void;
+    warn: (msg: string) => void;
   };
-  if (params.policy.mode === "immediate") {
-    setImmediate(start);
-    return;
-  }
-  const timer = setTimeout(start, params.policy.delayMs);
-  timer.unref?.();
-}
-
-function schedulePostAttachUpdateSentinelRefresh(params: {
-  startupTrace?: GatewayStartupTrace;
-  log: { warn: (msg: string) => void };
-  refreshLatestUpdateRestartSentinel: () => Awaitable<
-    ReturnType<typeof refreshLatestUpdateRestartSentinel>
-  >;
-}): void {
-  const handle = setImmediate(() => {
-    void measureStartup(params.startupTrace, "post-attach.update-sentinel", async () => {
-      try {
-        await params.refreshLatestUpdateRestartSentinel();
-      } catch (err) {
-        params.log.warn(`restart sentinel refresh failed: ${String(err)}`);
-      }
-    }).catch((err) => {
-      params.log.warn(`restart sentinel refresh failed: ${String(err)}`);
-    });
-  });
-  handle.unref?.();
-}
-
-function schedulePostReadySidecarTask(params: {
-  startupTrace?: GatewayStartupTrace;
-  name: string;
-  log: { warn: (msg: string) => void };
-  run: (isStopped: () => boolean, signal: AbortSignal) => Awaitable<void>;
-}): GatewayPostReadySidecarHandle {
-  let stopped = false;
-  const abortController = new AbortController();
-  const isStopped = () => stopped;
-  const handle = setImmediate(() => {
-    if (isStopped()) {
-      return;
-    }
-    void measureStartup(params.startupTrace, params.name, () =>
-      params.run(isStopped, abortController.signal),
-    ).catch((err) => {
-      params.log.warn(`${params.name} failed after gateway ready: ${String(err)}`);
-    });
-  });
-  handle.unref?.();
-  return {
-    stop: () => {
-      stopped = true;
-      abortController.abort();
-      clearImmediate(handle);
-    },
-  };
-}
-
-async function pathExists(filePath: string): Promise<boolean> {
-  try {
-    await fs.promises.access(filePath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function resolveRestartSentinelPathFast(
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<string> {
-  const normalizePathEnv = (value: string | undefined) => {
-    const trimmed = value?.trim();
-    return trimmed && trimmed !== "undefined" && trimmed !== "null" ? trimmed : undefined;
-  };
-  const resolveRawOsHome = () => normalizePathEnv(env.HOME) ?? normalizePathEnv(env.USERPROFILE);
-  const expandHomePrefix = (input: string, home: string) => input.replace(/^~(?=$|[\\/])/, home);
-  const resolveHome = () => {
-    const explicitHome = normalizePathEnv(env.OPENCLAW_HOME);
-    if (explicitHome) {
-      const osHome = resolveRawOsHome() ?? os.homedir();
-      return path.resolve(expandHomePrefix(explicitHome, osHome));
-    }
-    return path.resolve(resolveRawOsHome() ?? os.homedir());
-  };
-  const resolveUserPath = (input: string) => {
-    const trimmed = input.trim();
-    if (trimmed.startsWith("~")) {
-      return path.resolve(expandHomePrefix(trimmed, resolveHome()));
-    }
-    return path.resolve(trimmed);
-  };
-  const override = normalizePathEnv(env.OPENCLAW_STATE_DIR);
-  if (override) {
-    return path.join(resolveUserPath(override), RESTART_SENTINEL_FILENAME);
-  }
-  const home = resolveHome();
-  const newStateDir = path.join(home, ".openclaw");
-  if (env.OPENCLAW_TEST_FAST === "1" || (await pathExists(newStateDir))) {
-    return path.join(newStateDir, RESTART_SENTINEL_FILENAME);
-  }
-  const legacyStateDir = path.join(home, ".clawdbot");
-  if (await pathExists(legacyStateDir)) {
-    return path.join(legacyStateDir, RESTART_SENTINEL_FILENAME);
-  }
-  return path.join(newStateDir, RESTART_SENTINEL_FILENAME);
-}
-
-async function hasRestartSentinelFileFast(env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
-  try {
-    return await pathExists(await resolveRestartSentinelPathFast(env));
-  } catch {
-    return false;
-  }
-}
-
-async function refreshLatestUpdateRestartSentinelIfPresent(): Promise<Awaited<
-  ReturnType<typeof refreshLatestUpdateRestartSentinel>
-> | null> {
-  if (!(await hasRestartSentinelFileFast())) {
-    return null;
-  }
-  return await (await import("./server-restart-sentinel.js")).refreshLatestUpdateRestartSentinel();
-}
-
-function hasGatewayStartHooks(pluginRegistry: ReturnType<typeof loadOpenClawPlugins>): boolean {
-  return pluginRegistry.typedHooks.some((hook) => hook.hookName === "gateway_start");
-}
-
-function isConfiguredCliBackendPrimary(params: {
-  cfg: OpenClawConfig;
-  explicitPrimary: string;
-  normalizeProviderId: (provider: string) => string;
-}): boolean {
-  const slashIndex = params.explicitPrimary.indexOf("/");
-  if (slashIndex <= 0) {
-    return false;
-  }
-  const provider = params.normalizeProviderId(params.explicitPrimary.slice(0, slashIndex));
-  return Object.keys(params.cfg.agents?.defaults?.cliBackends ?? {}).some(
-    (backend) => params.normalizeProviderId(backend) === provider,
-  );
-}
-
-async function hasGatewayStartupInternalHookListeners(): Promise<boolean> {
-  const { hasInternalHookListeners } = await import("../hooks/internal-hooks.js");
-  return hasInternalHookListeners("gateway", "startup");
-}
-
-async function waitForAcpRuntimeBackendReady(params: {
-  backendId?: string;
-  timeoutMs?: number;
-  pollMs?: number;
-}): Promise<boolean> {
-  const { getAcpRuntimeBackend } = await import("../acp/runtime/registry.js");
-  const timeoutMs = params.timeoutMs ?? ACP_BACKEND_READY_TIMEOUT_MS;
-  const pollMs = params.pollMs ?? ACP_BACKEND_READY_POLL_MS;
-  const deadline = Date.now() + timeoutMs;
-
-  do {
-    const backend = getAcpRuntimeBackend(params.backendId);
-    if (backend) {
-      try {
-        if (!backend.healthy || backend.healthy()) {
-          return true;
-        }
-      } catch {
-        // Treat transient backend health probe errors like "not ready yet".
-      }
-    }
-    await sleep(pollMs, undefined, { ref: false });
-  } while (Date.now() < deadline);
-
-  return false;
-}
-
-async function prewarmConfiguredPrimaryModel(params: {
-  cfg: OpenClawConfig;
-  workspaceDir?: string;
-  log: { warn: (msg: string) => void };
-}): Promise<void> {
-  const { resolveAgentModelPrimaryValue } = await import("../config/model-input.js");
-  const explicitPrimary = resolveAgentModelPrimaryValue(params.cfg.agents?.defaults?.model)?.trim();
-  if (!explicitPrimary) {
-    return;
-  }
-  const { normalizeProviderId } = await import("../agents/provider-id.js");
-  if (
-    isConfiguredCliBackendPrimary({
-      cfg: params.cfg,
-      explicitPrimary,
-      normalizeProviderId,
-    })
-  ) {
-    return;
-  }
-  const [
-    { resolveAgentWorkspaceDir, resolveDefaultAgentDir, resolveDefaultAgentId },
-    { DEFAULT_MODEL, DEFAULT_PROVIDER },
-    { isCliProvider, resolveConfiguredModelRef },
-    { resolveEmbeddedAgentRuntime },
-  ] = await Promise.all([
-    import("../agents/agent-scope.js"),
-    import("../agents/defaults.js"),
-    import("../agents/model-selection.js"),
-    import("../agents/pi-embedded-runner/runtime.js"),
-  ]);
-  const { provider, model } = resolveConfiguredModelRef({
-    cfg: params.cfg,
-    defaultProvider: DEFAULT_PROVIDER,
-    defaultModel: DEFAULT_MODEL,
-  });
-  if (isCliProvider(provider, params.cfg)) {
-    return;
-  }
-  const runtime = resolveEmbeddedAgentRuntime();
-  if (runtime !== "auto" && runtime !== "pi") {
-    return;
-  }
-  // Keep startup prewarm metadata-only; resolving models can import provider runtimes and block readiness.
-  const { ensureOpenClawModelsJson } = await import("../agents/models-config.js");
-  const agentDir = resolveDefaultAgentDir(params.cfg);
-  const workspaceDir =
-    params.workspaceDir ?? resolveAgentWorkspaceDir(params.cfg, resolveDefaultAgentId(params.cfg));
-  try {
-    await ensureOpenClawModelsJson(params.cfg, agentDir, {
-      workspaceDir,
-      providerDiscoveryProviderIds: [provider],
-      providerDiscoveryTimeoutMs: STARTUP_PROVIDER_DISCOVERY_TIMEOUT_MS,
-      providerDiscoveryEntriesOnly: true,
-    });
-  } catch (err) {
-    params.log.warn(`startup model warmup failed for ${provider}/${model}: ${String(err)}`);
-  }
-}
-
-async function prewarmConfiguredPrimaryModelWithTimeout(
-  params: {
-    cfg: OpenClawConfig;
-    workspaceDir?: string;
-    log: { warn: (msg: string) => void };
-    timeoutMs?: number;
-  },
-  prewarm: typeof prewarmConfiguredPrimaryModel = prewarmConfiguredPrimaryModel,
-): Promise<void> {
-  let settled = false;
-  const warmup = prewarm(params)
-    .catch((err) => {
-      params.log.warn(`startup model warmup failed: ${String(err)}`);
-    })
-    .finally(() => {
-      settled = true;
-    });
-  const timeout = sleep(params.timeoutMs ?? PRIMARY_MODEL_PREWARM_TIMEOUT_MS, undefined, {
-    ref: false,
-  }).then(() => {
-    if (!settled) {
-      params.log.warn(
-        `startup model warmup timed out after ${params.timeoutMs ?? PRIMARY_MODEL_PREWARM_TIMEOUT_MS}ms; continuing without waiting`,
-      );
-    }
-  });
-  await Promise.race([warmup, timeout]);
-}
-
-function schedulePrimaryModelPrewarm(
-  params: {
-    cfg: OpenClawConfig;
-    workspaceDir?: string;
-    log: { warn: (msg: string) => void };
-    startupTrace?: GatewayStartupTrace;
-  },
-  prewarm: typeof prewarmConfiguredPrimaryModel = prewarmConfiguredPrimaryModel,
-): void {
-  if (shouldSkipStartupModelPrewarm()) {
-    return;
-  }
-  void measureStartup(params.startupTrace, "sidecars.model-prewarm", () =>
-    prewarmConfiguredPrimaryModelWithTimeout(
-      {
-        cfg: params.cfg,
-        ...(params.workspaceDir ? { workspaceDir: params.workspaceDir } : {}),
-        log: params.log,
-      },
-      prewarm,
-    ),
-  ).catch((err) => {
-    params.log.warn(`startup model warmup failed: ${String(err)}`);
-  });
-}
-
-export async function startGatewaySidecars(params: {
-  cfg: OpenClawConfig;
-  pluginRegistry: ReturnType<typeof loadOpenClawPlugins>;
+  isNixMode: boolean;
+  startupStartedAt?: number;
+  broadcastToConnIds: GatewayBroadcastToConnIdsFn;
+  broadcast?: GatewayBroadcastFn;
+  getClientConnIds: (filter?: (client: GatewayClient) => boolean) => ReadonlySet<string>;
+  broadcastPluginEvent?: import("./server-broadcast-types.js").GatewayPluginEventBroadcastFn;
+  controlUiRootLifecycle?: GatewayControlUiRootLifecycle;
+  gatewayPluginConfigAtStart: OpenClawConfig;
+  activationSourceConfig: OpenClawConfig;
+  pluginManifestRecords: readonly PluginManifestRecord[];
+  pluginMetadataSnapshot?: PluginMetadataSnapshot;
+  ambientEnvTriggers?: AmbientEnvTriggerPolicy;
+  pluginRegistry: PluginRegistry;
   defaultWorkspaceDir: string;
   deps: CliDeps;
   startChannels: () => Promise<void>;
-  prewarmPrimaryModel?: typeof prewarmConfiguredPrimaryModel;
-  onPluginServices?: (pluginServices: PluginServicesHandle | null) => void;
-  log: { warn: (msg: string) => void };
+  refreshChatMetadata?: () => Promise<void>;
+  resolveGatewayContext: GatewayContextResolver;
   logHooks: {
     info: (msg: string) => void;
     warn: (msg: string) => void;
     error: (msg: string) => void;
   };
   logChannels: { info: (msg: string) => void; error: (msg: string) => void };
+  unlockStartupMethods: () => Awaitable<void>;
+  loadStartupPlugins?: () => Awaitable<{
+    pluginRegistry: PluginRegistry;
+    gatewayMethods: string[];
+    retireGatewayRuntimeBindings?: () => void;
+  }>;
+  onStartupPluginsLoading?: () => void;
+  onStartupPluginsLoaded?: (result: {
+    pluginRegistry: PluginRegistry;
+    gatewayMethods: string[];
+    retireGatewayRuntimeBindings?: () => void;
+  }) => Awaitable<boolean>;
+  getCurrentPluginRegistry?: () => PluginRegistry;
+  shouldStartPluginServices?: () => boolean;
+  getCronService?: () => PluginServiceCronHost | null | undefined;
+  onChannelsStarted?: () => void;
+  onPluginServices?: (pluginServices: PluginServicesHandle | null) => void;
+  onPostReadySidecars: (...sidecars: GatewayPostReadySidecarHandle[]) => void;
+  onGatewayLifetimeSidecars: (...sidecars: GatewayPostReadySidecarHandle[]) => void;
+  unregisterConnectionDependentSidecar: (sidecar: GatewayPostReadySidecarHandle) => void;
+  trackStartupWork: <T>(run: (signal: AbortSignal) => Promise<T>) => Promise<T>;
+  startWorkerEnvironmentRuntime?: () => Awaitable<GatewayPostReadySidecarHandle | null>;
+  onSidecarsReady?: () => void;
+  getReadiness: PreparedReadinessChecker;
+  isClosing?: () => boolean;
   startupTrace?: GatewayStartupTrace;
+  sidecarStartup?: GatewaySidecarStartupMode;
+  waitForPostReadyWork?: () => Promise<void>;
+  activeWorkInspectors?: Partial<GatewayActiveWorkInspectors>;
 }) {
-  const postReadySidecars: GatewayPostReadySidecarHandle[] = [];
-
-  const internalHooksConfigured = hasConfiguredInternalHooks(params.cfg);
-  await measureStartup(params.startupTrace, "sidecars.internal-hooks", async () => {
-    try {
-      if (internalHooksConfigured) {
-        const [{ setInternalHooksEnabled }, { loadInternalHooks }] = await Promise.all([
-          import("../hooks/internal-hooks.js"),
-          import("../hooks/loader.js"),
-        ]);
-        setInternalHooksEnabled(params.cfg.hooks?.internal?.enabled !== false);
-        const loadedCount = await loadInternalHooks(params.cfg, params.defaultWorkspaceDir);
-        if (loadedCount > 0) {
-          params.logHooks.info(
-            `loaded ${loadedCount} internal hook handler${loadedCount > 1 ? "s" : ""}`,
-          );
+  const restartSentinelContext = captureDeliveryQueueStateContext();
+  // The CLI's hidden capability flag supplies this typed internal handoff.
+  // Rehearsal loads plugins without resuming copied jobs, services, or notices.
+  const candidateCanary = params.updateCanary === true;
+  let durableRuntime: typeof import("../agents/bash-process-durable.js") | undefined;
+  let durableStartup: Promise<void> | undefined;
+  let durableStopped = false;
+  // Every platform reports ordinary background commands a restart lost; only Linux and
+  // macOS can also launch durable ones.
+  const startDurableProcesses =
+    !params.minimalTestGateway && !candidateCanary
+      ? (signal: AbortSignal) => {
+          durableStartup ??= (async () => {
+            const assertCurrent = () => {
+              signal.throwIfAborted();
+              if (durableStopped || params.isClosing?.()) {
+                throw new Error("Durable process observation is closing");
+              }
+            };
+            assertCurrent();
+            durableRuntime = await import("../agents/bash-process-durable.js");
+            assertCurrent();
+            const runtime = durableRuntime;
+            // Restart reports wait for agent readiness through the Gateway's preparation owner.
+            await withPluginRuntimeGatewayContextResolver(
+              params.resolveGatewayContext,
+              () =>
+                runtime.initializeDurableProcesses({
+                  assertCurrent,
+                  crashWindows: params.resolveGatewayContext()?.restartResumeWindows,
+                }),
+              { inheritRequestScope: false },
+            );
+          })();
+          return durableStartup;
         }
-      }
-    } catch (err) {
-      params.logHooks.error(`failed to load hooks: ${String(err)}`);
-    }
-  });
-
-  const pluginServicesPromise = measureStartup(
-    params.startupTrace,
-    "sidecars.plugin-services",
-    async () => {
-      try {
-        const { startPluginServices } = await import("../plugins/services.js");
-        return await startPluginServices({
-          registry: params.pluginRegistry,
-          config: params.cfg,
-          workspaceDir: params.defaultWorkspaceDir,
+      : undefined;
+  if (startDurableProcesses) {
+    params.onGatewayLifetimeSidecars({
+      name: "durable-processes",
+      stop: async () => {
+        durableStopped = true;
+        await durableStartup?.catch(() => {});
+        await durableRuntime?.disposeDurableProcesses();
+      },
+    });
+  }
+  const controlUiRootLifecycle = params.controlUiRootLifecycle;
+  const controlUiAssetsSidecar =
+    !params.minimalTestGateway && controlUiRootLifecycle
+      ? schedulePostReadySidecarTask({
+          name: "sidecars.control-ui-assets",
           startupTrace: params.startupTrace,
-        });
-      } catch (err) {
-        params.log.warn(`plugin services failed to start: ${String(err)}`);
-        return null;
-      }
-    },
-  );
-  const pluginServicesReportPromise = params.onPluginServices
-    ? pluginServicesPromise.then((pluginServices) => {
-        params.onPluginServices?.(pluginServices);
-        return pluginServices;
-      })
-    : pluginServicesPromise;
-
-  const skipChannels =
-    isTruthyEnvValue(process.env.OPENCLAW_SKIP_CHANNELS) ||
-    isTruthyEnvValue(process.env.OPENCLAW_SKIP_PROVIDERS);
-  await measureStartup(params.startupTrace, "sidecars.channels", async () => {
-    if (!skipChannels) {
-      try {
-        schedulePrimaryModelPrewarm(
-          {
-            cfg: params.cfg,
-            workspaceDir: params.defaultWorkspaceDir,
-            log: params.log,
-            startupTrace: params.startupTrace,
-          },
-          params.prewarmPrimaryModel,
-        );
-        await measureStartup(params.startupTrace, "sidecars.channel-start", () =>
-          params.startChannels(),
-        );
-      } catch (err) {
-        params.logChannels.error(`channel startup failed: ${String(err)}`);
-      }
-    } else {
-      await measureStartup(params.startupTrace, "sidecars.channel-skip", () =>
-        params.logChannels.info(
-          "skipping channel start (OPENCLAW_SKIP_CHANNELS=1 or OPENCLAW_SKIP_PROVIDERS=1)",
-        ),
-      );
-    }
-  });
-
-  const shouldDispatchGatewayStartupInternalHook =
-    internalHooksConfigured || (await hasGatewayStartupInternalHookListeners());
-  if (shouldDispatchGatewayStartupInternalHook) {
-    setTimeout(() => {
-      void import("../hooks/internal-hooks.js").then(
-        ({ createInternalHookEvent, triggerInternalHook }) => {
-          const hookEvent = createInternalHookEvent("gateway", "startup", "gateway:startup", {
-            cfg: params.cfg,
-            deps: params.deps,
-            workspaceDir: params.defaultWorkspaceDir,
-          });
-          void triggerInternalHook(hookEvent);
-        },
-      );
-    }, 250);
-  }
-
-  const pluginServices = await pluginServicesReportPromise;
-
-  if (params.cfg.acp?.enabled) {
-    void (async () => {
-      const ready = await measureStartup(params.startupTrace, "sidecars.acp.runtime-ready", () =>
-        waitForAcpRuntimeBackendReady({ backendId: params.cfg.acp?.backend }),
-      );
-      params.startupTrace?.detail("sidecars.acp.runtime-ready", [
-        ["readyCount", ready ? 1 : 0],
-        ["backend", params.cfg.acp?.backend ?? "default"],
-      ]);
-      await measureStartup(params.startupTrace, "sidecars.acp.identity-reconcile", async () => {
-        const [{ getAcpSessionManager }, { ACP_SESSION_IDENTITY_RENDERER_VERSION }] =
-          await Promise.all([
-            import("../acp/control-plane/manager.js"),
-            import("../acp/runtime/session-identifiers.js"),
-          ]);
-        const result = await getAcpSessionManager().reconcilePendingSessionIdentities({
-          cfg: params.cfg,
-        });
-        if (result.checked === 0) {
-          return;
-        }
-        params.log.warn(
-          `acp startup identity reconcile (renderer=${ACP_SESSION_IDENTITY_RENDERER_VERSION}): checked=${result.checked} resolved=${result.resolved} failed=${result.failed}`,
-        );
-      });
-    })().catch((err) => {
-      params.log.warn(`acp startup identity reconcile failed: ${String(err)}`);
-    });
-  }
-
-  await measureStartup(params.startupTrace, "sidecars.memory", async () => {
-    const policy = resolveGatewayMemoryStartupPolicy(params.cfg);
-    if (policy.mode === "off") {
-      return;
-    }
-    scheduleGatewayMemoryBackend({ cfg: params.cfg, log: params.log, policy });
-  });
-
-  schedulePostReadySidecarTask({
-    startupTrace: params.startupTrace,
-    name: "sidecars.session-locks",
-    log: params.log,
-    run: async () => {
-      try {
-        const [{ resolveStateDir }, { resolveAgentSessionDirs }, { cleanStaleLockFiles }] =
-          await Promise.all([
-            import("../config/paths.js"),
-            import("../agents/session-dirs.js"),
-            import("../agents/session-write-lock.js"),
-          ]);
-        const stateDir = resolveStateDir(process.env);
-        const sessionDirs = await resolveAgentSessionDirs(stateDir);
-        for (const sessionsDir of sessionDirs) {
-          const result = await cleanStaleLockFiles({
-            sessionsDir,
-            config: params.cfg,
-            removeStale: true,
-            log: { warn: (message) => params.log.warn(message) },
-          });
-          if (result.cleaned.length > 0) {
-            const { markRestartAbortedMainSessionsFromLocks } =
-              await import("../agents/main-session-restart-recovery.js");
-            await markRestartAbortedMainSessionsFromLocks({
-              sessionsDir,
-              cleanedLocks: result.cleaned,
-            });
-          }
-        }
-      } catch (err) {
-        params.log.warn(`session lock cleanup failed on startup: ${String(err)}`);
-      }
-    },
-  });
-
-  schedulePostReadySidecarTask({
-    startupTrace: params.startupTrace,
-    name: "sidecars.restart-sentinel",
-    log: params.log,
-    run: async () => {
-      if (!shouldCheckRestartSentinel()) {
-        return;
-      }
-      if (!(await hasRestartSentinelFileFast())) {
-        return;
-      }
-      setTimeout(() => {
-        void import("./server-restart-sentinel.js")
-          .then(({ scheduleRestartSentinelWake }) =>
-            scheduleRestartSentinelWake({ deps: params.deps }),
-          )
-          .catch((err) => {
-            params.log.warn(`restart sentinel wake failed to schedule: ${String(err)}`);
-          });
-      }, 750);
-    },
-  });
-
-  schedulePostReadySidecarTask({
-    startupTrace: params.startupTrace,
-    name: "sidecars.subagent-recovery",
-    log: params.log,
-    run: async () => {
-      const { scheduleSubagentOrphanRecovery } = await import("../agents/subagent-registry.js");
-      scheduleSubagentOrphanRecovery();
-    },
-  });
-
-  schedulePostReadySidecarTask({
-    startupTrace: params.startupTrace,
-    name: "sidecars.main-session-recovery",
-    log: params.log,
-    run: async () => {
-      const { scheduleRestartAbortedMainSessionRecovery } =
-        await import("../agents/main-session-restart-recovery.js");
-      scheduleRestartAbortedMainSessionRecovery({ cfg: params.cfg });
-    },
-  });
-
-  if (params.cfg.hooks?.enabled && params.cfg.hooks.gmail?.account) {
-    postReadySidecars.push(
-      schedulePostReadySidecarTask({
-        startupTrace: params.startupTrace,
-        name: "sidecars.gmail-watch",
-        log: params.log,
-        run: async (isStopped, signal) => {
-          const { startGmailWatcherWithLogs } = await import("../hooks/gmail-watcher-lifecycle.js");
-          if (isStopped()) {
-            return;
-          }
-          await startGmailWatcherWithLogs({
-            cfg: params.cfg,
-            log: params.logHooks,
-            isCancelled: isStopped,
-            signal,
-          });
-        },
-      }),
-    );
-  }
-
-  if (params.cfg.hooks?.gmail?.model) {
-    postReadySidecars.push(
-      schedulePostReadySidecarTask({
-        startupTrace: params.startupTrace,
-        name: "sidecars.gmail-model",
-        log: params.log,
-        run: async (isStopped) => {
-          const [
-            { DEFAULT_MODEL, DEFAULT_PROVIDER },
-            { loadModelCatalog },
-            { getModelRefStatus, resolveConfiguredModelRef, resolveHooksGmailModel },
-          ] = await Promise.all([
-            import("../agents/defaults.js"),
-            import("../agents/model-catalog.js"),
-            import("../agents/model-selection.js"),
-          ]);
-          if (isStopped()) {
-            return;
-          }
-          const hooksModelRef = resolveHooksGmailModel({
-            cfg: params.cfg,
-            defaultProvider: DEFAULT_PROVIDER,
-          });
-          if (hooksModelRef) {
-            const { provider: resolvedDefaultProvider, model: defaultModel } =
-              resolveConfiguredModelRef({
-                cfg: params.cfg,
-                defaultProvider: DEFAULT_PROVIDER,
-                defaultModel: DEFAULT_MODEL,
-              });
-            const catalog = await loadModelCatalog({ config: params.cfg });
-            const status = getModelRefStatus({
-              cfg: params.cfg,
-              catalog,
-              ref: hooksModelRef,
-              defaultProvider: resolvedDefaultProvider,
-              defaultModel,
-            });
-            if (!status.allowed) {
-              params.logHooks.warn(
-                `hooks.gmail.model "${status.key}" not in agents.defaults.models allowlist (will use primary instead)`,
-              );
-            }
-            if (!status.inCatalog) {
-              params.logHooks.warn(
-                `hooks.gmail.model "${status.key}" not in the model catalog (may fail at runtime)`,
-              );
-            }
-          }
-        },
-      }),
-    );
-  }
-
-  return { pluginServices, postReadySidecars };
-}
-
-type GatewayPostAttachRuntimeDeps = {
-  getGlobalHookRunner: () => Awaitable<ReturnType<typeof getGlobalHookRunner>>;
-  logGatewayStartup: (params: Parameters<typeof logGatewayStartup>[0]) => Awaitable<void>;
-  refreshLatestUpdateRestartSentinel: () => Awaitable<
-    ReturnType<typeof refreshLatestUpdateRestartSentinel>
-  >;
-  scheduleGatewayUpdateCheck: (
-    ...args: Parameters<typeof scheduleGatewayUpdateCheck>
-  ) => Awaitable<ReturnType<typeof scheduleGatewayUpdateCheck>>;
-  startGatewaySidecars: typeof startGatewaySidecars;
-  startGatewayTailscaleExposure: (
-    ...args: Parameters<typeof startGatewayTailscaleExposure>
-  ) => ReturnType<typeof startGatewayTailscaleExposure>;
-};
-
-const defaultGatewayPostAttachRuntimeDeps: GatewayPostAttachRuntimeDeps = {
-  getGlobalHookRunner: async () =>
-    (await import("../plugins/hook-runner-global.js")).getGlobalHookRunner(),
-  logGatewayStartup: async (params) =>
-    (await import("./server-startup-log.js")).logGatewayStartup(params),
-  refreshLatestUpdateRestartSentinel: refreshLatestUpdateRestartSentinelIfPresent,
-  scheduleGatewayUpdateCheck: async (...args) =>
-    (await import("../infra/update-startup.js")).scheduleGatewayUpdateCheck(...args),
-  startGatewaySidecars,
-  startGatewayTailscaleExposure: async (...args) =>
-    (await import("./server-tailscale.js")).startGatewayTailscaleExposure(...args),
-};
-
-function createDeferredGatewayUpdateCheck(params: {
-  startupTrace?: GatewayStartupTrace;
-  runtimeDeps: GatewayPostAttachRuntimeDeps;
-  cfg: OpenClawConfig;
-  log: {
-    info: (msg: string) => void;
-    warn: (msg: string) => void;
-  };
-  isNixMode: boolean;
-  broadcast: (event: string, payload: unknown, opts?: { dropIfSlow?: boolean }) => void;
-}): { start: () => void; stop: () => void } {
-  let started = false;
-  let stopped = false;
-  let stopUpdateCheck: (() => void) | null = null;
-
-  const stop = () => {
-    stopped = true;
-    stopUpdateCheck?.();
-    stopUpdateCheck = null;
-  };
-
-  const start = () => {
-    if (started || stopped) {
-      return;
-    }
-    started = true;
-    setImmediate(() => {
-      if (stopped) {
-        return;
-      }
-      void measureStartup(params.startupTrace, "post-attach.update-check", () =>
-        params.runtimeDeps.scheduleGatewayUpdateCheck({
-          cfg: params.cfg,
           log: params.log,
-          isNixMode: params.isNixMode,
-          onUpdateAvailableChange: (updateAvailable) => {
-            const payload: GatewayUpdateAvailableEventPayload = { updateAvailable };
-            params.broadcast(GATEWAY_EVENT_UPDATE_AVAILABLE, payload, { dropIfSlow: true });
-          },
-        }),
-      )
-        .then((nextStop) => {
-          if (stopped) {
-            nextStop();
-            return;
-          }
-          stopUpdateCheck = nextStop;
+          shouldRun: () => params.isClosing?.() !== true,
+          run: controlUiRootLifecycle.start,
+          stop: controlUiRootLifecycle.stop,
         })
-        .catch((err) => {
-          if (stopped) {
-            return;
-          }
-          params.log.warn(`gateway update check failed to start: ${String(err)}`);
-        });
-    });
-  };
+      : undefined;
+  if (controlUiAssetsSidecar) {
+    // Publish before the first await: slow CA/plugin startup must not strand
+    // the dashboard or hide its running builder from Gateway shutdown.
+    params.onGatewayLifetimeSidecars(controlUiAssetsSidecar);
+  }
 
-  return { start, stop };
-}
+  if (!params.minimalTestGateway) {
+    // The HTTP server is already attached, so keep health probes responsive while the worker
+    // resolves Node's effective default CA set before any plugin or worker provider can use TLS.
+    await measureStartup(params.startupTrace, "post-attach.system-ca", () =>
+      beginMacOSSystemCaWarmupOnce({ log: params.log }),
+    );
+  }
 
-export async function startGatewayPostAttachRuntime(
-  params: {
-    minimalTestGateway: boolean;
-    cfgAtStart: OpenClawConfig;
-    bindHost: string;
-    bindHosts: string[];
-    port: number;
-    tlsEnabled: boolean;
-    log: {
-      info: (msg: string) => void;
-      warn: (msg: string) => void;
-    };
-    isNixMode: boolean;
-    startupStartedAt?: number;
-    broadcast: (event: string, payload: unknown, opts?: { dropIfSlow?: boolean }) => void;
-    tailscaleMode: GatewayTailscaleMode;
-    resetOnExit: boolean;
-    preserveFunnel: boolean;
-    controlUiBasePath: string;
-    logTailscale: {
-      info: (msg: string) => void;
-      warn: (msg: string) => void;
-      error: (msg: string) => void;
-      debug?: (msg: string) => void;
-    };
-    gatewayPluginConfigAtStart: OpenClawConfig;
-    pluginRegistry: ReturnType<typeof loadOpenClawPlugins>;
-    defaultWorkspaceDir: string;
-    deps: CliDeps;
-    startChannels: () => Promise<void>;
-    logHooks: {
-      info: (msg: string) => void;
-      warn: (msg: string) => void;
-      error: (msg: string) => void;
-    };
-    logChannels: { info: (msg: string) => void; error: (msg: string) => void };
-    unavailableGatewayMethods: Set<string>;
-    loadStartupPlugins?: () => Awaitable<{
-      pluginRegistry: PluginRegistry;
-      gatewayMethods: string[];
-    }>;
-    onStartupPluginsLoading?: () => void;
-    onStartupPluginsLoaded?: (result: {
-      pluginRegistry: PluginRegistry;
-      gatewayMethods: string[];
-    }) => Awaitable<void>;
-    getCronService?: () => PluginHookGatewayCronService | null | undefined;
-    onPluginServices?: (pluginServices: PluginServicesHandle | null) => void;
-    onPostReadySidecars?: (postReadySidecars: GatewayPostReadySidecarHandle[]) => void;
-    onSidecarsReady?: () => void;
-    startupTrace?: GatewayStartupTrace;
-    deferSidecars?: boolean;
-  },
-  runtimeDeps: GatewayPostAttachRuntimeDeps = defaultGatewayPostAttachRuntimeDeps,
-) {
   let pluginRegistry = params.pluginRegistry;
-  if (!params.minimalTestGateway && params.loadStartupPlugins) {
+  const loadStartupPluginsIfNeeded = async () => {
+    if (params.minimalTestGateway || !params.loadStartupPlugins) {
+      return;
+    }
     params.onStartupPluginsLoading?.();
+    // Capture retirement before starting work that can finish after shutdown begins.
+    const { disposePluginRegistryInstances } = await import("../plugins/runtime.js");
     const loaded = await measureStartup(params.startupTrace, "plugins.runtime-post-bind", () =>
       params.loadStartupPlugins!(),
     );
+    // Shutdown owns attached registries; this startup producer retires discarded results.
+    const disposeUnattached = async () => {
+      const current = params.getCurrentPluginRegistry?.() ?? pluginRegistry;
+      if (loaded.pluginRegistry !== current) {
+        loaded.retireGatewayRuntimeBindings?.();
+        await disposePluginRegistryInstances(loaded.pluginRegistry, current);
+      }
+      pluginRegistry = current;
+    };
+    if (params.isClosing?.()) {
+      return await disposeUnattached();
+    }
+    let published: boolean | undefined;
+    try {
+      published = await measureStartup(params.startupTrace, "plugins.runtime-attach", () =>
+        params.onStartupPluginsLoaded?.(loaded),
+      );
+    } catch (error) {
+      await disposeUnattached().catch((cleanupError: unknown) => {
+        throw new AggregateError(
+          [error, cleanupError],
+          "Startup plugin attachment cleanup failed",
+          { cause: error },
+        );
+      });
+      throw error;
+    }
+    if (published === false) {
+      return await disposeUnattached();
+    }
     pluginRegistry = loaded.pluginRegistry;
+    broadcastPluginRegistryChanged(params.broadcast, getPluginRegistryVersion(pluginRegistry));
     params.startupTrace?.detail("plugins.runtime-post-bind", [
       [
         "loadedPluginCount",
@@ -874,180 +232,283 @@ export async function startGatewayPostAttachRuntime(
       ],
       ["gatewayMethodCount", loaded.gatewayMethods.length],
     ]);
-    await params.onStartupPluginsLoaded?.(loaded);
-  }
-
-  const startupLogPromise = measureStartup(params.startupTrace, "post-attach.log", () =>
-    runtimeDeps.logGatewayStartup({
-      cfg: params.cfgAtStart,
-      bindHost: params.bindHost,
-      bindHosts: params.bindHosts,
-      port: params.port,
-      tlsEnabled: params.tlsEnabled,
-      loadedPluginIds: pluginRegistry.plugins
-        .filter((plugin) => plugin.status === "loaded")
-        .map((plugin) => plugin.id),
-      log: params.log,
-      isNixMode: params.isNixMode,
-      startupStartedAt: params.startupStartedAt,
-    }),
-  );
-
-  const updateCheck = params.minimalTestGateway
-    ? { start: () => {}, stop: () => {} }
-    : createDeferredGatewayUpdateCheck({
-        startupTrace: params.startupTrace,
-        runtimeDeps,
-        cfg: params.cfgAtStart,
-        log: params.log,
-        isNixMode: params.isNixMode,
-        broadcast: params.broadcast,
-      });
-
-  const tailscaleCleanupPromise = params.minimalTestGateway
-    ? Promise.resolve(null)
-    : params.tailscaleMode === "off" && !params.resetOnExit
-      ? Promise.resolve(null)
-      : measureStartup(params.startupTrace, "post-attach.tailscale", () =>
-          runtimeDeps.startGatewayTailscaleExposure({
-            tailscaleMode: params.tailscaleMode,
-            resetOnExit: params.resetOnExit,
-            preserveFunnel: params.preserveFunnel,
-            port: params.port,
-            controlUiBasePath: params.controlUiBasePath,
-            logTailscale: params.logTailscale,
-          }),
-        );
-
-  let pluginServicesReported = false;
-  let reportedPluginServices: PluginServicesHandle | null = null;
-  const reportPluginServices = (pluginServices: PluginServicesHandle | null) => {
-    pluginServicesReported = true;
-    reportedPluginServices = pluginServices;
-    params.onPluginServices?.(pluginServices);
   };
+  let startupLogPromise: Promise<void> | undefined;
+  const startupLogSettled = createDeferredCore();
+  // Tailscale and sidecar work can delay the public readiness handle past log failure.
+  void startupLogSettled.promise.catch(() => {});
+  const assignStartupLogOwner = (owner: Promise<void>) => {
+    if (params.sidecarStartup !== "defer") {
+      return;
+    }
+    void owner.then(startupLogSettled.resolve, startupLogSettled.reject);
+  };
+  const startStartupLog = () => {
+    if (startupLogPromise) {
+      return startupLogPromise;
+    }
+    // Sidecar failure can settle public readiness before this producer finishes.
+    startupLogPromise = params.trackStartupWork(() =>
+      measureStartup(params.startupTrace, "post-attach.log", async () =>
+        (await import("./server-startup-log.js")).logGatewayStartup({
+          cfg: params.cfgAtStart,
+          activationSourceConfig: params.activationSourceConfig,
+          env: process.env,
+          manifestRecords: params.pluginManifestRecords,
+          ...(params.ambientEnvTriggers ? { ambientEnvTriggers: params.ambientEnvTriggers } : {}),
+          loadedPluginIds: pluginRegistry.plugins
+            .filter((plugin) => plugin.status === "loaded")
+            .map((plugin) => plugin.id),
+          log: params.log,
+          isNixMode: params.isNixMode,
+          startupStartedAt: params.startupStartedAt,
+        }),
+      ),
+    );
+    void startupLogPromise.catch(() => {});
+    assignStartupLogOwner(startupLogPromise);
+    return startupLogPromise;
+  };
+  const skipStartupLog = () => assignStartupLogOwner(Promise.resolve());
 
-  const sidecarsPromise = params.minimalTestGateway
-    ? Promise.resolve({ pluginServices: null, pluginRegistry, postReadySidecars: [] })
-    : new Promise<void>((resolve) => setImmediate(resolve)).then(async () => {
-        params.log.info("starting channels and sidecars...");
-        const loaderStatsBefore = getPluginModuleLoaderStats();
-        const result = await measureStartup(params.startupTrace, "sidecars.total", () =>
-          runtimeDeps.startGatewaySidecars({
+  const updateCheck = createDeferredGatewayUpdateCheck({
+    scheduler: params.scheduler,
+    startupTrace: params.startupTrace,
+    getConfig: params.getConfig,
+    getPluginRegistry: () => params.getCurrentPluginRegistry?.() ?? pluginRegistry,
+    log: params.log,
+    isNixMode: params.isNixMode,
+    broadcastToConnIds: params.broadcastToConnIds,
+    getClientConnIds: params.getClientConnIds,
+    waitForPostReadyWork: params.waitForPostReadyWork,
+    isClosing: params.isClosing,
+    activeWorkInspectors: params.activeWorkInspectors,
+  });
+  // Startup failure can precede publication of the post-attach return handle.
+  params.onGatewayLifetimeSidecars(updateCheck);
+
+  const startSidecars = () =>
+    params.minimalTestGateway
+      ? startStartupLog().then(() => {
+          if (!candidateCanary && !params.isClosing?.()) {
+            params.onChannelsStarted?.();
+          }
+          return pluginRegistry;
+        })
+      : nextTurn().then(async () => {
+          if (params.isClosing?.()) {
+            skipStartupLog();
+            return pluginRegistry;
+          }
+          await loadStartupPluginsIfNeeded();
+          if (params.isClosing?.()) {
+            skipStartupLog();
+            return pluginRegistry;
+          }
+          const startupLog = startStartupLog();
+          if (candidateCanary) {
+            await startupLog;
+            // Retain attributed plugin failures in the published registry for health reporting.
+            if (
+              pluginRegistry.diagnostics.some(
+                (diagnostic) => diagnostic.level === "error" && !diagnostic.pluginId,
+              )
+            ) {
+              throw new Error("Candidate plugin registry reported an unattributed error");
+            }
+            await params.unlockStartupMethods();
+            if (params.isClosing?.()) {
+              return pluginRegistry;
+            }
+            params.onSidecarsReady?.();
+            await logGatewayReady(params, true);
+            return pluginRegistry;
+          }
+          const internalHookSelection = await resolveInternalHookSelection(
+            params.gatewayPluginConfigAtStart,
+          );
+          const startupOutcomes = createGatewayStartupOutcomeRecorder({
             cfg: params.gatewayPluginConfigAtStart,
-            pluginRegistry,
-            defaultWorkspaceDir: params.defaultWorkspaceDir,
-            deps: params.deps,
-            startChannels: params.startChannels,
+            internalHooksConfigured: internalHookSelection.configured,
+            gatewayStartHooks: pluginRegistry.typedHooks.some(
+              (hook) => hook.hookName === "gateway_start",
+            ),
+          });
+          const workerEnvironmentSidecar = params.isClosing?.()
+            ? null
+            : ((await measureStartup(params.startupTrace, "sidecars.worker-environments", () =>
+                params.startWorkerEnvironmentRuntime?.(),
+              )) ?? null);
+          if (params.isClosing?.()) {
+            return pluginRegistry;
+          }
+          params.log.info("starting channels and sidecars...");
+          const loaderStatsBefore = getPluginModuleLoaderStats();
+          const postReadySidecarCount = await (async () => {
+            try {
+              return await measureStartup(params.startupTrace, "sidecars.total", () =>
+                startGatewaySidecars({
+                  scheduler: params.scheduler,
+                  restartSentinelContext,
+                  cfg: params.gatewayPluginConfigAtStart,
+                  getModelRuntimeConfig: params.getConfig,
+                  ...(params.pluginMetadataSnapshot
+                    ? { pluginMetadataSnapshot: params.pluginMetadataSnapshot }
+                    : {}),
+                  pluginRegistry,
+                  defaultWorkspaceDir: params.defaultWorkspaceDir,
+                  deps: params.deps,
+                  getCronService: params.getCronService,
+                  startChannels: params.startChannels,
+                  trackStartupWork: params.trackStartupWork,
+                  shouldStartChannels: () => params.isClosing?.() !== true,
+                  refreshChatMetadata: params.refreshChatMetadata,
+                  log: params.log,
+                  logHooks: params.logHooks,
+                  logChannels: params.logChannels,
+                  startupTrace: params.startupTrace,
+                  onPluginServices: params.onPluginServices,
+                  onPostReadySidecars: params.onPostReadySidecars,
+                  shouldCreatePostReadySidecars: () => params.isClosing?.() !== true,
+                  shouldStartPluginServices: () =>
+                    params.isClosing?.() !== true && params.shouldStartPluginServices?.() !== false,
+                  broadcastPluginEvent: params.broadcastPluginEvent,
+                  startupOutcomes,
+                  internalHookSelection,
+                  waitForPostReadyWork: params.waitForPostReadyWork,
+                }),
+              );
+            } catch (error) {
+              try {
+                await workerEnvironmentSidecar?.stop();
+                if (workerEnvironmentSidecar) {
+                  params.unregisterConnectionDependentSidecar(workerEnvironmentSidecar);
+                }
+              } catch (cleanupError) {
+                params.log.warn(
+                  `worker environment cleanup after sidecar startup failure failed: ${String(cleanupError)}`,
+                );
+              }
+              throw error;
+            }
+          })();
+          if (params.isClosing?.()) {
+            return pluginRegistry;
+          }
+          const loaderStatsAfter = getPluginModuleLoaderStats();
+          params.startupTrace?.detail("sidecars.plugin-loader", [
+            ["callsCount", loaderStatsAfter.calls - loaderStatsBefore.calls],
+            ["nativeHitsCount", loaderStatsAfter.nativeHits - loaderStatsBefore.nativeHits],
+            ["nativeMissesCount", loaderStatsAfter.nativeMisses - loaderStatsBefore.nativeMisses],
+            [
+              "sourceTransformForcedCount",
+              loaderStatsAfter.sourceTransformForced - loaderStatsBefore.sourceTransformForced,
+            ],
+            [
+              "sourceTransformFallbacksCount",
+              loaderStatsAfter.sourceTransformFallbacks -
+                loaderStatsBefore.sourceTransformFallbacks,
+            ],
+          ]);
+          await startupLog;
+          if (params.isClosing?.()) {
+            return pluginRegistry;
+          }
+          const newGatewayLifetimeSidecars = scheduleGatewayPrewarm(params);
+          newGatewayLifetimeSidecars.push(
+            scheduleTranscriptsSidecar({
+              cfg: params.gatewayPluginConfigAtStart,
+              getConfig: params.getConfig,
+              getPluginRegistry: () => params.getCurrentPluginRegistry?.() ?? pluginRegistry,
+              lifetimeSignal: getGatewayContextLifetime(params.resolveGatewayContext).signal,
+              startupTrace: params.startupTrace,
+              log: params.log,
+              waitForPostReadyWork: params.waitForPostReadyWork,
+              shouldRun: () => params.isClosing?.() !== true,
+            }),
+          );
+          params.onGatewayLifetimeSidecars(...newGatewayLifetimeSidecars);
+          params.log.info(formatGatewayStartupOutcomes(startupOutcomes.snapshot()));
+          await logGatewaySidecarsReady({
             log: params.log,
-            logHooks: params.logHooks,
-            logChannels: params.logChannels,
+            getReadiness: params.getReadiness,
+            isClosing: params.isClosing,
             startupTrace: params.startupTrace,
-            onPluginServices: reportPluginServices,
-          }),
-        );
-        const loaderStatsAfter = getPluginModuleLoaderStats();
-        params.startupTrace?.detail("sidecars.plugin-loader", [
-          ["callsCount", loaderStatsAfter.calls - loaderStatsBefore.calls],
-          ["nativeHitsCount", loaderStatsAfter.nativeHits - loaderStatsBefore.nativeHits],
-          ["nativeMissesCount", loaderStatsAfter.nativeMisses - loaderStatsBefore.nativeMisses],
-          [
-            "sourceTransformForcedCount",
-            loaderStatsAfter.sourceTransformForced - loaderStatsBefore.sourceTransformForced,
-          ],
-          [
-            "sourceTransformFallbacksCount",
-            loaderStatsAfter.sourceTransformFallbacks - loaderStatsBefore.sourceTransformFallbacks,
-          ],
-        ]);
-        for (const method of STARTUP_UNAVAILABLE_GATEWAY_METHODS) {
-          params.unavailableGatewayMethods.delete(method);
-        }
-        if (!pluginServicesReported) {
-          reportPluginServices(result.pluginServices);
-        }
-        params.onPostReadySidecars?.(result.postReadySidecars);
-        params.onSidecarsReady?.();
-        params.startupTrace?.detail("sidecars.ready", [
-          [
-            "loadedPluginCount",
-            pluginRegistry.plugins.filter((plugin) => plugin.status === "loaded").length,
-          ],
-          ["postReadySidecarCount", result.postReadySidecars.length],
-        ]);
-        params.startupTrace?.mark("sidecars.ready");
-        params.log.info("gateway ready");
-        return { ...result, pluginRegistry };
-      });
-
-  void sidecarsPromise
-    .then(async (sidecarsResult) => {
-      if (params.minimalTestGateway) {
+            loadedPluginCount: pluginRegistry.plugins.filter((plugin) => plugin.status === "loaded")
+              .length,
+            postReadySidecarCount:
+              postReadySidecarCount +
+              newGatewayLifetimeSidecars.length +
+              (controlUiAssetsSidecar ? 1 : 0),
+          });
+          return pluginRegistry;
+        });
+  // Track original startup producers and their post-ready continuation so close
+  // retains dependency loads and hooks even when readiness has already settled.
+  const sidecarsPromise = params.trackStartupWork(startSidecars);
+  void params
+    .trackStartupWork(async (signal) => {
+      const sidecarRegistry = await sidecarsPromise;
+      if (params.minimalTestGateway || candidateCanary) {
         return;
       }
-      schedulePostAttachUpdateSentinelRefresh({
+      if (signal.aborted || params.isClosing?.()) {
+        return;
+      }
+      params.onSidecarsReady?.();
+      await runGatewayStartupObservers({
+        registry: sidecarRegistry,
+        signal,
+        resolveGatewayContext: params.resolveGatewayContext,
+        startDurableProcesses: startDurableProcesses
+          ? () => startDurableProcesses(signal)
+          : undefined,
+        loadSubagentRegistryActivation: async () =>
+          (await import("../agents/subagents/registry/subagent-registry.js"))
+            .activateSubagentRegistry,
+        port: params.port,
+        config: params.gatewayPluginConfigAtStart,
+        workspaceDir: params.defaultWorkspaceDir,
+        getCron: () =>
+          (params.getCronService?.() ?? params.deps.cron) as
+            | PluginHookGatewayCronService
+            | undefined,
+        isClosing: params.isClosing,
+        unlockStartupMethods: () => {
+          params.onChannelsStarted?.();
+          return params.unlockStartupMethods();
+        },
         startupTrace: params.startupTrace,
         log: params.log,
-        refreshLatestUpdateRestartSentinel: runtimeDeps.refreshLatestUpdateRestartSentinel,
+        logHooks: params.logHooks,
+        createHookRunner: async (...args) =>
+          (await import("../plugins/hooks.js")).createHookRunner(...args),
+        refreshLatestUpdateRestartSentinel: async () =>
+          (await import("./server-update-sentinel.js")).prepareLatestUpdateRestartSentinel(
+            restartSentinelContext.workerContext.environment,
+          ),
       });
-      if (!hasGatewayStartHooks(sidecarsResult.pluginRegistry)) {
-        return;
-      }
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      const hookRunner = await runtimeDeps.getGlobalHookRunner();
-      if (hookRunner?.hasHooks("gateway_start")) {
-        void hookRunner
-          .runGatewayStart(
-            { port: params.port },
-            {
-              port: params.port,
-              config: params.gatewayPluginConfigAtStart,
-              workspaceDir: params.defaultWorkspaceDir,
-              getCron: () =>
-                params.getCronService?.() ??
-                (params.deps.cron as PluginHookGatewayCronService | undefined),
-            },
-          )
-          .catch((err) => {
-            params.log.warn(`gateway_start hook failed: ${String(err)}`);
-          });
-      }
     })
-    .catch((err) => {
+    .catch((err: unknown) => {
       params.log.warn(`gateway sidecars failed to start: ${String(err)}`);
     });
 
-  if (params.deferSidecars !== true) {
-    const [, tailscaleCleanup, sidecarsResult] = await Promise.all([
-      startupLogPromise,
-      tailscaleCleanupPromise,
-      sidecarsPromise,
-    ]);
-    updateCheck.start();
-    return {
-      stopGatewayUpdateCheck: updateCheck.stop,
-      tailscaleCleanup,
-      pluginServices: sidecarsResult.pluginServices,
-    };
+  if (params.sidecarStartup !== "defer") {
+    await sidecarsPromise;
   }
-
-  const [, tailscaleCleanup] = await Promise.all([startupLogPromise, tailscaleCleanupPromise]);
-  updateCheck.start();
+  if (!params.minimalTestGateway && !candidateCanary) {
+    updateCheck.start();
+  }
+  const startupSettled =
+    params.sidecarStartup === "defer"
+      ? Promise.all([sidecarsPromise, startupLogSettled.promise]).then(() => undefined)
+      : Promise.resolve();
+  // Direct callers may ignore this handle; only the managed run loop observes it.
+  // Pre-handle so an ignored deferred sidecar failure never becomes an unhandled rejection.
+  void startupSettled.catch(() => {});
 
   return {
     stopGatewayUpdateCheck: updateCheck.stop,
-    tailscaleCleanup,
-    pluginServices: reportedPluginServices,
+    startupSettled,
   };
 }
-
-export const __testing = {
-  hasRestartSentinelFileFast,
-  prewarmConfiguredPrimaryModel,
-  prewarmConfiguredPrimaryModelWithTimeout,
-  refreshLatestUpdateRestartSentinelIfPresent,
-  resolveGatewayMemoryStartupPolicy,
-  schedulePrimaryModelPrewarm,
-  shouldSkipStartupModelPrewarm,
-  stopPostReadySidecarsAfterCloseStarted,
-};

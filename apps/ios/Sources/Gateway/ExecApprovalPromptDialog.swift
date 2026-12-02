@@ -1,196 +1,252 @@
+import OpenClawChatUI
+import OpenClawKit
+import OpenClawProtocol
 import SwiftUI
 
-private struct ExecApprovalPromptDialogModifier: ViewModifier {
-    @Environment(NodeAppModel.self) private var appModel: NodeAppModel
-    @Environment(\.colorScheme) private var colorScheme
+struct ChatSessionApproval: View {
+    @Environment(NodeAppModel.self) private var appModel
+    @State private var reviewedItem: NodeAppModel.ExecApprovalInboxItem?
+    @State private var submitting = false
+    @State private var systemReview: NodeAppModel.ExecApprovalPrompt?
+    let sessionKey: String
+    let agentID: String?
+    let agentName: String
 
-    func body(content: Content) -> some View {
-        content
-            .overlay {
-                if let prompt = self.appModel.pendingExecApprovalPrompt {
-                    ZStack {
-                        Color.black.opacity(0.38)
-                            .ignoresSafeArea()
+    var body: some View {
+        ZStack { self.card }
+            .sheet(item: self.$systemReview) { SystemApprovalDetail(prompt: $0) }
+    }
 
-                        ExecApprovalPromptCard(
-                            prompt: prompt,
-                            isResolving: self.appModel.pendingExecApprovalPromptResolving,
-                            errorText: self.appModel.pendingExecApprovalPromptErrorText,
-                            brighten: self.colorScheme == .light,
-                            onAllowOnce: {
-                                Task {
-                                    await self.appModel.resolvePendingExecApprovalPrompt(decision: "allow-once")
-                                }
-                            },
-                            onAllowAlways: {
-                                Task {
-                                    await self.appModel.resolvePendingExecApprovalPrompt(decision: "allow-always")
-                                }
-                            },
-                            onDeny: {
-                                Task {
-                                    await self.appModel.resolvePendingExecApprovalPrompt(decision: "deny")
-                                }
-                            },
-                            onCancel: {
-                                self.appModel.dismissPendingExecApprovalPrompt()
-                            })
-                            .padding(.horizontal, 20)
-                            .frame(maxWidth: 460)
-                            .transition(.scale(scale: 0.98).combined(with: .opacity))
+    @ViewBuilder private var card: some View {
+        if let item = self.item {
+            let isSelected = NodeAppModel.execApprovalInboxKey(self.appModel.pendingExecApprovalPrompt) == item.id
+            let outcome = isSelected ? self.appModel.pendingExecApprovalPromptResolvedText : nil
+            SessionApprovalCard(
+                prompt: item.prompt,
+                agentName: self.agentName,
+                isResolving: self.submitting || (isSelected && self.appModel.pendingExecApprovalPromptResolving),
+                // A failure for lack of connection is the strip's ("Can’t reach …"); the card only re-enables.
+                error: isSelected && !self.appModel.pendingExecApprovalFailedUnreachable
+                    ? self.appModel.pendingExecApprovalPromptErrorText : nil,
+                outcome: outcome,
+                reviewSystemApproval: { self.systemReview = item.prompt },
+                decide: { decision in
+                    guard !self.submitting else { return }
+                    self.submitting = true
+                    self.reviewedItem = item
+                    Task {
+                        defer { self.submitting = false }
+                        await self.appModel.resolveSessionApproval(item, decision: decision)
                     }
-                    .zIndex(1)
-                }
-            }
-            .animation(.easeInOut(duration: 0.18), value: self.appModel.pendingExecApprovalPrompt?.id)
+                },
+                dismiss: {
+                    if NodeAppModel.execApprovalInboxKey(self.appModel.pendingExecApprovalPrompt) == item.id,
+                       self.appModel.pendingExecApprovalPromptResolvedText != nil
+                    {
+                        self.appModel.dismissPendingExecApprovalPrompt()
+                    }
+                    self.reviewedItem = nil
+                })
+                .id(item.id)
+        }
+    }
+
+    private var item: NodeAppModel.ExecApprovalInboxItem? {
+        if let reviewedItem,
+           self.appModel.currentApprovalSource(for: reviewedItem.prompt) != nil,
+           NodeAppModel.execApprovalInboxKey(self.appModel.pendingExecApprovalPrompt) == reviewedItem.id,
+           self.appModel.pendingExecApprovalPromptResolvedText != nil
+        {
+            return reviewedItem
+        }
+        return self.appModel.pendingApproval(forSession: self.sessionKey, agentID: self.agentID)
     }
 }
 
-private struct ExecApprovalPromptCard: View {
+private struct SessionApprovalCard: View {
     let prompt: NodeAppModel.ExecApprovalPrompt
+    let agentName: String
     let isResolving: Bool
-    let errorText: String?
-    let brighten: Bool
-    let onAllowOnce: () -> Void
-    let onAllowAlways: () -> Void
-    let onDeny: () -> Void
-    let onCancel: () -> Void
+    let error: String?
+    let outcome: String?
+    let reviewSystemApproval: () -> Void
+    let decide: (ApprovalDecision) -> Void
+    let dismiss: () -> Void
+
+    private var isExec: Bool {
+        self.prompt.kind == ApprovalKind.exec.rawValue
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Exec approval required")
-                    .font(.headline)
-                Text("OpenClaw opened from a notification. Review this exec request before continuing.")
-                    .font(.subheadline)
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(self.isExec
+                    ? String(format: String(localized: "%@ wants to run a command"), self.agentName)
+                    : String(localized: "Approval needed"))
+                    .font(OpenClawType.subheadSemiBold)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 0)
+                if self.outcome == nil, let expiry = self.prompt.expiresAtMs {
+                    let end = Date(timeIntervalSince1970: Double(expiry) / 1000)
+                    let now = Date.now
+                    if end > now {
+                        Text(timerInterval: now...end, countsDown: true, showsHours: false)
+                            .font(OpenClawType.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                            .accessibilityLabel(String(localized: "Expires"))
+                            .accessibilityValue(Text(end, style: .relative))
+                    }
+                }
+            }
+            DisclosureGroup {
+                ViewThatFits(in: .vertical) {
+                    self.details
+                    ScrollView { self.details }
+                        .defaultScrollAnchor(.top)
+                        .frame(height: 144)
+                }
+                .frame(maxHeight: 144)
+                .padding(.top, 7)
+            } label: {
+                HStack(spacing: 7) {
+                    if self.isExec {
+                        Image(systemName: "terminal")
+                            .imageScale(.small)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
+                    Text(verbatim: self.prompt.commandText)
+                        .font(self.isExec ? OpenClawType.mono : OpenClawType.subheadMedium)
+                        .lineLimit(2)
+                        .foregroundStyle(.primary)
+                }
+            }
+            .padding(9)
+            .background(OpenClawBrand.surfaceMuted, in: RoundedRectangle(cornerRadius: OpenClawRadius.md))
+            .tint(.secondary)
+            .accessibilityIdentifier("chat-approval-details")
+            if let warning = self.prompt.warningText, !warning.isEmpty {
+                Text(verbatim: warning)
+                    .font(OpenClawType.caption)
+                    .foregroundStyle(.primary)
+            }
+            if let error = self.error {
+                Text(verbatim: error)
+                    .font(OpenClawType.caption)
+                    .foregroundStyle(OpenClawBrand.danger)
+            }
+            if let outcome = self.outcome {
+                Text(verbatim: outcome)
+                    .font(OpenClawType.caption)
+                    .foregroundStyle(.secondary)
+                self.action("Dismiss", action: self.dismiss)
+                    .buttonStyle(.bordered)
+                    .tint(.primary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            } else {
+                if self.isResolving, self.error == nil {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Resolving…").font(OpenClawType.caption)
+                    }
+                    .foregroundStyle(.secondary)
+                    .accessibilityElement(children: .combine)
+                }
+                Group {
+                    if self.prompt.kind == ApprovalKind.systemAgent.rawValue {
+                        SystemApprovalReviewButton(prompt: self.prompt, open: self.reviewSystemApproval)
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            self.actions(HStackLayout(spacing: 6))
+                            self.actions(VStackLayout(alignment: .trailing, spacing: 4))
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .controlSize(.regular)
+                .disabled(self.isResolving)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(OpenClawBrand.surfaceRaised, in: RoundedRectangle(cornerRadius: 14))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(.primary.opacity(0.10), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("chat-session-approval")
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(verbatim: self.prompt.commandText)
+                .font(self.isExec ? OpenClawType.mono : OpenClawType.subhead)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            if let description = self.prompt.descriptionText {
+                Text(verbatim: description).font(OpenClawType.caption)
+            }
+            self.metadata(String(localized: "Host"), self.prompt.host)
+            self.metadata(String(localized: "Node"), self.prompt.nodeId)
+            self.metadata(String(localized: "Agent"), self.prompt.agentId)
+            self.metadata(String(localized: "Plugin"), self.prompt.pluginId)
+            self.metadata(String(localized: "Tool"), self.prompt.toolName)
+            self.metadata(String(localized: "Severity"), self.prompt.pluginSeverity)
+            if let expiry = self.prompt.expiresAtMs {
+                self.metadata(
+                    String(localized: "Expires"),
+                    Date(timeIntervalSince1970: Double(expiry) / 1000).formatted())
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func metadata(_ title: String, _ value: String?) -> some View {
+        if let value, !value.isEmpty {
+            LabeledContent {
+                Text(verbatim: value)
+                    .font(OpenClawType.caption)
+                    .multilineTextAlignment(.trailing)
+            } label: {
+                Text(verbatim: title)
+                    .font(OpenClawType.caption)
                     .foregroundStyle(.secondary)
             }
+        }
+    }
 
-            Text(self.prompt.commandText)
-                .font(.system(size: 15, weight: .regular, design: .monospaced))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(10)
-                .background(.black.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-            VStack(alignment: .leading, spacing: 8) {
-                if let host = self.normalized(self.prompt.host) {
-                    ExecApprovalPromptMetadataRow(label: "Host", value: host)
-                }
-                if let nodeId = self.normalized(self.prompt.nodeId) {
-                    ExecApprovalPromptMetadataRow(label: "Node", value: nodeId)
-                }
-                if let agentId = self.normalized(self.prompt.agentId) {
-                    ExecApprovalPromptMetadataRow(label: "Agent", value: agentId)
-                }
-                if let expiresText = self.expiresText(self.prompt.expiresAtMs) {
-                    ExecApprovalPromptMetadataRow(label: "Expires", value: expiresText)
-                }
+    private func actions(_ layout: some Layout) -> some View {
+        layout {
+            if self.prompt.allowsDeny {
+                self.action("Deny") { self.decide(.deny) }
+                    .buttonStyle(.plain)
+                    .padding(7)
             }
-
-            if let errorText = self.normalized(self.errorText) {
-                Text(errorText)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-            }
-
-            if self.isResolving {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .progressViewStyle(.circular)
-                    Text("Resolving…")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            VStack(spacing: 10) {
-                Button {
-                    self.onAllowOnce()
-                } label: {
-                    Text("Allow Once")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(self.isResolving)
-
-                if self.prompt.allowsAllowAlways {
-                    Button {
-                        self.onAllowAlways()
-                    } label: {
-                        Text("Allow Always")
-                            .frame(maxWidth: .infinity)
-                    }
+            if self.prompt.allowsAllowAlways {
+                self.action("Always allow") { self.decide(.allowAlways) }
                     .buttonStyle(.bordered)
-                    .disabled(self.isResolving)
-                }
-
-                HStack(spacing: 10) {
-                    Button(role: .destructive) {
-                        self.onDeny()
-                    } label: {
-                        Text("Deny")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(self.isResolving)
-
-                    Button(role: .cancel) {
-                        self.onCancel()
-                    } label: {
-                        Text("Cancel")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(self.isResolving)
-                }
+                    .tint(.primary)
             }
-            .controlSize(.large)
-            .frame(maxWidth: .infinity)
+            if self.prompt.allowsAllowOnce {
+                self.action("Allow once") { self.decide(.allowOnce) }
+                    .buttonStyle(.borderedProminent)
+                    .tint(OpenClawBrand.prominentFill)
+                    .foregroundStyle(OpenClawBrand.prominentForeground)
+            }
         }
-        .statusGlassCard(brighten: self.brighten, verticalPadding: 18, horizontalPadding: 18)
+        .fixedSize(horizontal: true, vertical: false)
     }
 
-    private func normalized(_ value: String?) -> String? {
-        let trimmed = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    private func expiresText(_ expiresAtMs: Int?) -> String? {
-        guard let expiresAtMs else { return nil }
-        let remainingSeconds = Int((Double(expiresAtMs) / 1000.0) - Date().timeIntervalSince1970)
-        if remainingSeconds <= 0 {
-            return "expired"
+    private func action(_ title: LocalizedStringKey, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(OpenClawType.captionMedium)
+                .frame(minHeight: 30)
         }
-        if remainingSeconds < 60 {
-            return "under a minute"
-        }
-        if remainingSeconds < 3600 {
-            let minutes = Int(ceil(Double(remainingSeconds) / 60.0))
-            return minutes == 1 ? "about 1 minute" : "about \(minutes) minutes"
-        }
-        let hours = Int(ceil(Double(remainingSeconds) / 3600.0))
-        return hours == 1 ? "about 1 hour" : "about \(hours) hours"
-    }
-}
-
-private struct ExecApprovalPromptMetadataRow: View {
-    let label: String
-    let value: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(self.label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Text(self.value)
-                .font(.footnote)
-                .textSelection(.enabled)
-        }
-    }
-}
-
-extension View {
-    func execApprovalPromptDialog() -> some View {
-        self.modifier(ExecApprovalPromptDialogModifier())
     }
 }

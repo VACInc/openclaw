@@ -1,18 +1,11 @@
-import type { SkillWorkshopConfig } from "./config.js";
+/** System-prompt contribution that keeps the agent's learned (Workshop) skills current. */
+export const SKILL_WORKSHOP_TOOL_NAME = "skill_workshop";
 
-export function buildWorkshopGuidance(config: SkillWorkshopConfig): string {
-  const writeMode =
-    config.approvalPolicy === "auto"
-      ? "Auto mode: apply safe workspace-skill updates; apply=false queues instead."
-      : "Pending mode: queue suggestions; use apply action after explicit approval.";
+/** Build the system-prompt section for Skill Workshop. */
+export function buildSkillWorkshopPromptSection(): string[] {
   return [
-    "<skill_workshop>",
-    "Use for durable procedural memory, not facts/preferences.",
-    "Capture only repeatable workflows, user corrections, non-obvious successful procedures, recurring pitfalls.",
-    "If a loaded skill is stale/wrong/thin, suggest append/replace; keep useful parts.",
-    "After long tool loops or hard fixes, save the reusable procedure.",
-    "Keep skill text short, imperative, tool-aware. No transcript dumps.",
-    writeMode,
-    "</skill_workshop>",
-  ].join("\n");
+    "## Skill Workshop",
+    "Used a wrong/incomplete learned skill, or finished hard multi-step work this user will repeat? Patch/create with `skill_workshop`. Codebase knowledge: repository docs/AGENTS.md.",
+    "",
+  ];
 }

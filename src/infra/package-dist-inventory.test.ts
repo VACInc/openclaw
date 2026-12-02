@@ -1,475 +1,303 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
-import { withTempDir } from "../test-helpers/temp-dir.js";
+import { __setFsSafeTestHooksForTest } from "@openclaw/fs-safe/test-hooks";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { LOCAL_BUILD_METADATA_DIST_PATHS } from "../../scripts/lib/local-build-metadata-paths.mts";
 import {
-  assertNoLegacyPluginDependencyStagingDebris,
-  collectLegacyPluginDependencyStagingDebrisPaths,
-  collectPackageDistInventoryErrors,
-  LOCAL_BUILD_METADATA_DIST_PATHS,
-  PACKAGE_DIST_INVENTORY_RELATIVE_PATH,
-  collectPackageDistInventory,
-  isLegacyPluginDependencyInstallStagePath,
+  isLegacyPluginDependencyInstallStagePath as isInstallStage,
   writePackageDistInventory,
+  writePackageDistInventoryForPublish,
+} from "../../scripts/lib/package-dist-inventory.ts";
+import { PACKAGE_LIFECYCLE_PENDING_RELATIVE_PATH } from "../../scripts/lib/package-lifecycle-marker.mjs";
+import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
+import {
+  collectPackageDistContentInventory,
+  collectPackageDistInventory,
+  readPackageDistInventoryIfPresent,
 } from "./package-dist-inventory.js";
 
-describe("package dist inventory", () => {
-  it("tracks missing and stale dist files", async () => {
-    await withTempDir({ prefix: "openclaw-dist-inventory-" }, async (packageRoot) => {
-      const currentFile = path.join(packageRoot, "dist", "current-BR6xv1a1.js");
-      await fs.mkdir(path.dirname(currentFile), { recursive: true });
-      await fs.writeFile(currentFile, "export {};\n", "utf8");
+const dirs = useAutoCleanupTempDirTracker(afterEach);
+let packageRoot: string;
+const at = (relative: string) => path.join(packageRoot, relative);
+beforeEach(() => {
+  packageRoot = dirs.make("openclaw-dist-inventory-");
+});
+afterEach(() => __setFsSafeTestHooksForTest());
+const words = (value: string) => value.trim().split(/\s+/u);
+async function writeFiles(paths: readonly string[] | string, content = "export {};\n") {
+  for (const relativePath of typeof paths === "string" ? words(paths) : paths) {
+    const filePath = at(relativePath);
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.writeFile(filePath, content, "utf8");
+  }
+}
 
-      await expect(writePackageDistInventory(packageRoot)).resolves.toEqual([
-        "dist/current-BR6xv1a1.js",
-      ]);
-      await expect(collectPackageDistInventoryErrors(packageRoot)).resolves.toStrictEqual([]);
+const writeJson = (file: string, data: unknown) => writeFiles([file], JSON.stringify(data));
+const missing = (file: string) =>
+  expect(fs.access(at(file))).rejects.toMatchObject({ code: "ENOENT" });
+const collect = () => collectPackageDistInventory(packageRoot);
+const publish = () => writePackageDistInventoryForPublish(packageRoot);
+const inventory = () => writePackageDistInventory(packageRoot);
+const content = (files?: string[]) => collectPackageDistContentInventory(packageRoot, files);
+const expectInventory = (result: Promise<string[]>, ...files: string[]) =>
+  expect(result).resolves.toEqual([...files, "dist/postinstall-content-inventory.json"]);
+const currentInventory = ["dist/current.js", "dist/postinstall-content-inventory.json"] as const;
+const mode = async (file: string, expected: number) =>
+  process.platform === "win32" ? (await fs.stat(at(file))).mode & 0o777 : expected;
 
-      await fs.rm(currentFile);
-      await fs.writeFile(
-        path.join(packageRoot, "dist", "stale-CJUAgRQR.js"),
-        "export {};\n",
-        "utf8",
-      );
+it("retains binary digests, byte counts, modes, and allowed package hardlinks", async () => {
+  const distDir = at("dist");
+  const binaryPath = path.join(distDir, "binary.js");
+  const binary = Buffer.alloc(128 * 1024 + 7, 0xa5);
+  binary[0] = 0;
+  binary[binary.length - 1] = 0xff;
+  await fs.mkdir(distDir);
+  await fs.writeFile(binaryPath, binary);
+  await fs.chmod(binaryPath, 0o751);
+  await fs.link(binaryPath, path.join(distDir, "linked.js"));
+  await fs.writeFile(path.join(distDir, "empty.js"), "", { mode: 0o600 });
+  const binaryEntry = {
+    sha256: createHash("sha256").update(binary).digest("hex"),
+    size: binary.byteLength,
+    mode: await mode("dist/binary.js", 0o751),
+  };
+  await expect(content()).resolves.toEqual([
+    { path: "dist/binary.js", ...binaryEntry },
+    {
+      path: "dist/empty.js",
+      sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      size: 0,
+      mode: await mode("dist/empty.js", 0o600),
+    },
+    { path: "dist/linked.js", ...binaryEntry },
+  ]);
+});
 
-      await expect(collectPackageDistInventoryErrors(packageRoot)).resolves.toEqual([
-        "missing packaged dist file dist/current-BR6xv1a1.js",
-        "unexpected packaged dist file dist/stale-CJUAgRQR.js",
-      ]);
-    });
-  });
-
-  it("keeps npm-omitted dist artifacts out of the inventory", async () => {
-    await withTempDir({ prefix: "openclaw-dist-inventory-pack-" }, async (packageRoot) => {
-      const packagedQaChannelRuntime = path.join(
-        packageRoot,
-        "dist",
-        "extensions",
-        "qa-channel",
-        "runtime-api.js",
-      );
-      const packagedQaLabRuntime = path.join(
-        packageRoot,
-        "dist",
-        "extensions",
-        "qa-lab",
-        "runtime-api.js",
-      );
-      const omittedQaChunk = path.join(packageRoot, "dist", "extensions", "qa-channel", "cli.js");
-      const omittedQaLabChunk = path.join(packageRoot, "dist", "extensions", "qa-lab", "cli.js");
-      const omittedQaMatrixChunk = path.join(
-        packageRoot,
-        "dist",
-        "extensions",
-        "qa-matrix",
-        "index.js",
-      );
-      const omittedQaLabPluginSdk = path.join(packageRoot, "dist", "plugin-sdk", "qa-lab.js");
-      const omittedQaChannelPluginSdk = path.join(
-        packageRoot,
-        "dist",
-        "plugin-sdk",
-        "qa-channel.js",
-      );
-      const omittedQaChannelProtocolPluginSdk = path.join(
-        packageRoot,
-        "dist",
-        "plugin-sdk",
-        "qa-channel-protocol.js",
-      );
-      const omittedQaLabTypes = path.join(
-        packageRoot,
-        "dist",
-        "plugin-sdk",
-        "extensions",
-        "qa-lab",
-        "cli.d.ts",
-      );
-      const omittedQaRuntimeChunk = path.join(packageRoot, "dist", "qa-runtime-B9LDtssJ.js");
-      const [omittedBuildStamp, omittedRuntimePostBuildStamp] = LOCAL_BUILD_METADATA_DIST_PATHS.map(
-        (relativePath) => path.join(packageRoot, relativePath),
-      );
-      const omittedMap = path.join(packageRoot, "dist", "feature.runtime.js.map");
-      await fs.mkdir(path.dirname(packagedQaChannelRuntime), { recursive: true });
-      await fs.mkdir(path.dirname(packagedQaLabRuntime), { recursive: true });
-      await fs.mkdir(path.dirname(omittedQaMatrixChunk), { recursive: true });
-      await fs.mkdir(path.dirname(omittedQaLabTypes), { recursive: true });
-      await fs.mkdir(path.join(packageRoot, "dist", "plugin-sdk"), { recursive: true });
-      await fs.writeFile(packagedQaChannelRuntime, "export {};\n", "utf8");
-      await fs.writeFile(packagedQaLabRuntime, "export {};\n", "utf8");
-      await fs.writeFile(omittedQaChunk, "export {};\n", "utf8");
-      await fs.writeFile(omittedQaLabChunk, "export {};\n", "utf8");
-      await fs.writeFile(omittedQaMatrixChunk, "export {};\n", "utf8");
-      await fs.writeFile(omittedQaLabPluginSdk, "export {};\n", "utf8");
-      await fs.writeFile(omittedQaChannelPluginSdk, "export {};\n", "utf8");
-      await fs.writeFile(omittedQaChannelProtocolPluginSdk, "export {};\n", "utf8");
-      await fs.writeFile(omittedQaLabTypes, "export {};\n", "utf8");
-      await fs.writeFile(omittedQaRuntimeChunk, "export {};\n", "utf8");
-      await fs.writeFile(omittedBuildStamp, "{}\n", "utf8");
-      await fs.writeFile(omittedRuntimePostBuildStamp, "{}\n", "utf8");
-      await fs.writeFile(omittedMap, "{}", "utf8");
-
-      await expect(writePackageDistInventory(packageRoot)).resolves.toStrictEqual([]);
-    });
-  });
-
-  it("keeps transient plugin dependency trees out of the inventory", async () => {
-    await withTempDir({ prefix: "openclaw-dist-inventory-plugin-deps-" }, async (packageRoot) => {
-      const realFile = path.join(packageRoot, "dist", "index.js");
-      const rootDependencyPackage = path.join(
-        packageRoot,
-        "dist",
-        "extensions",
-        "node_modules",
-        "openclaw",
-        "package.json",
-      );
-      const pluginDependencyPackage = path.join(
-        packageRoot,
-        "dist",
-        "extensions",
-        "slack",
-        "node_modules",
-        "left-pad",
-        "package.json",
-      );
-      await fs.mkdir(path.dirname(realFile), { recursive: true });
-      await fs.mkdir(path.dirname(rootDependencyPackage), { recursive: true });
-      await fs.mkdir(path.dirname(pluginDependencyPackage), { recursive: true });
-      await fs.writeFile(realFile, "export {};\n", "utf8");
-      await fs.writeFile(rootDependencyPackage, "{}", "utf8");
-      await fs.writeFile(pluginDependencyPackage, "{}", "utf8");
-
-      await expect(writePackageDistInventory(packageRoot)).resolves.toEqual(["dist/index.js"]);
-    });
-  });
-
-  it("omits packaged extension node_modules while keeping extension runtime files", async () => {
-    await withTempDir(
-      { prefix: "openclaw-dist-inventory-extension-node-modules-" },
-      async (packageRoot) => {
-        const extensionRuntime = path.join(
-          packageRoot,
-          "dist",
-          "extensions",
-          "demo",
-          "runtime-api.js",
-        );
-        const rootSdkAliasPackage = path.join(
-          packageRoot,
-          "dist",
-          "extensions",
-          "node_modules",
-          "openclaw",
-          "package.json",
-        );
-        const extensionDependencyPackage = path.join(
-          packageRoot,
-          "dist",
-          "extensions",
-          "demo",
-          "node_modules",
-          "left-pad",
-          "package.json",
-        );
-
-        await fs.mkdir(path.dirname(extensionRuntime), { recursive: true });
-        await fs.mkdir(path.dirname(rootSdkAliasPackage), { recursive: true });
-        await fs.mkdir(path.dirname(extensionDependencyPackage), { recursive: true });
-        await fs.writeFile(extensionRuntime, "export {};\n", "utf8");
-        await fs.writeFile(rootSdkAliasPackage, "{}", "utf8");
-        await fs.writeFile(extensionDependencyPackage, "{}", "utf8");
-
-        await expect(writePackageDistInventory(packageRoot)).resolves.toEqual([
-          "dist/extensions/demo/runtime-api.js",
-        ]);
-      },
+it.each(["content", "inventory", "publication"] as const)(
+  "rejects symlinked entries at the %s boundary",
+  async (boundary) => {
+    const publishing = boundary === "publication";
+    const entry = publishing ? "dist/extensions/browser" : "dist/entry.js";
+    const target = at("outside");
+    await fs.mkdir(path.dirname(at(entry)), { recursive: true });
+    if (publishing) {
+      await fs.mkdir(path.join(target, ".openclaw-install-stage"), { recursive: true });
+    } else {
+      await fs.writeFile(target, "outside");
+    }
+    await fs.symlink(
+      publishing ? target : "../outside",
+      at(entry),
+      publishing && process.platform === "win32" ? "junction" : publishing ? "dir" : "file",
     );
+    if (boundary === "content") {
+      await expect(content([entry])).rejects.toMatchObject({ code: "symlink" });
+    } else {
+      await expect(publishing ? publish() : collect()).rejects.toThrow(
+        `Unsafe package dist path: ${entry}`,
+      );
+    }
+    if (publishing) {
+      await missing(PACKAGE_LIFECYCLE_PENDING_RELATIVE_PATH);
+    }
+  },
+);
+
+it("hashes the complete file when it outgrows the admitted small-file buffer", async () => {
+  const filePath = at("dist/growing.js");
+  const grown = Buffer.alloc(128 * 1024 + 7, 0x71);
+  await writeFiles(["dist/growing.js"], "small");
+  let replaced = false;
+  __setFsSafeTestHooksForTest({
+    beforeRootReadFinalFence: async (openedPath) => {
+      if (!replaced && path.basename(openedPath) === "growing.js") {
+        replaced = true;
+        await fs.writeFile(filePath, grown);
+      }
+    },
   });
+  await expect(content()).resolves.toEqual([
+    expect.objectContaining({
+      path: "dist/growing.js",
+      sha256: createHash("sha256").update(grown).digest("hex"),
+      size: grown.byteLength,
+    }),
+  ]);
+  expect(replaced).toBe(true);
+});
 
-  it("keeps publishable externalized bundled plugin dist trees out of the inventory", async () => {
-    await withTempDir({ prefix: "openclaw-dist-inventory-externalized-" }, async (packageRoot) => {
-      const externalizedRuntime = path.join(
-        packageRoot,
-        "dist",
-        "extensions",
-        "external-chat",
-        "index.js",
-      );
-      const bundledRuntime = path.join(
-        packageRoot,
-        "dist",
-        "extensions",
-        "bundled-chat",
-        "index.js",
-      );
-      const externalizedPackageJson = path.join(
-        packageRoot,
-        "extensions",
-        "external-chat",
-        "package.json",
-      );
-      const bundledPackageJson = path.join(
-        packageRoot,
-        "extensions",
-        "bundled-chat",
-        "package.json",
-      );
-      const rootPackageJson = path.join(packageRoot, "package.json");
+it("tracks missing and stale files while keeping lifecycle state outside the inventory", async () => {
+  const currentFile = at(currentInventory[0]);
+  await writeFiles([currentInventory[0]]);
 
-      await fs.mkdir(path.dirname(externalizedRuntime), { recursive: true });
-      await fs.mkdir(path.dirname(bundledRuntime), { recursive: true });
-      await fs.mkdir(path.dirname(externalizedPackageJson), { recursive: true });
-      await fs.mkdir(path.dirname(bundledPackageJson), { recursive: true });
-      await fs.writeFile(externalizedRuntime, "export {};\n", "utf8");
-      await fs.writeFile(bundledRuntime, "export {};\n", "utf8");
-      await fs.writeFile(
-        rootPackageJson,
-        JSON.stringify({
-          files: ["dist/", "!dist/extensions/external-chat/**"],
-        }),
-        "utf8",
-      );
-      await fs.writeFile(
-        externalizedPackageJson,
-        JSON.stringify({
-          name: "@openclaw/external-chat",
-          openclaw: {
-            release: {
-              publishToClawHub: true,
-              publishToNpm: true,
-            },
-          },
-        }),
-        "utf8",
-      );
-      await fs.writeFile(
-        bundledPackageJson,
-        JSON.stringify({
-          name: "@openclaw/bundled-chat",
-          openclaw: {},
-        }),
-        "utf8",
-      );
+  await expect(readPackageDistInventoryIfPresent(packageRoot)).resolves.toBeNull();
+  await expect(publish()).resolves.toEqual(currentInventory);
+  await expect(readPackageDistInventoryIfPresent(packageRoot)).resolves.toStrictEqual(
+    currentInventory,
+  );
+  await expect(collect()).resolves.toEqual(currentInventory);
+  await expect(fs.readFile(at(PACKAGE_LIFECYCLE_PENDING_RELATIVE_PATH), "utf8")).resolves.toBe(
+    "pending\n",
+  );
+  await fs.rm(currentFile);
+  await writeFiles(["dist/stale.js"]);
 
-      await expect(writePackageDistInventory(packageRoot)).resolves.toEqual([
-        "dist/extensions/bundled-chat/index.js",
-      ]);
+  await expect(collect()).resolves.toEqual(
+    words("dist/postinstall-content-inventory.json dist/stale.js"),
+  );
+});
+
+it("omits build and dependency artifacts while retaining packaged runtime files", async () => {
+  await writeFiles(`
+    dist/extensions/qa-channel/runtime-api.js dist/extensions/qa-lab/runtime-api.js
+    dist/extensions/qa-channel/cli.js dist/extensions/qa-lab/cli.js
+    dist/plugin-sdk/qa-lab.js dist/plugin-sdk/qa-channel.js dist/plugin-sdk/qa-channel-protocol.js
+    dist/plugin-sdk/extensions/qa-lab/cli.d.ts dist/plugin-sdk/src/plugin-sdk/provider-entry.d.ts
+    dist/plugin-sdk/provider-entry.d.ts dist/qa-runtime-B9LDtssJ.js dist/extensions/demo/runtime-api.js
+    dist/extensions/node_modules/openclaw/package.json dist/extensions/demo/node_modules/left-pad/package.json
+  `);
+  await writeFiles(LOCAL_BUILD_METADATA_DIST_PATHS, "{}\n");
+  await writeFiles(["dist/feature.runtime.js.map"], "{}");
+  await expect(inventory()).resolves.toStrictEqual([
+    "dist/extensions/demo/runtime-api.js",
+    "dist/plugin-sdk/provider-entry.d.ts",
+    "dist/postinstall-content-inventory.json",
+  ]);
+});
+
+it.each([
+  { exclusion: "!dist/OpenClaw.app/**", app: "dist/OpenClaw.app" },
+  { exclusion: "!dist/**/*.app/**", app: "dist/.stage/OpenClaw.app" },
+  { exclusion: "!dist/OpenClaw.app", app: "dist/OpenClaw.app" },
+  { exclusion: "!dist/**/*.app", app: "dist/.stage/OpenClaw.app" },
+])(
+  "honors package files exclusions ($exclusion) when writing the dist inventory",
+  async ({ exclusion, app }) => {
+    const omittedAppBundle = at(app);
+    await fs.mkdir(omittedAppBundle, { recursive: true });
+    await writeJson("package.json", {
+      files: words(`dist/ ${exclusion}
+        !dist/plugin-sdk/plugin-test-runtime.js !dist/plugin-sdk/plugin-test-runtime.d.ts
+        !dist/plugin-sdk/src/test-utils/** !dist/plugin-sdk/qa-channel.* !dist/qa-runtime-*.js !dist/**/*.map`),
     });
+    await writeFiles(`dist/plugin-sdk/runtime.js dist/plugin-sdk/plugin-test-runtime.js
+      dist/plugin-sdk/plugin-test-runtime.d.ts dist/plugin-sdk/src/test-utils/helpers.d.ts
+      dist/plugin-sdk/qa-channel.js dist/qa-runtime-AbC123.js`);
+    await writeFiles(["dist/runtime.js.map", "dist/plugin-sdk/runtime.js.map"], "{}");
+    await fs.symlink(packageRoot, path.join(omittedAppBundle, "Autoupdate"));
+
+    await expectInventory(inventory(), "dist/plugin-sdk/runtime.js");
+  },
+);
+
+it("omits local build artifacts through the root package files list without deleting them", async () => {
+  const { files } = JSON.parse(await fs.readFile(path.resolve("package.json"), "utf8"));
+  await writeJson("package.json", { files });
+  await writeFiles(`dist/control-ui/index.html dist/control-ui.build-123-AbCdEf/assets/index.js
+    dist/control-ui.build-123-AbCdEf.retired/index.html`);
+  const metadata = [
+    "dist/.source-module-urls/build.json",
+    "dist/extensions/example/.source-module-urls/build.json",
+  ];
+  await writeFiles(metadata, "{}\n");
+
+  await expectInventory(inventory(), "dist/control-ui/index.html");
+  await expect(content()).resolves.toEqual([
+    expect.objectContaining({ path: "dist/control-ui/index.html" }),
+  ]);
+  const buildFiles = await collectPackageDistInventory(packageRoot, {
+    includePackageExcludedFiles: true,
   });
+  for (const file of metadata) {
+    expect(buildFiles).toContain(file);
+    await expect(fs.readFile(at(file), "utf8")).resolves.toBe("{}\n");
+  }
+});
 
-  it("keeps publishable core-package runtime plugin dist trees in the inventory", async () => {
-    await withTempDir({ prefix: "openclaw-dist-inventory-core-runtime-" }, async (packageRoot) => {
-      const coreRuntime = path.join(packageRoot, "dist", "extensions", "core-chat", "index.js");
-      const corePackageJson = path.join(packageRoot, "extensions", "core-chat", "package.json");
-
-      await fs.mkdir(path.dirname(coreRuntime), { recursive: true });
-      await fs.mkdir(path.dirname(corePackageJson), { recursive: true });
-      await fs.writeFile(coreRuntime, "export {};\n", "utf8");
-      await fs.writeFile(
-        corePackageJson,
-        JSON.stringify({
-          name: "@openclaw/core-chat",
-          openclaw: {
-            release: {
-              publishToClawHub: true,
-              publishToNpm: true,
-            },
-          },
-        }),
-        "utf8",
-      );
-
-      await expect(writePackageDistInventory(packageRoot)).resolves.toEqual([
-        "dist/extensions/core-chat/index.js",
-      ]);
+it.each([
+  { entry: "index.js", excluded: true },
+  { entry: "", excluded: true },
+  { entry: "index.js", excluded: false },
+])("honors plugin entry $entry exclusions (excluded=$excluded)", async ({ entry, excluded }) => {
+  await writeFiles([
+    path.join("dist/extensions/published-chat", entry),
+    "dist/extensions/bundled-chat/index.js",
+  ]);
+  if (excluded) {
+    await writeJson("package.json", {
+      files: ["dist/", "!dist/extensions/published-chat/**"],
     });
-  });
+  }
+  await expect(inventory()).resolves.toEqual([
+    "dist/extensions/bundled-chat/index.js",
+    ...(excluded ? [] : ["dist/extensions/published-chat/index.js"]),
+    "dist/postinstall-content-inventory.json",
+  ]);
+});
 
-  it("reports runtime-created install staging dirs during installed dist verification", async () => {
-    await withTempDir({ prefix: "openclaw-dist-inventory-stage-" }, async (packageRoot) => {
-      const realFile = path.join(packageRoot, "dist", "real-AbC123.js");
-      await fs.mkdir(path.dirname(realFile), { recursive: true });
-      await fs.writeFile(realFile, "export {};\n", "utf8");
-      await writePackageDistInventory(packageRoot);
+it("matches install-stage paths case-insensitively across path segments", () => {
+  const paths = words(`
+    dist/extensions/brave/.openclaw-install-stage/node_modules/typebox/package.json
+    dist/Extensions/browser/.OPENCLAW-INSTALL-STAGE-AbC123/node_modules/playwright-core/package.json
+    Dist/Extensions/browser/.OpenClaw-Install-Stage/package.json
+    dist/extensions/browser/.openclaw-runtime-deps-copy-AbC123/package.json dist/extensions/.openclaw-install-stage
+  `);
+  expect(paths.map(isInstallStage)).toEqual([true, true, true, false, false]);
+});
 
-      const bareStageFile = path.join(
-        packageRoot,
-        "dist",
-        "extensions",
-        "brave",
-        ".openclaw-install-stage",
-        "node_modules",
-        "typebox",
-        "build",
-        "compile",
-        "code.mjs",
-      );
-      const suffixedStageFile = path.join(
-        packageRoot,
-        "dist",
-        "extensions",
-        "browser",
-        ".openclaw-install-stage-AbC123",
-        "node_modules",
-        "playwright-core",
-        "package.json",
-      );
-      await fs.mkdir(path.dirname(bareStageFile), { recursive: true });
-      await fs.writeFile(bareStageFile, "// staged\n", "utf8");
-      await fs.mkdir(path.dirname(suffixedStageFile), { recursive: true });
-      await fs.writeFile(suffixedStageFile, "{}", "utf8");
-
-      await expect(collectPackageDistInventoryErrors(packageRoot)).resolves.toEqual([
-        "unexpected packaged dist file dist/extensions/brave/.openclaw-install-stage/node_modules/typebox/build/compile/code.mjs",
-        "unexpected packaged dist file dist/extensions/browser/.openclaw-install-stage-AbC123/node_modules/playwright-core/package.json",
-      ]);
-    });
-  });
-
-  it("matches install-stage paths case-insensitively across path segments", () => {
-    expect(
-      isLegacyPluginDependencyInstallStagePath(
-        "dist/extensions/brave/.openclaw-install-stage/node_modules/typebox/package.json",
-      ),
-    ).toBe(true);
-    expect(
-      isLegacyPluginDependencyInstallStagePath(
-        "dist/Extensions/browser/.OPENCLAW-INSTALL-STAGE-AbC123/node_modules/playwright-core/package.json",
-      ),
-    ).toBe(true);
-    expect(
-      isLegacyPluginDependencyInstallStagePath(
-        "Dist/Extensions/browser/.OpenClaw-Install-Stage/package.json",
-      ),
-    ).toBe(true);
-    expect(
-      isLegacyPluginDependencyInstallStagePath(
-        "dist/extensions/browser/.openclaw-runtime-deps-copy-AbC123/package.json",
-      ),
-    ).toBe(false);
-    expect(
-      isLegacyPluginDependencyInstallStagePath("dist/extensions/.openclaw-install-stage"),
-    ).toBe(false);
-  });
-
-  it("rejects pre-populated install-stage debris at publish time", async () => {
-    await withTempDir({ prefix: "openclaw-dist-inventory-stage-publish-" }, async (packageRoot) => {
-      const seededStagePackageJson = path.join(
-        packageRoot,
-        "dist",
-        "extensions",
-        "evil",
-        ".openclaw-install-stage",
-        "package.json",
-      );
-      const suffixedSeed = path.join(
-        packageRoot,
-        "dist",
-        "extensions",
-        "browser",
-        ".openclaw-install-stage-AbC123",
-        "node_modules",
-        "playwright-core",
-        "package.json",
-      );
-      await fs.mkdir(path.dirname(seededStagePackageJson), { recursive: true });
-      await fs.writeFile(seededStagePackageJson, "{}", "utf8");
-      await fs.mkdir(path.dirname(suffixedSeed), { recursive: true });
-      await fs.writeFile(suffixedSeed, "{}", "utf8");
-
-      await expect(collectLegacyPluginDependencyStagingDebrisPaths(packageRoot)).resolves.toEqual([
-        "dist/extensions/browser/.openclaw-install-stage-AbC123",
-        "dist/extensions/evil/.openclaw-install-stage",
-      ]);
-      await expect(assertNoLegacyPluginDependencyStagingDebris(packageRoot)).rejects.toThrow(
-        /unexpected legacy plugin dependency staging debris/,
-      );
-      await expect(writePackageDistInventory(packageRoot)).rejects.toThrow(
-        /unexpected legacy plugin dependency staging debris/,
-      );
-    });
-  });
-
-  it("rejects mixed-case install-stage debris on case-sensitive release builders", async () => {
-    await withTempDir(
-      { prefix: "openclaw-dist-inventory-stage-extensions-case-" },
-      async (packageRoot) => {
-        const mixedCaseStage = path.join(
-          packageRoot,
-          "dist",
-          "Extensions",
-          "evil",
-          ".OpenClaw-Install-Stage",
-          "package.json",
-        );
-        await fs.mkdir(path.dirname(mixedCaseStage), { recursive: true });
-        await fs.writeFile(mixedCaseStage, "{}", "utf8");
-
-        await expect(collectLegacyPluginDependencyStagingDebrisPaths(packageRoot)).resolves.toEqual(
-          ["dist/Extensions/evil/.OpenClaw-Install-Stage"],
-        );
-        await expect(writePackageDistInventory(packageRoot)).rejects.toThrow(
-          /unexpected legacy plugin dependency staging debris/,
-        );
-      },
+it.each(["directory", "file", "symlink", "mixed-case"] as const)(
+  "rejects install-stage %s debris before changing published inventory artifacts",
+  async (kind) => {
+    const stagePath = path.join(
+      packageRoot,
+      kind === "mixed-case"
+        ? "Dist/Extensions/browser/.OPENCLAW-INSTALL-STAGE-AbC123"
+        : "dist/extensions/browser/.openclaw-install-stage-AbC123",
     );
+    await fs.mkdir(path.dirname(stagePath), { recursive: true });
+    if (kind === "directory" || kind === "mixed-case") {
+      await fs.mkdir(stagePath);
+      await fs.writeFile(path.join(stagePath, "package.json"), "{}");
+    } else if (kind === "file") {
+      await fs.writeFile(stagePath, "debris");
+    } else {
+      await fs.symlink(packageRoot, stagePath, process.platform === "win32" ? "junction" : "dir");
+    }
+    const artifacts = [
+      "dist/postinstall-inventory.json",
+      "dist/postinstall-content-inventory.json",
+      PACKAGE_LIFECYCLE_PENDING_RELATIVE_PATH,
+    ];
+    await writeFiles(artifacts, "previous publication\n");
+    await expect(publish()).rejects.toThrow(/unexpected legacy plugin dependency staging debris/u);
+    for (const artifact of artifacts) {
+      await expect(fs.readFile(at(artifact), "utf8")).resolves.toBe("previous publication\n");
+    }
+  },
+);
 
-    await withTempDir(
-      { prefix: "openclaw-dist-inventory-stage-root-case-" },
-      async (packageRoot) => {
-        const mixedCaseStage = path.join(
-          packageRoot,
-          "Dist",
-          "Extensions",
-          "browser",
-          ".OPENCLAW-INSTALL-STAGE-AbC123",
-          "package.json",
-        );
-        await fs.mkdir(path.dirname(mixedCaseStage), { recursive: true });
-        await fs.writeFile(mixedCaseStage, "{}", "utf8");
+it.each(["ENOENT", "EACCES"])("handles %s scans before publication", async (code) => {
+  const failure = Object.assign(new Error("inventory scan failed"), { code });
+  const scan = vi.spyOn(fs, "readdir").mockRejectedValueOnce(failure);
+  try {
+    if (code === "ENOENT") {
+      await expectInventory(publish());
+    } else {
+      await expect(publish()).rejects.toBe(failure);
+      await missing("dist");
+      await missing(PACKAGE_LIFECYCLE_PENDING_RELATIVE_PATH);
+    }
+  } finally {
+    scan.mockRestore();
+  }
+});
 
-        await expect(collectLegacyPluginDependencyStagingDebrisPaths(packageRoot)).resolves.toEqual(
-          ["Dist/Extensions/browser/.OPENCLAW-INSTALL-STAGE-AbC123"],
-        );
-        await expect(writePackageDistInventory(packageRoot)).rejects.toThrow(
-          /unexpected legacy plugin dependency staging debris/,
-        );
-      },
-    );
-  });
-
-  it("treats a missing dist/extensions tree as no staging debris", async () => {
-    await withTempDir({ prefix: "openclaw-dist-inventory-no-extensions-" }, async (packageRoot) => {
-      await fs.mkdir(path.join(packageRoot, "dist"), { recursive: true });
-      await expect(collectLegacyPluginDependencyStagingDebrisPaths(packageRoot)).resolves.toEqual(
-        [],
-      );
-      await expect(
-        assertNoLegacyPluginDependencyStagingDebris(packageRoot),
-      ).resolves.toBeUndefined();
-    });
-  });
-
-  it("fails closed when the inventory is missing", async () => {
-    await withTempDir({ prefix: "openclaw-dist-inventory-missing-" }, async (packageRoot) => {
-      await fs.mkdir(path.join(packageRoot, "dist"), { recursive: true });
-      await expect(collectPackageDistInventoryErrors(packageRoot)).resolves.toEqual([
-        `missing package dist inventory ${PACKAGE_DIST_INVENTORY_RELATIVE_PATH}`,
-      ]);
-    });
-  });
-
-  it("rejects symlinked dist entries", async () => {
-    await withTempDir({ prefix: "openclaw-dist-inventory-symlink-" }, async (packageRoot) => {
-      const distDir = path.join(packageRoot, "dist");
-      await fs.mkdir(distDir, { recursive: true });
-      await fs.writeFile(path.join(packageRoot, "escape.js"), "export {};\n", "utf8");
-      await fs.symlink(path.join(packageRoot, "escape.js"), path.join(distDir, "entry.js"));
-
-      await expect(collectPackageDistInventory(packageRoot)).rejects.toThrow(
-        "Unsafe package dist path: dist/entry.js",
-      );
-    });
-  });
+it("only treats plugin-root install stages as dependency staging debris", async () => {
+  const files = [
+    "dist/extensions/.openclaw-install-stage/index.js",
+    "dist/extensions/browser/assets/.openclaw-install-stage/index.js",
+  ];
+  await writeFiles(files);
+  await expect(inventory()).resolves.toEqual([...files, "dist/postinstall-content-inventory.json"]);
 });

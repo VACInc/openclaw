@@ -1,3 +1,4 @@
+// Amazon Bedrock tests cover provider policy api plugin behavior.
 import { describe, expect, it } from "vitest";
 import { resolveThinkingProfile } from "./provider-policy-api.js";
 
@@ -15,28 +16,81 @@ describe("amazon-bedrock provider-policy-api", () => {
       "medium",
       "high",
       "adaptive",
+      "max",
     ]);
     expect(profile?.defaultLevel).toBe("adaptive");
   });
 
-  it("exposes max thinking for Bedrock Claude Opus 4.7 refs", () => {
-    expect(
-      resolveThinkingProfile({
-        provider: "amazon-bedrock",
-        modelId:
-          "arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-opus-4-7",
-      })?.levels.map((level) => level.id),
-    ).toEqual(["off", "minimal", "low", "medium", "high", "xhigh", "adaptive", "max"]);
+  it("offers only the five always-on Ergo efforts", () => {
+    const profile = resolveThinkingProfile({
+      provider: "amazon-bedrock",
+      modelId: "amazon-bedrock/global.amazon.ergo-1.0",
+    });
+    expect(profile?.levels.map(({ id }) => id)).toEqual(["low", "medium", "high", "xhigh", "max"]);
   });
 
-  it.each(["bedrock", "aws-bedrock"])("accepts provider alias %s", (provider) => {
-    expect(
-      resolveThinkingProfile({
-        provider,
-        modelId: "global.anthropic.claude-opus-4-6-v1",
-      })?.levels.map((level) => level.id),
-    ).toContain("adaptive");
+  it("caps Bedrock Claude Sonnet 4.6 at high effort", () => {
+    const profile = resolveThinkingProfile({
+      provider: "amazon-bedrock",
+      modelId: "amazon-bedrock/global.anthropic.claude-sonnet-4-6",
+    });
+
+    expect(profile?.levels.map((level) => level.id)).toEqual([
+      "off",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "adaptive",
+    ]);
   });
+
+  it.each(["global.anthropic.claude-opus-4-70"])(
+    "does not treat numeric Opus version prefixes as supported models: %s",
+    (modelId) => {
+      const profile = resolveThinkingProfile({ provider: "amazon-bedrock", modelId });
+
+      expect(profile?.levels.map((level) => level.id)).toEqual([
+        "off",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+      ]);
+      expect(profile?.defaultLevel).toBeUndefined();
+    },
+  );
+
+  it.each([
+    {
+      canonicalModelId: "claude-fable-5",
+      defaultLevel: "medium",
+      preservesCatalogOptOut: true,
+    },
+    {
+      canonicalModelId: "claude-mythos-5",
+      defaultLevel: "high",
+      preservesCatalogOptOut: true,
+    },
+    {
+      canonicalModelId: "claude-opus-4-8",
+      defaultLevel: "off",
+      preservesCatalogOptOut: false,
+    },
+  ])(
+    "resolves $canonicalModelId deployment aliases from canonical metadata",
+    ({ canonicalModelId, defaultLevel, preservesCatalogOptOut }) => {
+      const profile = resolveThinkingProfile({
+        provider: "amazon-bedrock",
+        modelId: "production-claude",
+        params: { canonicalModelId },
+      });
+
+      expect(profile?.defaultLevel).toBe(defaultLevel);
+      expect(profile?.levels.map((level) => level.id)).toContain("max");
+      expect(profile?.preserveWhenCatalogReasoningFalse === true).toBe(preservesCatalogOptOut);
+    },
+  );
 
   it("ignores unrelated providers", () => {
     expect(

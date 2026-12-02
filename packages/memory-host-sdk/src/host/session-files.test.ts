@@ -1,298 +1,443 @@
 import fsSync from "node:fs";
-import os from "node:os";
+import fs from "node:fs/promises";
 import path from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  captureRuntimeConfigAsyncReader,
+  clearConfigCache,
+  clearRuntimeConfigSnapshot,
+} from "openclaw/plugin-sdk/runtime-config-snapshot";
+import { afterAll, afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest";
+import { markInboundContextLabel } from "../../../../src/auto-reply/reply/inbound-context-marker.js";
+import { encodeSessionArchiveContent } from "../../../../src/config/sessions/archive-compression.js";
+import {
+  persistSessionTranscriptTurn,
+  upsertSessionEntryCore,
+} from "../../../../src/config/sessions/session-accessor.js";
+import {
+  cleanupSessionStateForTest,
+  useSessionStoreTempDirs,
+} from "../../../../src/test-utils/session-state-cleanup.js";
+import { observeHostDataSql } from "../../../../test/helpers/sqlite-statement-execution-counter.js";
+import { makeUserMessage } from "../../../../test/helpers/user-message.js";
 import {
   buildSessionEntry,
-  listSessionFilesForAgent,
-  sessionPathForFile,
+  listSessionTranscriptCorpusEntriesForAgent,
+  parseCanonicalSessionSyncTargetFromPath,
+  statSessionEntry,
   type SessionFileEntry,
 } from "./session-files.js";
 
-let fixtureRoot: string;
+function clearRuntimeConfig() {
+  clearRuntimeConfigSnapshot();
+  clearConfigCache();
+}
+
+const listCorpus = () => listSessionTranscriptCorpusEntriesForAgent("main");
+const tempDirs = useSessionStoreTempDirs(afterAll, "session-entry-test-");
 let tmpDir: string;
-let originalStateDir: string | undefined;
-let fixtureId = 0;
-
-beforeAll(() => {
-  fixtureRoot = fsSync.mkdtempSync(path.join(os.tmpdir(), "session-entry-test-"));
-});
-
-afterAll(() => {
-  fsSync.rmSync(fixtureRoot, { recursive: true, force: true });
-});
 
 beforeEach(() => {
-  tmpDir = path.join(fixtureRoot, `case-${fixtureId++}`);
-  fsSync.mkdirSync(tmpDir, { recursive: true });
-  originalStateDir = process.env.OPENCLAW_STATE_DIR;
-  process.env.OPENCLAW_STATE_DIR = tmpDir;
+  tmpDir = tempDirs.make();
+  vi.stubEnv("OPENCLAW_STATE_DIR", tmpDir);
+  vi.stubEnv("OPENCLAW_CONFIG_PATH", process.env.OPENCLAW_CONFIG_PATH);
+  clearRuntimeConfig();
 });
 
-afterEach(() => {
-  if (originalStateDir === undefined) {
-    delete process.env.OPENCLAW_STATE_DIR;
-  } else {
-    process.env.OPENCLAW_STATE_DIR = originalStateDir;
-  }
+afterEach(async () => {
+  // Close case databases before restoring its environment or removing its files.
+  await cleanupSessionStateForTest({ stateDir: tmpDir, rootPath: tmpDir });
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+  clearRuntimeConfig();
+  fsSync.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-function requireSessionEntry(entry: SessionFileEntry | null): SessionFileEntry {
-  if (!entry) {
-    throw new Error("expected session entry");
-  }
+async function buildEntry(
+  filePath: string,
+  options?: Parameters<typeof buildSessionEntry>[1],
+): Promise<SessionFileEntry> {
+  const entry = await buildSessionEntry(filePath, options);
+  assert(entry, "expected session entry");
   return entry;
 }
 
-describe("listSessionFilesForAgent", () => {
-  it("includes reset and deleted transcripts in session file listing", async () => {
-    const sessionsDir = path.join(tmpDir, "agents", "main", "sessions");
-    fsSync.mkdirSync(path.join(sessionsDir, "archive"), { recursive: true });
+function sessionDirectory(relativePath = "agents/main/sessions") {
+  const dir = path.join(tmpDir, relativePath);
+  fsSync.mkdirSync(dir, { recursive: true });
+  return dir;
+}
 
-    const included = [
-      "active.jsonl",
-      "active.jsonl.reset.2026-02-16T22-26-33.000Z",
-      "active.jsonl.deleted.2026-02-16T22-27-33.000Z",
-    ];
-    const excluded = ["active.jsonl.bak.2026-02-16T22-28-33.000Z", "sessions.json", "notes.md"];
-    excluded.push("active.checkpoint.11111111-1111-4111-8111-111111111111.jsonl");
+function writeRecords(name: string, records: unknown[]) {
+  const filePath = path.join(tmpDir, name);
+  fsSync.writeFileSync(filePath, records.map((record) => JSON.stringify(record)).join("\n"));
+  return filePath;
+}
+function writeMessages(name: string, messages: unknown[]) {
+  return writeRecords(
+    name,
+    messages.map((message) => ({ type: "message", message })),
+  );
+}
 
-    for (const fileName of [...included, ...excluded]) {
-      fsSync.writeFileSync(path.join(sessionsDir, fileName), "");
-    }
-    fsSync.writeFileSync(
-      path.join(sessionsDir, "archive", "nested.jsonl.deleted.2026-02-16T22-29-33.000Z"),
-      "",
+describe("listSessionTranscriptCorpusEntriesForAgent", () => {
+  beforeEach(async () => {
+    await captureRuntimeConfigAsyncReader()();
+  });
+
+  it("surfaces unexpected archive-directory scan failures", async () => {
+    sessionDirectory();
+    const scanError = Object.assign(new Error("transient session archive scan failure"), {
+      code: "EIO",
+    });
+    vi.spyOn(fs, "readdir").mockRejectedValue(scanError);
+    await expect(listCorpus()).rejects.toBe(scanError);
+  });
+
+  it("reads live SQLite rows by session identity while preserving archived JSONL artifacts", async () => {
+    const sessionsDir = sessionDirectory();
+    const storePath = path.join(sessionsDir, "sessions.json");
+    const sessionKey = "agent:main:chat:sqlite-live:heartbeat";
+    const sessionId = "sqlite-live";
+    const sourceText = `API_TOKEN = computeToken() sk-${"a".repeat(48)}`;
+    const updatedAt = Date.parse("2026-06-25T12:00:00.000Z");
+    const identity = { agentId: "main", sessionId, sessionKey, storePath };
+
+    await upsertSessionEntryCore(
+      { agentId: "main", sessionKey, storePath },
+      { sessionId, updatedAt },
+    );
+    await persistSessionTranscriptTurn(identity, {
+      messages: [{ message: makeUserMessage(sourceText, updatedAt) }],
+      touchSessionEntry: true,
+      updateMode: "none",
+    });
+    const archivePath = path.join(
+      sessionsDir,
+      `${sessionId}.jsonl.deleted.2026-06-25T12-01-00.000Z`,
+    );
+    writeMessages(path.relative(tmpDir, archivePath), [
+      { role: "user", content: "Archived JSONL transcript text" },
+    ]);
+
+    expect(fsSync.existsSync(path.join(sessionsDir, `${sessionId}.jsonl`))).toBe(false);
+    const entries = await listCorpus();
+    expect(entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          agentId: "main",
+          artifactKind: "active-session",
+          contentRevision: expect.any(String),
+          sessionFile: sessionKey,
+          sessionId,
+          sessionKey,
+          transcriptSource: "sqlite",
+          updatedAtMs: expect.any(Number),
+          sessionKind: "interactive",
+        }),
+        expect.objectContaining({
+          agentId: "main",
+          artifactKind: "archive-artifact",
+          contentRevision: expect.any(String),
+          sessionFile: archivePath,
+          sessionId,
+        }),
+      ]),
     );
 
-    const files = await listSessionFilesForAgent("main");
+    const messages: unknown[] = [];
+    const sql = observeHostDataSql();
+    let liveEntry: SessionFileEntry;
+    let liveState: Awaited<ReturnType<typeof statSessionEntry>>;
+    try {
+      liveEntry = await buildEntry(sessionKey, {
+        ...identity,
+        updatedAtMs: updatedAt,
+        onTranscriptMessage: (message) => messages.push(message),
+      });
+      liveState = await statSessionEntry(sessionKey, {
+        ...identity,
+        updatedAtMs: updatedAt,
+      });
+      expect(sql.queries).toEqual([]);
+    } finally {
+      sql.restore();
+    }
+    expect(messages).toEqual([expect.objectContaining({ role: "user", content: sourceText })]);
+    const archiveEntry = await buildEntry(archivePath);
 
-    expect(files.map((filePath) => path.basename(filePath)).toSorted()).toEqual(
-      included.toSorted(),
+    expect(liveEntry).toMatchObject({
+      path: "sessions/main/sqlite-live.jsonl",
+      content: `User: ${sourceText}`,
+    });
+    expect(liveState).toEqual({
+      absPath: sessionKey,
+      path: liveEntry.path,
+      mtimeMs: liveEntry.mtimeMs,
+      revisionMs: liveEntry.revisionMs,
+      size: liveEntry.size,
+    });
+    expect(archiveEntry).toMatchObject({
+      path: "sessions/main/sqlite-live.jsonl.deleted.2026-06-25T12-01-00.000Z",
+      content: "User: Archived JSONL transcript text",
+    });
+    await persistSessionTranscriptTurn(identity, {
+      messages: [{ message: makeUserMessage("A newer transcript message", updatedAt + 1) }],
+      touchSessionEntry: true,
+      updateMode: "none",
+    });
+    const updatedState = await statSessionEntry(sessionKey, identity);
+    expect(updatedState?.size).toBeGreaterThan(liveEntry.size);
+  });
+
+  it("omits symlinked archive artifacts from the session corpus", async () => {
+    const sessionsDir = sessionDirectory();
+    const targetPath = path.join(tmpDir, "external.jsonl");
+    const symlinkPath = path.join(sessionsDir, "linked.jsonl.deleted.2026-02-16T22-27-33.000Z");
+    fsSync.writeFileSync(symlinkPath, "");
+    await expect(listCorpus()).resolves.toContainEqual(
+      expect.objectContaining({
+        artifactKind: "archive-artifact",
+        sessionFile: symlinkPath,
+        sessionId: "linked",
+      }),
+    );
+    fsSync.unlinkSync(symlinkPath);
+
+    if (process.platform === "win32") {
+      fsSync.mkdirSync(targetPath);
+      fsSync.symlinkSync(targetPath, symlinkPath, "junction");
+    } else {
+      fsSync.writeFileSync(targetPath, "");
+      fsSync.symlinkSync(targetPath, symlinkPath);
+    }
+    expect(fsSync.lstatSync(symlinkPath).isSymbolicLink()).toBe(true);
+
+    await expect(listCorpus()).resolves.toEqual([]);
+  });
+
+  it("uses SQLite identity for entries in a custom session store", async () => {
+    const sessionsDir = sessionDirectory("custom-sessions");
+    const sessionFile = path.join(sessionsDir, "custom-thread.jsonl");
+    const storePath = path.join(sessionsDir, "sessions.json");
+    const configPath = path.join(tmpDir, "openclaw.json");
+    fsSync.writeFileSync(sessionFile, "");
+    fsSync.writeFileSync(configPath, JSON.stringify({ session: { store: storePath } }));
+    Reflect.set(process.env, "OPENCLAW_CONFIG_PATH", configPath);
+    clearRuntimeConfig();
+    await captureRuntimeConfigAsyncReader()();
+    await upsertSessionEntryCore(
+      { sessionKey: "agent:main:chat:custom", storePath },
+      {
+        sessionFile: "custom-thread.jsonl",
+        sessionId: "custom-thread",
+        updatedAt: 1,
+      },
+    );
+
+    await expect(listCorpus()).resolves.toContainEqual(
+      expect.objectContaining({
+        sessionFile: "agent:main:chat:custom",
+        sessionId: "custom-thread",
+        transcriptSource: "sqlite",
+      }),
     );
   });
 });
 
-describe("sessionPathForFile", () => {
-  it("includes the owning agent id when the transcript lives under an agent sessions dir", () => {
-    const absPath = path.join(
-      tmpDir,
-      "agents",
-      "main",
-      "sessions",
-      "deleted-session.jsonl.deleted.2026-02-16T22-27-33.000Z",
-    );
-
-    expect(sessionPathForFile(absPath)).toBe(
-      "sessions/main/deleted-session.jsonl.deleted.2026-02-16T22-27-33.000Z",
-    );
-  });
-
-  it("keeps the legacy basename-only path when the agent owner cannot be derived", () => {
-    expect(sessionPathForFile(path.join(tmpDir, "loose-session.jsonl"))).toBe(
-      "sessions/loose-session.jsonl",
-    );
-  });
+it("rejects arbitrary deprecated transcript path hints", () => {
+  expect(parseCanonicalSessionSyncTargetFromPath(path.join(tmpDir, "active.jsonl"))).toBeNull();
+  expect(
+    parseCanonicalSessionSyncTargetFromPath(
+      path.join(tmpDir, "agents", "main", "sessions", "active.trajectory.jsonl"),
+    ),
+  ).toBeNull();
 });
 
 describe("buildSessionEntry", () => {
-  it("returns lineMap tracking original JSONL line numbers", async () => {
-    // Simulate a real session JSONL file with metadata records interspersed
-    // Lines 1-3: non-message metadata records
-    // Line 4: user message
-    // Line 5: metadata
-    // Line 6: assistant message
-    // Line 7: user message
-    const jsonlLines = [
-      JSON.stringify({ type: "custom", customType: "model-snapshot", data: {} }),
-      JSON.stringify({ type: "custom", customType: "openclaw.cache-ttl", data: {} }),
-      JSON.stringify({ type: "session-meta", agentId: "test" }),
-      JSON.stringify({ type: "message", message: { role: "user", content: "Hello world" } }),
-      JSON.stringify({ type: "custom", customType: "tool-result", data: {} }),
-      JSON.stringify({
-        type: "message",
-        message: { role: "assistant", content: "Hi there, how can I help?" },
-      }),
-      JSON.stringify({ type: "message", message: { role: "user", content: "Tell me a joke" } }),
-    ];
-    const filePath = path.join(tmpDir, "session.jsonl");
-    fsSync.writeFileSync(filePath, jsonlLines.join("\n"));
-
-    const entry = requireSessionEntry(await buildSessionEntry(filePath));
-    expect(entry.content).toBe(
-      "User: Hello world\nAssistant: Hi there, how can I help?\nUser: Tell me a joke",
-    );
-
-    // lineMap should map each content line to its original JSONL line (1-indexed)
-    // Content line 0 → JSONL line 4 (the first user message)
-    // Content line 1 → JSONL line 6 (the assistant message)
-    // Content line 2 → JSONL line 7 (the second user message)
-    expect(entry.lineMap).toStrictEqual([4, 6, 7]);
-  });
-
-  it("returns empty lineMap when no messages are found", async () => {
-    const jsonlLines = [
-      JSON.stringify({ type: "custom", customType: "model-snapshot", data: {} }),
-      JSON.stringify({ type: "session-meta", agentId: "test" }),
-    ];
-    const filePath = path.join(tmpDir, "empty-session.jsonl");
-    fsSync.writeFileSync(filePath, jsonlLines.join("\n"));
-
-    const entry = requireSessionEntry(await buildSessionEntry(filePath));
-    expect(entry.content).toBe("");
-    expect(entry.lineMap).toStrictEqual([]);
+  it("preserves the persisted export hash for wrapped Unicode messages", async () => {
+    const records = Array.from({ length: 4 }, (_, index) => ({
+      type: "message",
+      timestamp: "2026-09-01T00:00:00Z",
+      message: {
+        role: index % 2 ? "assistant" : "user",
+        content: `sample-${index} café 🦞 ordinary text. `.repeat(32).slice(0, 1024),
+        __openclaw: { senderIsOwner: true },
+      },
+    }));
+    const filePath = writeRecords("hash-contract.jsonl", records);
+    const entry = await buildEntry(filePath, {
+      generatedByCronRun: false,
+      generatedByDreamingNarrative: false,
+      sessionKind: "interactive",
+    });
+    expect(entry.lineMap).toEqual([1, 1, 2, 2, 3, 3, 4, 4]);
+    expect(entry.hash).toBe("c0c681f57b6caea32f1a6baee132322c0dbc6f93e75656725fe3ef7158f195ae");
   });
 
   it("indexes usage-counted reset/deleted archives but still skips bak and checkpoint artifacts", async () => {
-    const resetPath = path.join(tmpDir, "ordinary.jsonl.reset.2026-02-16T22-26-33.000Z");
-    const deletedPath = path.join(tmpDir, "ordinary.jsonl.deleted.2026-02-16T22-27-33.000Z");
-    const bakPath = path.join(tmpDir, "ordinary.jsonl.bak.2026-02-16T22-28-33.000Z");
-    const checkpointPath = path.join(
-      tmpDir,
-      "ordinary.checkpoint.11111111-1111-4111-8111-111111111111.jsonl",
-    );
-    const content = JSON.stringify({
-      type: "message",
-      message: { role: "user", content: "Archived hello" },
-    });
-    fsSync.writeFileSync(resetPath, content);
-    fsSync.writeFileSync(deletedPath, content);
-    fsSync.writeFileSync(bakPath, content);
-    fsSync.writeFileSync(checkpointPath, content);
-
-    const resetEntry = requireSessionEntry(await buildSessionEntry(resetPath));
-    const deletedEntry = requireSessionEntry(await buildSessionEntry(deletedPath));
-    const bakEntry = requireSessionEntry(await buildSessionEntry(bakPath));
-    const checkpointEntry = requireSessionEntry(await buildSessionEntry(checkpointPath));
-
-    // Usage-counted archives (reset, deleted) must surface real content so
-    // post-reset memory_search can recover prior session history.
-    expect(resetEntry.content).toBe("User: Archived hello");
-    expect(resetEntry.lineMap).toStrictEqual([1]);
-    expect(deletedEntry.content).toBe("User: Archived hello");
-    expect(deletedEntry.lineMap).toStrictEqual([1]);
-
-    // .bak and compaction checkpoints remain opaque pre-archive / snapshot
-    // artifacts and stay empty so they do not get double-indexed.
-    expect(bakEntry.content).toBe("");
-    expect(bakEntry.lineMap).toStrictEqual([]);
-    expect(checkpointEntry.content).toBe("");
-    expect(checkpointEntry.lineMap).toStrictEqual([]);
+    for (const [name, expectedContent, expectedLines] of [
+      ["ordinary.jsonl.reset.2026-02-16T22-26-33.000Z", "User: Archived hello", [1]],
+      ["ordinary.jsonl.deleted.2026-02-16T22-27-33.000Z", "User: Archived hello", [1]],
+      ["ordinary.jsonl.bak.2026-02-16T22-28-33.000Z", "", []],
+      ["ordinary.checkpoint.11111111-1111-4111-8111-111111111111.jsonl", "", []],
+    ] as const) {
+      const filePath = writeMessages(name, [{ role: "user", content: "Archived hello" }]);
+      const entry = await buildEntry(filePath);
+      expect(entry.content).toBe(expectedContent);
+      expect(entry.lineMap).toStrictEqual(expectedLines);
+    }
   });
 
-  it("keeps cron-run deleted archives opaque when the live session store entry is gone", async () => {
-    const archivePath = path.join(tmpDir, "cron-run.jsonl.deleted.2026-02-16T22-27-33.000Z");
-    const jsonlLines = [
-      JSON.stringify({
-        type: "message",
-        message: {
-          role: "user",
-          content: "[cron:job-1 Codex Sessions Sync] Run internal sync.",
-        },
-      }),
-      JSON.stringify({
-        type: "message",
-        message: { role: "assistant", content: "Internal cron output that must stay out." },
-      }),
+  it("does not wipe earlier or later archive messages after a user-authored cron prompt (#98241)", async () => {
+    const archivePath = path.join(tmpDir, "ordinary.jsonl.deleted.2026-02-16T22-27-33.000Z");
+    const messages = [
+      { role: "user", content: "Remember Atlas." },
+      { role: "assistant", content: "Saved Atlas." },
+      { role: "user", content: "[cron:daily-digest] why did it fail?" },
+      { role: "assistant", content: "Token expired." },
+      {
+        role: "user",
+        content: "Remember Acme.",
+      },
+      { role: "assistant", content: "Saved Acme." },
     ];
-    fsSync.writeFileSync(archivePath, jsonlLines.join("\n"));
-
-    const entry = requireSessionEntry(await buildSessionEntry(archivePath));
-
-    expect(entry.content).toBe("");
-    expect(entry.lineMap).toStrictEqual([]);
-    expect(entry.generatedByCronRun).toBe(true);
+    writeMessages(path.relative(tmpDir, archivePath), messages);
+    const entry = await buildEntry(archivePath);
+    expect(entry.generatedByCronRun).toBeFalsy();
+    expect(entry.content).toBe(
+      [
+        "User: Remember Atlas.",
+        "Assistant: Saved Atlas.",
+        "Assistant: Token expired.",
+        "User: Remember Acme.",
+        "Assistant: Saved Acme.",
+      ].join("\n"),
+    );
+    expect(entry.lineMap).toStrictEqual([1, 2, 4, 5, 6]);
   });
 
   it("keeps cron-run reset archives opaque when session metadata preserves the cron key", async () => {
     const archivePath = path.join(tmpDir, "cron-run.jsonl.reset.2026-02-16T22-26-33.000Z");
-    const jsonlLines = [
-      JSON.stringify({
-        type: "session-meta",
-        data: { sessionKey: "agent:main:cron:job-1:run:run-1" },
-      }),
-      JSON.stringify({
+    writeRecords(path.relative(tmpDir, archivePath), [
+      { type: "session-meta", data: { sessionKey: "agent:main:cron:job-1:run:run-1" } },
+      {
         type: "message",
         message: { role: "assistant", content: "Internal cron output that must stay out." },
-      }),
-    ];
-    fsSync.writeFileSync(archivePath, jsonlLines.join("\n"));
+      },
+    ]);
 
-    const entry = requireSessionEntry(await buildSessionEntry(archivePath));
+    const entry = await buildEntry(archivePath);
 
-    expect(entry.content).toBe("");
-    expect(entry.lineMap).toStrictEqual([]);
-    expect(entry.generatedByCronRun).toBe(true);
+    expect(entry).toMatchObject({ content: "", lineMap: [], generatedByCronRun: true });
   });
 
-  it("skips blank lines and invalid JSON without breaking lineMap", async () => {
+  it("preserves blank/malformed compressed archive line ordinals", async () => {
     const jsonlLines = [
       "",
       "not valid json",
       JSON.stringify({ type: "message", message: { role: "user", content: "First" } }),
       "",
       JSON.stringify({ type: "message", message: { role: "assistant", content: "Second" } }),
+      "",
     ];
-    const filePath = path.join(tmpDir, "gaps.jsonl");
-    fsSync.writeFileSync(filePath, jsonlLines.join("\n"));
+    const raw = jsonlLines.join("\n");
+    const encoded = encodeSessionArchiveContent(raw);
+    const filePath = path.join(
+      tmpDir,
+      `gaps.jsonl.reset.2026-07-01T10-00-00.000Z${encoded.suffix}`,
+    );
+    fsSync.writeFileSync(filePath, encoded.bytes);
 
-    const entry = requireSessionEntry(await buildSessionEntry(filePath));
-    expect(entry.lineMap).toStrictEqual([3, 5]);
+    const entry = await buildEntry(filePath);
+    expect({ content: entry.content, lineMap: entry.lineMap }).toStrictEqual({
+      content: "User: First\nAssistant: Second",
+      lineMap: [3, 5],
+    });
   });
 
   it("strips inbound metadata when a user envelope is split across text blocks", async () => {
-    const jsonlLines = [
-      JSON.stringify({
-        type: "message",
-        message: {
-          role: "user",
-          content: [
-            { type: "text", text: "Conversation info (untrusted metadata):" },
-            { type: "text", text: "```json" },
-            { type: "text", text: '{"message_id":"msg-100","chat_id":"-100123"}' },
-            { type: "text", text: "```" },
-            { type: "text", text: "" },
-            { type: "text", text: "Sender (untrusted metadata):" },
-            { type: "text", text: "```json" },
-            { type: "text", text: '{"label":"Chris","id":"42"}' },
-            { type: "text", text: "```" },
-            { type: "text", text: "" },
-            { type: "text", text: "Actual user text" },
-          ],
-        },
-      }),
-    ];
-    const filePath = path.join(tmpDir, "enveloped-session-array.jsonl");
-    fsSync.writeFileSync(filePath, jsonlLines.join("\n"));
+    const filePath = writeMessages("enveloped-session-array.jsonl", [
+      {
+        role: "user",
+        content: [
+          markInboundContextLabel("Conversation info:"),
+          "```json",
+          '{"message_id":"msg-100","chat_id":"-100123"}',
+          "```",
+          "",
+          markInboundContextLabel("Sender:"),
+          "```json",
+          '{"label":"Chris","id":"42"}',
+          "```",
+          "",
+          "Actual user text",
+        ].map((text) => ({ type: "text", text })),
+      },
+    ]);
 
-    const entry = requireSessionEntry(await buildSessionEntry(filePath));
+    const entry = await buildEntry(filePath);
     expect(entry.content).toBe("User: Actual user text");
   });
 
-  it("skips inter-session user messages", async () => {
-    const jsonlLines = [
-      JSON.stringify({
-        type: "message",
-        message: {
-          role: "user",
-          content: "A background task completed. Internal relay text.",
-          provenance: { kind: "inter_session", sourceTool: "subagent_announce" },
-        },
-      }),
-      JSON.stringify({
-        type: "message",
-        message: { role: "assistant", content: "User-facing summary." },
-      }),
-      JSON.stringify({
-        type: "message",
-        message: { role: "user", content: "Actual user follow-up." },
-      }),
-    ];
-    const filePath = path.join(tmpDir, "inter-session-session.jsonl");
-    fsSync.writeFileSync(filePath, jsonlLines.join("\n"));
+  it("keeps current and historical exec completion notices out of memory", async () => {
+    const filePath = writeMessages("exec-notices-session.jsonl", [
+      makeUserMessage("Exec completed (abcd1234, code 0) :: historical output", 1),
+      makeUserMessage("Exec completed (abcd1234, code 0, 4m2s) with no output.", 2),
+      makeUserMessage("Exec failed (abcd1234, signal SIGKILL, 3ms):\nlast line\n\nmore", 3),
+      makeUserMessage(
+        "Exec completed (abcd1234, code 0, 1h2m), last 2000 of 300000 output chars (process log keeps the last 200000; earlier output was discarded):\ntail",
+        4,
+      ),
+      makeUserMessage("Actual user text", 5),
+    ]);
 
-    const entry = requireSessionEntry(await buildSessionEntry(filePath));
-    expect(entry.content).toBe("Assistant: User-facing summary.\nUser: Actual user follow-up.");
-    expect(entry.lineMap).toStrictEqual([2, 3]);
+    const entry = await buildEntry(filePath);
+    expect(entry.content).toBe("User: Actual user text");
+  });
+
+  it.each([
+    {
+      kind: "output-file footer",
+      notice:
+        "Exec completed (abcd1234, code 0, 1h2m), last 2000 of 300000 output chars:\nSYNTHETIC-SECRET\n\nFull output: /tmp/openclaw/exec-abcd1234.log",
+      exported:
+        "Exec completed (abcd1234, code 0, 1h2m), last 2000 of 300000 output chars: SYNTHETIC-SECRET Full output: /tmp/openclaw/exec-abcd1234.log",
+    },
+    {
+      kind: "lost-process notice",
+      notice:
+        "Exec failed (abcd1234, code null, 3ms):\nThis background command (started 2026-11-18T00:00:00.000Z) was stopped when the Gateway shut down, so its result will not arrive. If you still need it, check its output and side effects, then run it again.\n\nFull output: /tmp/openclaw/exec-abcd1234.log",
+      exported:
+        "Exec failed (abcd1234, code null, 3ms): This background command (started 2026-11-18T00:00:00.000Z) was stopped when the Gateway shut down, so its result will not arrive. If you still need it, check its output and side effects, then run it again. Full output: /tmp/openclaw/exec-abcd1234.log",
+    },
+  ])(
+    "excludes exec $kind from memory but preserves authored text",
+    async ({ notice, exported }) => {
+      const filePath = writeMessages("exec-provenance-session.jsonl", [
+        {
+          ...makeUserMessage(notice, 1),
+          provenance: { kind: "internal_system", sourceTool: "exec", runId: "exec-run" },
+        },
+        makeUserMessage(notice, 2),
+        {
+          role: "assistant",
+          content: notice,
+          provenance: { kind: "internal_system", sourceTool: "exec", runId: "exec-run" },
+        },
+      ]);
+
+      const entry = await buildEntry(filePath);
+      expect(entry.content).toBe(`User: ${exported}\nAssistant: ${exported}`);
+      expect(entry.lineMap).toStrictEqual([2, 3]);
+    },
+  );
+
+  it("drops Date-invalid numeric message timestamps", async () => {
+    const filePath = writeMessages("invalid-timestamp-session.jsonl", [
+      makeUserMessage("Hello", 8_640_000_000_000_001),
+    ]);
+
+    const entry = await buildEntry(filePath);
+    expect(entry.messageTimestampsMs).toStrictEqual([0]);
   });
 });

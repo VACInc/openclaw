@@ -1,25 +1,28 @@
 const IDENTIFY_WINDOW_MS = 5_000;
 
 class GatewayIdentifyLimiter {
-  private nextAllowedAtByKey = new Map<number, number>();
+  private nextAllowedAt = 0;
 
-  async wait(params: { shardId?: number; maxConcurrency?: number }): Promise<void> {
-    const maxConcurrency = Math.max(1, Math.floor(params.maxConcurrency ?? 1));
-    const rateKey = (params.shardId ?? 0) % maxConcurrency;
-    const now = Date.now();
-    const nextAllowedAt = this.nextAllowedAtByKey.get(rateKey) ?? now;
-    const waitMs = Math.max(0, nextAllowedAt - now);
-    this.nextAllowedAtByKey.set(rateKey, Math.max(now, nextAllowedAt) + IDENTIFY_WINDOW_MS);
-    if (waitMs > 0) {
+  // Runs `identify` once the shared window is free; it returns whether it sent IDENTIFY.
+  // Only a sent IDENTIFY claims the window: a caller whose socket went stale while
+  // waiting must not reserve one, or abandoned waits push the queue ahead of real time.
+  async schedule(identify: () => boolean): Promise<void> {
+    for (;;) {
+      const waitMs = this.nextAllowedAt - performance.now();
+      if (waitMs <= 0) {
+        break;
+      }
       await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, waitMs);
-        timer.unref?.();
+        setTimeout(resolve, waitMs).unref();
       });
+    }
+    if (identify()) {
+      this.nextAllowedAt = performance.now() + IDENTIFY_WINDOW_MS;
     }
   }
 
   reset(): void {
-    this.nextAllowedAtByKey.clear();
+    this.nextAllowedAt = 0;
   }
 }
 

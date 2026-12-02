@@ -1,16 +1,10 @@
+import { createChannelPartialDeliveryError } from "openclaw/plugin-sdk/channel-inbound";
 import {
   createMessageReceiptFromOutboundResults,
   type MessageReceipt,
   type MessageReceiptPartKind,
-} from "openclaw/plugin-sdk/channel-message";
-
-type FeishuMessageApiResponse = {
-  code?: number;
-  msg?: string;
-  data?: {
-    message_id?: string;
-  };
-};
+} from "openclaw/plugin-sdk/channel-outbound";
+import type { FeishuSendResult } from "./types.js";
 
 export function resolveFeishuReceiptKind(msgType?: string): MessageReceiptPartKind {
   switch (msgType) {
@@ -19,6 +13,7 @@ export function resolveFeishuReceiptKind(msgType?: string): MessageReceiptPartKi
     case "image":
     case "media":
     case "file":
+    case "sticker":
       return "media";
     case "interactive":
       return "card";
@@ -30,10 +25,11 @@ export function resolveFeishuReceiptKind(msgType?: string): MessageReceiptPartKi
   }
 }
 
-export function createFeishuSendReceipt(params: {
+function createFeishuSendReceipt(params: {
   messageId?: string;
   chatId: string;
   kind?: MessageReceiptPartKind;
+  replyToId?: string;
 }): MessageReceipt {
   const messageId = params.messageId?.trim();
   const chatId = params.chatId.trim();
@@ -48,33 +44,35 @@ export function createFeishuSendReceipt(params: {
           },
         ]
       : [],
-    ...(chatId ? { threadId: chatId } : {}),
+    replyToId: params.replyToId?.trim() || undefined,
     kind: params.kind ?? "unknown",
   });
 }
 
-export function assertFeishuMessageApiSuccess(
-  response: FeishuMessageApiResponse,
-  errorPrefix: string,
-) {
-  if (response.code !== 0) {
-    throw new Error(`${errorPrefix}: ${response.msg || `code ${response.code}`}`);
-  }
-}
-
 export function toFeishuSendResult(
-  response: FeishuMessageApiResponse,
+  response: {
+    code?: number;
+    msg?: string;
+    data?: {
+      message_id?: string;
+    };
+  },
   chatId: string,
   kind?: MessageReceiptPartKind,
-): {
-  messageId: string;
-  chatId: string;
-  receipt: MessageReceipt;
-} {
-  const messageId = response.data?.message_id ?? "unknown";
+  errorPrefix = "Feishu send failed",
+  replyToId?: string,
+): FeishuSendResult {
+  const messageId = response.data?.message_id?.trim();
+  if (!messageId) {
+    // Feishu already accepted this send; an ordinary error would invite a duplicate retry.
+    throw createChannelPartialDeliveryError(new Error(`${errorPrefix}: no message_id returned`), {
+      messageIds: [],
+      visibleReplySent: true,
+    });
+  }
   return {
     messageId,
     chatId,
-    receipt: createFeishuSendReceipt({ messageId, chatId, kind }),
+    receipt: createFeishuSendReceipt({ messageId, chatId, kind, replyToId }),
   };
 }

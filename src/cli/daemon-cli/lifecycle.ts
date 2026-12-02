@@ -1,21 +1,67 @@
-import { isRestartEnabled } from "../../config/commands.flags.js";
-import { readBestEffortConfig, resolveGatewayPort } from "../../config/config.js";
-import { resolveGatewayService } from "../../daemon/service.js";
-import { callGatewayCli } from "../../gateway/call.js";
-import { probeGateway } from "../../gateway/probe.js";
+// Gateway service lifecycle runners, including unmanaged-process fallbacks and restart health checks.
+import path from "node:path";
+import { theme } from "../../../packages/terminal-core/src/theme.js";
+import { resolveGatewayStartupTiming } from "../../commands/gateway-startup-timing.js";
+import { resolveGatewayServiceProbeHosts } from "../../daemon/gateway-service-probe-hosts.js";
+import { stopStalledGatewayStartup } from "../../daemon/schtasks-process.js";
+import { mergeGatewayServiceEnv } from "../../daemon/service-env-merge.js";
+import { resolveServiceEntrypointIndex } from "../../daemon/service-layout.js";
+import { hasGatewayServiceLauncherOverride } from "../../daemon/service-types.js";
+import {
+  assertGatewayServiceUpdateCurrent,
+  assertGatewayServiceFallbackAllowed,
+} from "../../daemon/service-update-authority.js";
+import { resolveGatewayService, type GatewayService } from "../../daemon/service.js";
+import {
+  findInstalledSystemdGatewayScope,
+  restartSystemdService,
+  stopSystemdService,
+} from "../../daemon/systemd.js";
+import { isImplicitLocalGatewayTarget } from "../../gateway/call.js";
+import {
+  type GatewayLockIdentity,
+  readActiveGatewayLockIdentity,
+  readActiveGatewayLockPort,
+} from "../../infra/gateway-lock.js";
+import { readGatewayOwnerLease } from "../../infra/gateway-owner-lease.js";
 import {
   findVerifiedGatewayListenerPidsOnPortSync,
   formatGatewayPidList,
   signalVerifiedGatewayPidSync,
 } from "../../infra/gateway-processes.js";
-import type { SafeGatewayRestartRequestResult } from "../../infra/restart-coordinator.js";
-import { type GatewayRestartIntent, writeGatewayRestartIntentSync } from "../../infra/restart.js";
+import { captureStalledGatewayStartup } from "../../infra/gateway-startup-owner.js";
+import {
+  isGatewayExternallySupervised,
+  resolveGatewayServiceMutationError,
+} from "../../infra/gateway-supervision.js";
+import { probePortUsage } from "../../infra/ports-probe.js";
+import type { GatewayRestartIntent } from "../../infra/restart-intent.js";
+import { ignoreNonCleanupCommandError } from "../../process/exec-result.js";
+import { withCommandProcessScope } from "../../process/exec-spawn.js";
 import { defaultRuntime } from "../../runtime.js";
-import { normalizeOptionalString } from "../../shared/string-coerce.js";
-import { theme } from "../../terminal/theme.js";
+import { getAsyncWorkSignal } from "../../shared/async-work-scope.js";
+import { createNullWriter } from "../../shared/null-writer.js";
+import { releaseOpenClawStateDatabaseCustody } from "../../state/openclaw-state-db-cache.js";
+import {
+  tryAdoptInstalledPackageForGateway,
+  waitForReleaseUpdateFailure,
+} from "../../update/cli.js";
+import { readTrial, resolvePrefix } from "../../update/store.js";
 import { formatCliCommand } from "../command-format.js";
-import { parseDurationMs } from "../parse-duration.js";
+import {
+  isTerminalInteractive,
+  NON_INTERACTIVE_GATEWAY_STOP_MESSAGE,
+} from "../terminal-interactivity.js";
 import { recoverInstalledLaunchAgent } from "./launchd-recovery.js";
+import {
+  appendGatewayLifecycleAudit,
+  createGatewayLifecycleMutationAudit,
+} from "./lifecycle-audit.js";
+import {
+  createGatewayLifecycleContext,
+  resolveGatewayConfigPorts,
+  resolveGatewayLifecycleContext,
+} from "./lifecycle-context.js";
 import {
   runServiceRestart,
   runServiceStart,
@@ -23,102 +69,120 @@ import {
   runServiceUninstall,
 } from "./lifecycle-core.js";
 import {
-  DEFAULT_RESTART_HEALTH_ATTEMPTS,
+  assertNativeRestartFlags,
+  runSafeGatewayRestart,
+  resolveGatewayRestartIntentOptions,
+} from "./lifecycle-safe-restart.js";
+import {
+  postRestartHealthAttempts,
+  resolveRestartListenerHealthWait,
+  runExternalSupervisorRestart,
+  signalGatewayRestart,
+} from "./lifecycle-unmanaged.js";
+import { createDaemonActionContext } from "./response.js";
+import { createGatewayRestartDeadline } from "./restart-health-deadline.js";
+import {
   DEFAULT_RESTART_HEALTH_DELAY_MS,
-  type GatewayRestartSnapshot,
+  formatGatewayRestartFailure,
   renderGatewayPortHealthDiagnostics,
   renderRestartDiagnostics,
   terminateStaleGatewayPids,
+  waitForGatewayHttpReadiness,
   waitForGatewayHealthyListener,
   waitForGatewayHealthyRestart,
 } from "./restart-health.js";
-import { parsePortFromArgs, renderGatewayServiceStartHints } from "./shared.js";
+import {
+  assertGatewayServiceActionAllowed,
+  renderGatewayServiceStartHints,
+  renderGatewayServiceStopHints,
+  renderGatewayServiceUninstallHints,
+} from "./shared.js";
 import { repairLoadedGatewayServiceForStart } from "./start-repair.js";
 import type { DaemonLifecycleOptions } from "./types.js";
 
-const POST_RESTART_HEALTH_ATTEMPTS = DEFAULT_RESTART_HEALTH_ATTEMPTS;
-const POST_RESTART_HEALTH_DELAY_MS = DEFAULT_RESTART_HEALTH_DELAY_MS;
-const WINDOWS_POST_RESTART_HEALTH_TIMEOUT_MS = 180_000;
-
-function postRestartHealthAttempts(): number {
-  return process.platform === "win32"
-    ? Math.ceil(WINDOWS_POST_RESTART_HEALTH_TIMEOUT_MS / POST_RESTART_HEALTH_DELAY_MS)
-    : POST_RESTART_HEALTH_ATTEMPTS;
-}
-
-function formatRestartFailure(params: {
-  health: GatewayRestartSnapshot;
-  port: number;
-  timeoutSeconds: number;
-}): { statusLine: string; failMessage: string } {
-  if (params.health.waitOutcome === "stopped-free") {
-    const elapsedSeconds = Math.max(1, Math.round((params.health.elapsedMs ?? 0) / 1000));
-    return {
-      statusLine: `Gateway restart failed after ${elapsedSeconds}s: service stayed stopped and port ${params.port} stayed free.`,
-      failMessage: `Gateway restart failed after ${elapsedSeconds}s: service stayed stopped and health checks never came up.`,
-    };
+async function handleSystemScopeSystemdGateway(
+  action: "stop",
+): Promise<{ result: "stopped"; message: string } | null>;
+async function handleSystemScopeSystemdGateway(
+  action: "restart",
+): Promise<{ result: "restarted"; message: string } | null>;
+async function handleSystemScopeSystemdGateway(
+  action: "stop" | "restart",
+): Promise<{ result: "stopped" | "restarted"; message: string } | null> {
+  if (process.platform !== "linux") {
+    return null;
   }
-
+  const installed = await findInstalledSystemdGatewayScope(process.env).catch(() => null);
+  if (installed?.scope !== "system") {
+    return null;
+  }
+  const stdout = createNullWriter();
+  const runAction = action === "stop" ? stopSystemdService : restartSystemdService;
+  await runAction({
+    stdout,
+    env: process.env,
+    onMutation: createGatewayLifecycleMutationAudit({ action }),
+  });
+  const result = action === "stop" ? "stopped" : "restarted";
   return {
-    statusLine: `Timed out after ${params.timeoutSeconds}s waiting for gateway port ${params.port} to become healthy.`,
-    failMessage: `Gateway restart timed out after ${params.timeoutSeconds}s waiting for health checks.`,
+    result,
+    message: `Gateway ${result} via system-scope systemd unit ${installed.unitName}.`,
   };
 }
 
-async function resolveGatewayLifecyclePort(service = resolveGatewayService()) {
-  const command = await service.readCommand(process.env).catch(() => null);
-  const serviceEnv = command?.environment ?? undefined;
-  const mergedEnv = {
-    ...(process.env as Record<string, string | undefined>),
-    ...(serviceEnv ?? undefined),
-  } as NodeJS.ProcessEnv;
-
-  const portFromArgs = parsePortFromArgs(command?.programArguments);
-  return portFromArgs ?? resolveGatewayPort(await readBestEffortConfig(), mergedEnv);
-}
-
-function resolveGatewayPortFallback(): Promise<number> {
-  return readBestEffortConfig()
-    .then((cfg) => resolveGatewayPort(cfg, process.env))
-    .catch(() => resolveGatewayPort(undefined, process.env));
-}
-
-async function assertUnmanagedGatewayRestartEnabled(port: number): Promise<void> {
-  const cfg = await readBestEffortConfig().catch(() => undefined);
-  const tlsEnabled = !!cfg?.gateway?.tls?.enabled;
-  const scheme = tlsEnabled ? "wss" : "ws";
-  const probe = await probeGateway({
-    url: `${scheme}://127.0.0.1:${port}`,
-    auth: {
-      token: normalizeOptionalString(process.env.OPENCLAW_GATEWAY_TOKEN),
-      password: normalizeOptionalString(process.env.OPENCLAW_GATEWAY_PASSWORD),
-    },
-    timeoutMs: 1_000,
-  }).catch(() => null);
-
-  if (!probe?.ok) {
-    return;
+async function stopGatewayWithoutServiceManager(
+  port: number,
+  lockOwnerPid: number | undefined,
+  serviceContext?: Parameters<typeof resolveGatewayServiceProbeHosts>[0],
+) {
+  const managed = await handleSystemScopeSystemdGateway("stop");
+  if (managed) {
+    return managed;
   }
-  if (!isRestartEnabled(probe.configSnapshot as { commands?: unknown } | undefined)) {
-    throw new Error(
-      "Gateway restart is disabled in the running gateway config (commands.restart=false); unmanaged SIGUSR1 restart would be ignored",
-    );
-  }
-}
-
-function resolveVerifiedGatewayListenerPids(port: number): number[] {
-  return findVerifiedGatewayListenerPidsOnPortSync(port).filter(
-    (pid): pid is number => Number.isFinite(pid) && pid > 0,
+  const env = mergeGatewayServiceEnv(
+    serviceContext?.env ?? process.env,
+    serviceContext?.command ?? null,
   );
-}
-
-async function stopGatewayWithoutServiceManager(port: number) {
-  const pids = resolveVerifiedGatewayListenerPids(port);
+  const stalled = await captureStalledGatewayStartup(env);
+  if (stalled) {
+    await stopStalledGatewayStartup(stalled, assertGatewayServiceUpdateCurrent);
+    appendGatewayLifecycleAudit({
+      action: "stop",
+      source: "cli",
+      mode: "sigterm",
+      pid: stalled.pid,
+      env,
+    });
+    return {
+      result: "stopped" as const,
+      message: `Stopped stalled Gateway startup pid ${stalled.pid}.`,
+    };
+  }
+  const listenerPids = findVerifiedGatewayListenerPidsOnPortSync(port, { env });
+  // Listener discovery needs lsof, which minimal containers omit. The gateway
+  // lock already names the verified owner of this port, so signal it instead of
+  // reporting the gateway as not running while it keeps serving.
+  const pids = listenerPids.length > 0 ? listenerPids : lockOwnerPid ? [lockOwnerPid] : [];
   if (pids.length === 0) {
+    const probeHosts = await resolveGatewayServiceProbeHosts(serviceContext ?? {});
+    const portUsage = await probePortUsage(port, probeHosts);
+    if (portUsage !== "free") {
+      throw new Error(
+        portUsage === "busy"
+          ? `Port ${port} is in use but the owning process could not be identified.`
+          : `Could not determine whether port ${port} is still in use, so the gateway cannot be confirmed stopped.`,
+      );
+    }
     return null;
   }
   for (const pid of pids) {
-    signalVerifiedGatewayPidSync(pid, "SIGTERM");
+    signalVerifiedGatewayPidSync(pid, "SIGTERM", { env, port });
+    appendGatewayLifecycleAudit({
+      action: "stop",
+      source: "cli",
+      mode: "sigterm",
+      pid,
+    });
   }
   return {
     result: "stopped" as const,
@@ -126,171 +190,291 @@ async function stopGatewayWithoutServiceManager(port: number) {
   };
 }
 
-function resolveGatewayRestartIntentOptions(
-  opts: DaemonLifecycleOptions,
-): GatewayRestartIntent | undefined {
-  if (opts.force && opts.wait !== undefined) {
-    throw new Error("--force cannot be combined with --wait");
+async function restartUnmanaged(port: number, intent?: GatewayRestartIntent, allowSystem = true) {
+  const managed = allowSystem ? await handleSystemScopeSystemdGateway("restart") : null;
+  if (managed) {
+    return managed;
   }
-  if (opts.force) {
-    return { force: true };
-  }
-  if (opts.wait !== undefined) {
-    return { waitMs: parseDurationMs(opts.wait) };
-  }
-  return undefined;
-}
-
-function formatSafeRestartWarnings(result: SafeGatewayRestartRequestResult): string[] | undefined {
-  if (result.preflight.blockers.length === 0) {
-    return undefined;
-  }
-  return [result.preflight.summary];
-}
-
-async function requestSafeGatewayRestart(opts: DaemonLifecycleOptions): Promise<boolean> {
-  if (opts.force) {
-    throw new Error("--safe cannot be combined with --force; omit --safe to force restart now");
-  }
-  if (opts.wait !== undefined) {
-    throw new Error("--safe cannot be combined with --wait; safe restart uses gateway deferral");
-  }
-  const skipDeferral = opts.skipDeferral === true;
-  const params: { reason: string; skipDeferral?: true } = { reason: "gateway.restart.safe" };
-  if (skipDeferral) {
-    params.skipDeferral = true;
-  }
-  const result = await callGatewayCli<SafeGatewayRestartRequestResult>({
-    method: "gateway.restart.request",
-    params,
-    timeoutMs: 10_000,
+  return await signalGatewayRestart(port, {
+    restartIntent: intent,
+    enforceRestartConfig: true,
+    processLabel: "unmanaged",
+    auditSource: "cli",
   });
-  const message =
-    result.status === "coalesced"
-      ? "safe restart request joined an existing pending gateway restart"
-      : result.status === "deferred"
-        ? "safe restart requested; gateway will restart after active work drains"
-        : skipDeferral
-          ? "safe restart requested; gateway bypassing active-work deferral"
-          : "safe restart requested; gateway will restart momentarily";
-  const payload = {
-    ok: true,
-    result: result.status,
-    message,
-    preflight: result.preflight,
-    restart: result.restart,
-    warnings: formatSafeRestartWarnings(result),
-  };
-  if (opts.json) {
-    defaultRuntime.log(JSON.stringify(payload, null, 2));
-  } else {
-    defaultRuntime.log(message);
-    if (result.preflight.blockers.length > 0) {
-      defaultRuntime.log(theme.warn(result.preflight.summary));
-    }
-  }
-  return true;
 }
 
-async function restartGatewayWithoutServiceManager(
-  port: number,
-  restartIntent?: GatewayRestartIntent,
-) {
-  await assertUnmanagedGatewayRestartEnabled(port);
-  const pids = resolveVerifiedGatewayListenerPids(port);
-  if (pids.length === 0) {
-    return null;
-  }
-  if (pids.length > 1) {
-    throw new Error(
-      `multiple gateway processes are listening on port ${port}: ${formatGatewayPidList(pids)}; use "openclaw gateway status --deep" before retrying restart`,
-    );
-  }
-  writeGatewayRestartIntentSync({
-    targetPid: pids[0],
-    reason: "gateway.restart",
-    ...(restartIntent ? { intent: restartIntent } : {}),
-  });
-  signalVerifiedGatewayPidSync(pids[0], "SIGUSR1");
-  return {
-    result: "restarted" as const,
-    message: `Gateway restart signal sent to unmanaged process on port ${port}: ${pids[0]}.`,
-  };
+function isGatewaySignalRestartResult(
+  result: Awaited<ReturnType<typeof restartUnmanaged>>,
+): result is NonNullable<Awaited<ReturnType<typeof signalGatewayRestart>>> {
+  return result !== null && "pid" in result && typeof result.pid === "number";
 }
 
+/** Uninstall the managed Gateway service after stopping it. */
 export async function runDaemonUninstall(opts: DaemonLifecycleOptions = {}) {
+  assertGatewayServiceActionAllowed("uninstall", "uninstall the gateway service");
   return await runServiceUninstall({
     serviceNoun: "Gateway",
     service: resolveGatewayService(),
+    renderFailureHints: renderGatewayServiceUninstallHints,
     opts,
     stopBeforeUninstall: true,
     assertNotLoadedAfterUninstall: true,
   });
 }
 
+async function tryAdoptManagedGatewayPackage(
+  service: GatewayService,
+  action: "start" | "restart",
+  json: boolean,
+) {
+  const command = await service
+    .readCommand(process.env, { requireEffective: true })
+    .catch(ignoreNonCleanupCommandError);
+  if (!command || hasGatewayServiceLauncherOverride(command)) {
+    return undefined;
+  }
+  const entry = resolveServiceEntrypointIndex(command.programArguments);
+  if (
+    entry === undefined ||
+    !path.isAbsolute(command.programArguments[entry]!) ||
+    path.resolve(command.programArguments[entry]!) !==
+      path.join(resolvePrefix(), "openclaw-launcher.mjs") ||
+    !(await isImplicitLocalGatewayTarget({}))
+  ) {
+    return undefined;
+  }
+  assertGatewayServiceActionAllowed(action, `${action} the gateway`);
+  return await tryAdoptInstalledPackageForGateway({ json, action });
+}
+
+/** Start the managed Gateway service, repairing stale service definitions when possible. */
 export async function runDaemonStart(opts: DaemonLifecycleOptions = {}) {
+  assertGatewayServiceActionAllowed("start", "start the gateway");
   const service = resolveGatewayService();
+  const preparedRunId = await tryAdoptManagedGatewayPackage(service, "start", Boolean(opts.json));
+  if (typeof preparedRunId === "boolean") {
+    return false;
+  }
+  const expectedPort = (await resolveGatewayConfigPorts()).explicit;
+  let context = await resolveGatewayLifecycleContext(service);
+  const beforeServiceMutation = () => {
+    assertGatewayServiceActionAllowed("start", "start the gateway");
+    return releaseOpenClawStateDatabaseCustody();
+  };
+  await beforeServiceMutation();
   return await runServiceStart({
     serviceNoun: "Gateway",
     service,
+    beforeServiceMutation,
     renderStartHints: renderGatewayServiceStartHints,
     onNotLoaded:
       process.platform === "darwin"
-        ? async () => await recoverInstalledLaunchAgent({ result: "started" })
+        ? async () => {
+            const recovered = await recoverInstalledLaunchAgent({ result: "started" });
+            if (recovered) {
+              appendGatewayLifecycleAudit({
+                action: "start",
+                source: "cli",
+                mode: "launchd-bootstrap",
+              });
+            }
+            return recovered;
+          }
         : undefined,
-    repairLoadedService: async ({ json, stdout, state, issues }) =>
-      await repairLoadedGatewayServiceForStart({
+    repairLoadedService: async ({ json, stdout, warn, state, issues }) => {
+      const result = await repairLoadedGatewayServiceForStart({
         service,
         json,
         stdout,
+        warn,
         state,
         issues,
-      }),
+        beforeServiceMutation,
+      });
+      if (result) {
+        context = createGatewayLifecycleContext(service, result.lifecycle);
+      }
+      return result;
+    },
+    postStartCheck: async ({ fail, warnings }) => {
+      const { deadlineMs } = resolveGatewayStartupTiming();
+      const port = expectedPort ?? context.port;
+      const deadlineAt = performance.now() + deadlineMs;
+      const attempts = Math.ceil(deadlineMs / DEFAULT_RESTART_HEALTH_DELAY_MS);
+      const healthDeadline = createGatewayRestartDeadline({
+        timeoutMs: deadlineMs,
+        signal: getAsyncWorkSignal(),
+      });
+      const [health, readiness] = await Promise.all([
+        withCommandProcessScope(
+          () =>
+            waitForGatewayHealthyRestart({
+              service: context.probeService,
+              port,
+              attempts,
+              delayMs: DEFAULT_RESTART_HEALTH_DELAY_MS,
+              timeoutMs: deadlineMs,
+              deadline: healthDeadline,
+              deadlineOutcome: "snapshot",
+              env: context.env,
+              config: context.config ?? {},
+              supervisorKeepsAlive: process.platform === "darwin",
+              signal: getAsyncWorkSignal(),
+            }),
+          healthDeadline.signal,
+        ).finally(() => healthDeadline.dispose()),
+        waitForGatewayHttpReadiness({
+          config: context.config,
+          port,
+          attempts,
+          deadlineAt,
+          delayMs: DEFAULT_RESTART_HEALTH_DELAY_MS,
+          signal: getAsyncWorkSignal(),
+        }),
+      ]);
+      if (health.healthy && readiness.healthz === 200 && readiness.readyz === 200) {
+        if (health.operatorScopeWarning) {
+          warnings.push(health.operatorScopeWarning);
+        }
+        if (preparedRunId) {
+          const trial = await readTrial();
+          if (trial?.phase === "pending") {
+            warnings.push(`OpenClaw ${trial.version} is prepared. Run: openclaw gateway restart`);
+            return;
+          }
+          const failure = await waitForReleaseUpdateFailure();
+          if (failure) {
+            fail(failure);
+          }
+        }
+        return;
+      }
+      warnings.push(...renderRestartDiagnostics(health));
+      warnings.push(
+        `Gateway HTTP readiness: /healthz=${readiness.healthz ?? "unreachable"}; ` +
+          `/readyz=${readiness.readyz ?? "unreachable"}.`,
+      );
+      if (health.waitOutcome === "still-starting") {
+        fail(
+          formatGatewayRestartFailure({
+            health,
+            port,
+            defaultTimeoutSeconds: Math.round(deadlineMs / 1000),
+          }).failMessage,
+          [formatCliCommand("openclaw gateway status --deep")],
+          "still-starting",
+        );
+        return;
+      }
+      // Health can fail well before the deadline; only a spent deadline is a timeout.
+      const timedOut = health.healthy || health.waitOutcome === "timeout";
+      fail(
+        timedOut
+          ? `Gateway start timed out after ${Math.round(deadlineMs / 1000)}s waiting for /healthz and /readyz.`
+          : formatGatewayRestartFailure({
+              health,
+              port,
+              defaultTimeoutSeconds: Math.round(deadlineMs / 1000),
+              action: "start",
+            }).failMessage,
+        [formatCliCommand("openclaw gateway status --deep"), formatCliCommand("openclaw doctor")],
+      );
+    },
+    expectedPort,
     opts,
   });
 }
 
+/** Stop the managed Gateway service or verified unmanaged listener fallback. */
 export async function runDaemonStop(opts: DaemonLifecycleOptions = {}) {
+  if (!isTerminalInteractive() && !opts.force) {
+    const { fail } = createDaemonActionContext({ action: "stop", json: Boolean(opts.json) });
+    fail(NON_INTERACTIVE_GATEWAY_STOP_MESSAGE);
+    return;
+  }
+  assertGatewayServiceUpdateCurrent();
+  assertGatewayServiceActionAllowed("stop", "stop the gateway");
   const service = resolveGatewayService();
-  let gatewayPortPromise: Promise<number> | undefined;
   return await runServiceStop({
     serviceNoun: "Gateway",
     service,
+    renderFailureHints: renderGatewayServiceStopHints,
     opts,
     stopWhenNotLoaded: process.platform === "darwin" && Boolean(opts.disable),
-    onNotLoaded: async () => {
-      gatewayPortPromise ??= resolveGatewayLifecyclePort(service).catch(() =>
-        resolveGatewayPortFallback(),
-      );
-      return await stopGatewayWithoutServiceManager(await gatewayPortPromise);
+    onNotLoaded: async ({ stdout }) => {
+      if (process.platform === "linux") {
+        const runtime = await service.readRuntime(process.env).catch(ignoreNonCleanupCommandError);
+        if (runtime?.status === "running") {
+          // systemd can run a disabled unit with Restart=always. Stop it through
+          // systemctl so a process-level SIGTERM cannot trigger a respawn.
+          await service.stop({
+            env: process.env,
+            stdout,
+            onMutation: createGatewayLifecycleMutationAudit({ action: "stop" }),
+          });
+          return { result: "stopped" };
+        }
+      }
+      assertGatewayServiceFallbackAllowed("unmanaged stop");
+      // An unmanaged run loop keeps its lock port across config edits, so use it
+      // for discovery the way restart already does; otherwise a valid port
+      // override makes the running gateway look like it is already stopped.
+      const lock = await readActiveGatewayLockIdentity().catch(() => undefined);
+      const ctx = lock
+        ? null
+        : await resolveGatewayLifecycleContext(service).catch(ignoreNonCleanupCommandError);
+      const port = lock?.port ?? ctx?.port ?? (await resolveGatewayConfigPorts()).fallback;
+      return await stopGatewayWithoutServiceManager(port, lock?.pid, ctx ?? undefined);
     },
   });
 }
 
-/**
- * Restart the gateway service service.
- * @returns `true` if restart succeeded, `false` if the service was not loaded.
- * Throws/exits on check or restart failures.
- */
+/** Restart the Gateway service or a verified unmanaged listener, then prove health. */
 export async function runDaemonRestart(opts: DaemonLifecycleOptions = {}): Promise<boolean> {
-  if (opts.skipDeferral && !opts.safe) {
-    throw new Error("--skip-deferral requires --safe");
+  let preserveDefinition = Boolean(opts.preserveDefinition);
+  if (preserveDefinition) {
+    assertGatewayServiceActionAllowed("restart", "restart the gateway");
+  }
+  assertNativeRestartFlags(opts);
+  if (isGatewayExternallySupervised()) {
+    assertGatewayServiceFallbackAllowed("external-supervisor restart");
+    return await runExternalSupervisorRestart(opts);
   }
   if (opts.safe) {
-    return await requestSafeGatewayRestart(opts);
+    assertGatewayServiceFallbackAllowed("safe RPC restart");
+    return await runSafeGatewayRestart(opts);
   }
-  const json = Boolean(opts.json);
+  const jsonOutput = Boolean(opts.json);
   const service = resolveGatewayService();
   let restartedWithoutServiceManager = false;
+  let unmanagedPreviousLockIdentity: GatewayLockIdentity | undefined;
   const restartIntent = resolveGatewayRestartIntentOptions(opts);
-  const restartPort = await resolveGatewayLifecyclePort(service).catch(() =>
-    resolveGatewayPortFallback(),
-  );
+  const configPorts = await resolveGatewayConfigPorts();
+  let callerConfig = configPorts.config;
+  const { explicit: configuredPort } = configPorts;
+  let restartContext = await resolveGatewayLifecycleContext(service, preserveDefinition);
+  const preparedRunId = await tryAdoptManagedGatewayPackage(service, "restart", jsonOutput);
+  if (typeof preparedRunId === "boolean") {
+    return false;
+  }
+  let managedRestartPort = preserveDefinition
+    ? restartContext.port
+    : (configuredPort ?? restartContext.port);
+  // An unmanaged run loop keeps its lock port across in-process restarts, even
+  // when config changes underneath it. Use that port for both the signal and
+  // health proof or a valid CLI/env override looks like a failed restart.
+  let unmanagedPort =
+    (await readActiveGatewayLockPort().catch(() => undefined)) ?? managedRestartPort;
   const restartHealthAttempts = postRestartHealthAttempts();
-  const restartWaitMs = restartHealthAttempts * POST_RESTART_HEALTH_DELAY_MS;
+  const restartWaitMs = restartHealthAttempts * DEFAULT_RESTART_HEALTH_DELAY_MS;
   const restartWaitSeconds = Math.round(restartWaitMs / 1000);
+  let unmanagedRestartWait: ReturnType<typeof resolveRestartListenerHealthWait> | undefined;
+  const beforeServiceMutation = () => {
+    assertGatewayServiceActionAllowed("restart", "restart the gateway");
+    return releaseOpenClawStateDatabaseCustody();
+  };
 
-  return await runServiceRestart({
+  return runServiceRestart({
     serviceNoun: "Gateway",
     service,
     renderStartHints: renderGatewayServiceStartHints,
@@ -298,115 +482,255 @@ export async function runDaemonRestart(opts: DaemonLifecycleOptions = {}): Promi
       ...opts,
       ...(restartIntent ? { restartIntent } : {}),
     },
-    checkTokenDrift: true,
+    readDriftContext: () => ({ config: callerConfig ?? {}, command: restartContext.command }),
+    expectedPort: configuredPort,
+    beforeServiceMutation,
+    restartOwnedProcess: preserveDefinition
+      ? undefined
+      : async () => {
+          const owner = readGatewayOwnerLease();
+          if (!owner || owner.state === "dead" || owner.mode !== "foreground") {
+            return null;
+          }
+          assertGatewayServiceFallbackAllowed("foreground owner restart");
+          if (owner.state !== "live") {
+            throw new Error(
+              `Cannot verify foreground Gateway owner pid ${owner.pid} on ${owner.host}`,
+            );
+          }
+          unmanagedPort = owner.port;
+          const ready = await waitForGatewayHealthyListener({
+            port: owner.port,
+            env: process.env,
+            attempts: restartHealthAttempts,
+            delayMs: DEFAULT_RESTART_HEALTH_DELAY_MS,
+            signal: getAsyncWorkSignal(),
+          });
+          if (!ready.healthy) {
+            throw new Error(
+              `Foreground Gateway owner pid ${owner.pid} is still starting or unhealthy on port ${owner.port}; it was left running`,
+            );
+          }
+          const handled = await signalGatewayRestart(owner.port, {
+            restartIntent,
+            enforceRestartConfig: true,
+            processLabel: "foreground",
+            auditSource: "cli",
+            ownerLease: owner,
+            env: process.env,
+          });
+          if (!handled) {
+            throw new Error(
+              `Foreground Gateway owner pid ${owner.pid} no longer listens on port ${owner.port}`,
+            );
+          }
+          restartedWithoutServiceManager = true;
+          unmanagedPreviousLockIdentity = handled.previousLockIdentity;
+          unmanagedRestartWait = resolveRestartListenerHealthWait(restartIntent);
+          return handled;
+        },
+    repairLoadedService: preserveDefinition
+      ? undefined
+      : async ({ json, stdout, warn, state, issues }) => {
+          const result = await repairLoadedGatewayServiceForStart({
+            action: "restart",
+            service,
+            json,
+            stdout,
+            warn,
+            state,
+            issues,
+            beforeServiceMutation,
+          });
+          // Repair publishes its replacement definition and auth before native activation.
+          if (result) {
+            restartContext = createGatewayLifecycleContext(service, result.lifecycle);
+            callerConfig = result.lifecycle.config;
+            managedRestartPort = configuredPort ?? restartContext.port;
+          }
+          return result;
+        },
     onNotLoaded: async () => {
-      if (process.platform === "darwin") {
+      assertGatewayServiceFallbackAllowed("unmanaged restart");
+      if (preserveDefinition) {
+        return null;
+      }
+      const mutationError = resolveGatewayServiceMutationError("restart the gateway");
+      if (process.platform === "darwin" && !mutationError) {
         const recovered = await recoverInstalledLaunchAgent({ result: "restarted" });
         if (recovered) {
+          appendGatewayLifecycleAudit({
+            action: "restart",
+            source: "cli",
+            mode: "launchd-bootstrap",
+          });
           return recovered;
         }
       }
-      const handled = await restartGatewayWithoutServiceManager(restartPort, restartIntent);
+      const handled = await restartUnmanaged(unmanagedPort, restartIntent, !mutationError);
       if (handled) {
         restartedWithoutServiceManager = true;
+        if (isGatewaySignalRestartResult(handled) && handled.previousLockIdentity) {
+          unmanagedPreviousLockIdentity = handled.previousLockIdentity;
+          unmanagedRestartWait = resolveRestartListenerHealthWait(restartIntent);
+        }
         return handled;
+      }
+      if (mutationError) {
+        throw mutationError;
       }
       return null;
     },
-    postRestartCheck: async ({ warnings, fail, stdout }) => {
+    postRestartCheck: async ({
+      warnings,
+      fail,
+      stdout,
+      warn,
+      activationAccepted: accepted,
+      preserveDefinition: preserved,
+    }) => {
+      if (preserved) {
+        preserveDefinition = true;
+        managedRestartPort = restartContext.port;
+      }
+      let activationAccepted = accepted;
+      const reportHealthFailure = (statusLines: string[], diagnostics: string[]) => {
+        if (jsonOutput) {
+          warnings.push(...statusLines, ...diagnostics);
+          return;
+        }
+        for (const line of statusLines) {
+          defaultRuntime.log(theme.warn(line));
+        }
+        for (const line of diagnostics) {
+          defaultRuntime.log(theme.muted(line));
+        }
+      };
       if (restartedWithoutServiceManager) {
+        // Unmanaged restarts have no service-manager state to watch; prove
+        // listener health and replacement of the previous lock owner.
         const health = await waitForGatewayHealthyListener({
-          port: restartPort,
-          attempts: restartHealthAttempts,
-          delayMs: POST_RESTART_HEALTH_DELAY_MS,
+          port: unmanagedPort,
+          env: process.env,
+          attempts: unmanagedRestartWait?.attempts ?? restartHealthAttempts,
+          delayMs: DEFAULT_RESTART_HEALTH_DELAY_MS,
+          signal: getAsyncWorkSignal(),
+          ...(unmanagedPreviousLockIdentity
+            ? {
+                previousLockIdentity: unmanagedPreviousLockIdentity,
+                waitIndefinitelyForPreviousOwner:
+                  unmanagedRestartWait?.waitIndefinitelyForPreviousOwner ?? false,
+              }
+            : {}),
         });
         if (health.healthy) {
           return undefined;
         }
 
         const diagnostics = renderGatewayPortHealthDiagnostics(health);
-        const timeoutLine = `Timed out after ${restartWaitSeconds}s waiting for gateway port ${restartPort} to become healthy.`;
-        if (!json) {
-          defaultRuntime.log(theme.warn(timeoutLine));
-          for (const line of diagnostics) {
-            defaultRuntime.log(theme.muted(line));
-          }
-        } else {
-          warnings.push(timeoutLine);
-          warnings.push(...diagnostics);
-        }
+        const waitSeconds = unmanagedRestartWait?.timeoutSeconds ?? restartWaitSeconds;
+        const timeoutLine = `Timed out after ${waitSeconds}s waiting for gateway port ${unmanagedPort} to become healthy.`;
+        reportHealthFailure([timeoutLine], diagnostics);
 
-        fail(`Gateway restart timed out after ${restartWaitSeconds}s waiting for health checks.`, [
-          formatCliCommand("openclaw gateway status --deep"),
-          formatCliCommand("openclaw doctor"),
-        ]);
+        fail(
+          `Gateway restart timed out after ${waitSeconds}s waiting for health checks.`,
+          [formatCliCommand("openclaw gateway status --deep"), formatCliCommand("openclaw doctor")],
+          activationAccepted ? "restart-health-failed" : undefined,
+        );
         throw new Error("unreachable after gateway restart health failure");
       }
 
-      let health = await waitForGatewayHealthyRestart({
-        service,
-        port: restartPort,
-        attempts: restartHealthAttempts,
-        delayMs: POST_RESTART_HEALTH_DELAY_MS,
-        includeUnknownListenersAsStale: process.platform === "win32",
-      });
+      if (preparedRunId) {
+        const failure = await waitForReleaseUpdateFailure();
+        if (failure) {
+          fail(failure);
+        }
+        return { outcome: "completed" };
+      }
+      const waitForHealthy = async () =>
+        await waitForGatewayHealthyRestart({
+          service: restartContext.probeService,
+          port: managedRestartPort,
+          attempts: restartHealthAttempts,
+          delayMs: DEFAULT_RESTART_HEALTH_DELAY_MS,
+          ...(process.platform === "win32" ? { timeoutMs: restartWaitMs } : {}),
+          env: restartContext.env,
+          config: restartContext.config ?? {},
+          probeHosts: await resolveGatewayServiceProbeHosts(restartContext),
+          requireOwnedListener: restartContext.env.OPENCLAW_UPDATE_IN_PROGRESS !== "1",
+          supervisorKeepsAlive: process.platform === "darwin",
+          signal: getAsyncWorkSignal(),
+        });
+      let health = await waitForHealthy();
 
       if (!health.healthy && health.staleGatewayPids.length > 0) {
+        // On Windows service restarts can leave stale listeners behind; kill verified stale
+        // Gateway pids once, restart again, then re-run the same health proof.
         const staleMsg = `Found stale gateway process(es): ${health.staleGatewayPids.join(", ")}.`;
         warnings.push(staleMsg);
-        if (!json) {
+        if (!jsonOutput) {
           defaultRuntime.log(theme.warn(staleMsg));
           defaultRuntime.log(theme.muted("Stopping stale process(es) and retrying restart..."));
         }
 
-        await terminateStaleGatewayPids(health.staleGatewayPids);
-        const retryRestart = await service.restart({ env: process.env, stdout });
-        if (retryRestart.outcome === "scheduled") {
-          return retryRestart;
-        }
-        health = await waitForGatewayHealthyRestart({
-          service,
-          port: restartPort,
-          attempts: restartHealthAttempts,
-          delayMs: POST_RESTART_HEALTH_DELAY_MS,
-          includeUnknownListenersAsStale: process.platform === "win32",
+        const terminated = await terminateStaleGatewayPids(health.staleGatewayPids, {
+          env: restartContext.env,
+          assertCurrent: assertGatewayServiceUpdateCurrent,
         });
+        const currentOwner = readGatewayOwnerLease({ env: restartContext.env });
+        if (terminated.length > 0 && (!currentOwner || currentOwner.state === "dead")) {
+          const retryRestart = await service.restart({
+            preserveDefinition,
+            env: process.env,
+            stdout,
+            warn,
+            beforeMutation: beforeServiceMutation,
+            onMutation: createGatewayLifecycleMutationAudit({ action: "restart" }),
+          });
+          if (retryRestart.outcome === "scheduled") {
+            return retryRestart;
+          }
+          activationAccepted = true;
+        }
+        health = await waitForHealthy();
       }
 
       if (health.healthy) {
-        return undefined;
+        if (health.operatorScopeWarning) {
+          warnings.push(health.operatorScopeWarning);
+        }
+        return { outcome: "completed", readiness: health };
       }
 
       const diagnostics = renderRestartDiagnostics(health);
-      const failure = formatRestartFailure({
+      const failure = formatGatewayRestartFailure({
         health,
-        port: restartPort,
-        timeoutSeconds: restartWaitSeconds,
+        port: managedRestartPort,
+        defaultTimeoutSeconds: restartWaitSeconds,
       });
       const runningNoPortLine =
-        health.runtime.status === "running" && health.portUsage.status === "free"
-          ? `Gateway process is running but port ${restartPort} is still free (startup hang/crash loop or very slow VM startup).`
+        health.waitOutcome !== "still-starting" &&
+        health.runtime.status === "running" &&
+        health.portUsage.status === "free"
+          ? `Gateway process is running but port ${managedRestartPort} is still free (startup hang/crash loop or very slow VM startup).`
           : null;
-      if (!json) {
-        defaultRuntime.log(theme.warn(failure.statusLine));
-        if (runningNoPortLine) {
-          defaultRuntime.log(theme.warn(runningNoPortLine));
-        }
-        for (const line of diagnostics) {
-          defaultRuntime.log(theme.muted(line));
-        }
-      } else {
-        warnings.push(failure.statusLine);
-        if (runningNoPortLine) {
-          warnings.push(runningNoPortLine);
-        }
-        warnings.push(...diagnostics);
-      }
+      reportHealthFailure(
+        [failure.statusLine, ...(runningNoPortLine ? [runningNoPortLine] : [])],
+        diagnostics,
+      );
 
-      fail(failure.failMessage, [
-        formatCliCommand("openclaw gateway status --deep"),
-        formatCliCommand("openclaw doctor"),
-      ]);
+      fail(
+        failure.failMessage,
+        [formatCliCommand("openclaw gateway status --deep"), formatCliCommand("openclaw doctor")],
+        health.waitOutcome === "still-starting"
+          ? // Published updater parents recognize this envelope and continue readiness verification.
+            restartContext.env.OPENCLAW_UPDATE_IN_PROGRESS === "1"
+            ? "restart-health-failed"
+            : "still-starting"
+          : activationAccepted
+            ? "restart-health-failed"
+            : undefined,
+      );
       throw new Error("unreachable after gateway restart failure");
     },
   });

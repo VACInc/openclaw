@@ -1,921 +1,618 @@
-import fs from "node:fs";
-import type { probeGatewayMemoryStatus } from "../commands/doctor-gateway-health.js";
-import type { DoctorOptions, DoctorPrompter } from "../commands/doctor-prompter.js";
+import { isDeepStrictEqual } from "node:util";
+import { note } from "../../packages/terminal-core/src/note.js";
+// Doctor health contributions preserve the ordered interactive doctor flow while
+// exposing the same checks to structured lint and repair commands.
+import { ConfigWritePostCommitError } from "../config/io.write-errors.js";
 import {
-  isLegacyParentWritableUpdateDoctorPass,
-  UPDATE_PARENT_SUPPORTS_DOCTOR_CONFIG_WRITE_ENV,
-} from "../commands/doctor/shared/update-phase.js";
-import type { OpenClawConfig } from "../config/types.openclaw.js";
-import type { buildGatewayConnectionDetails } from "../gateway/call.js";
-import type { RuntimeEnv } from "../runtime.js";
-import type { FlowContribution } from "./types.js";
+  DoctorStateMigrationRefusalError,
+  throwIfDoctorStateMigrationRefused,
+} from "../infra/state-migrations.messages.js";
+import { recordUpdateDoctorDeferredInspectionChecks } from "../infra/update-doctor-result.js";
+import { resolveUpdateRehearsalRoot } from "../infra/update-rehearsal-paths.js";
+import { resolveCommandProcessSignal } from "../process/exec-spawn.js";
+import { getAsyncWorkSignal } from "../shared/async-work-scope.js";
+import {
+  runAuthProfileMigration,
+  runAuthProfileDiagnostics as runAuthProfileHealth,
+} from "./doctor-auth-health.js";
+import { scrubDoctorErrorMessage } from "./doctor-error-message.js";
+import { hasActiveGatewayExecCredential } from "./doctor-gateway-exec-credential.js";
+import {
+  runCoreContributionHealth,
+  runCoreHealthFindingNote,
+  runStructuredHealthRepairs,
+} from "./doctor-health-contribution-core.js";
+import type {
+  DoctorHealthContribution,
+  DoctorHealthFlowContext,
+} from "./doctor-health-contribution-types.js";
+import {
+  isUpdateDoctorRun,
+  noteDoctorRepairResult,
+  resolveDoctorWorkspaceDir,
+  shouldDeferPostActivationInspections,
+  measureDoctorContribution,
+} from "./doctor-health-contribution-utils.js";
+import {
+  recordDoctorHealthWarnings,
+  reportDoctorHealthFinding,
+  renderStructuredHealthFindings,
+} from "./doctor-health-contribution.js";
+import { resolveFinalDoctorHealthContributions } from "./doctor-health-contributions-final.js";
+import { resolveInitialDoctorHealthContributions } from "./doctor-health-contributions-initial.js";
+import { isDoctorRepairRefused, withDoctorProgress } from "./doctor-health-startup.js";
+import { admitDoctorUpdateInspection, resolveDoctorUpdateBudget } from "./doctor-update-budget.js";
+import { normalizeHealthCheck } from "./health-check-adapter.js";
+import type { DoctorHealthCheck } from "./health-check-runner-types.js";
 
-type DoctorFlowMode = "local" | "remote";
+export type { DoctorHealthFlowContext } from "./doctor-health-contribution-types.js";
 
-type DoctorConfigResult = {
-  cfg: OpenClawConfig;
-  path?: string;
-  shouldWriteConfig?: boolean;
-  sourceConfigValid?: boolean;
-  sourceLastTouchedVersion?: string;
-  skipPluginValidationOnWrite?: boolean;
-  preservedLegacyRootKeys?: readonly string[];
-};
+const MAX_DEFERRED_LEGACY_STATE_DETAILS = 20;
 
-type DoctorHealthFlowContext = {
-  runtime: RuntimeEnv;
-  options: DoctorOptions;
-  prompter: DoctorPrompter;
-  configResult: DoctorConfigResult;
-  cfg: OpenClawConfig;
-  cfgForPersistence: OpenClawConfig;
-  sourceConfigValid: boolean;
-  configPath: string;
-  env?: NodeJS.ProcessEnv;
-  gatewayDetails?: ReturnType<typeof buildGatewayConnectionDetails>;
-  healthOk?: boolean;
-  gatewayStatus?: import("../commands/status.types.js").StatusSummary;
-  gatewayMemoryProbe?: Awaited<ReturnType<typeof probeGatewayMemoryStatus>>;
-};
-
-type DoctorHealthContribution = FlowContribution & {
-  kind: "core";
-  surface: "health";
-  run: (ctx: DoctorHealthFlowContext) => Promise<void>;
-};
-
-function isUpdateDoctorRun(env: NodeJS.ProcessEnv | Record<string, string | undefined>): boolean {
-  const value = env.OPENCLAW_UPDATE_IN_PROGRESS;
-  return value === "1" || value === "true";
-}
-
-function resolveDoctorMode(cfg: OpenClawConfig): DoctorFlowMode {
-  return cfg.gateway?.mode === "remote" ? "remote" : "local";
-}
-
-function isTruthyEnvValue(value: string | undefined): boolean {
-  if (!value) {
-    return false;
+async function reportDeferredLegacyState(ctx: DoctorHealthFlowContext): Promise<void> {
+  if (ctx.options.repair !== true && ctx.options.yes !== true) {
+    return;
   }
-  const normalized = value.trim().toLowerCase();
-  return normalized !== "" && normalized !== "0" && normalized !== "false" && normalized !== "no";
-}
-
-export function shouldSkipLegacyUpdateDoctorConfigWrite(params: {
-  env: NodeJS.ProcessEnv;
-}): boolean {
-  if (!isTruthyEnvValue(params.env.OPENCLAW_UPDATE_IN_PROGRESS)) {
-    return false;
+  const [{ detectLegacyStateMigrations }, { prepareLegacySessionSurfaces }] = await Promise.all([
+    import("../infra/state-migrations.doctor.js"),
+    import("../plugins/legacy-session-surfaces.js"),
+  ]);
+  const legacyState = await detectLegacyStateMigrations({
+    cfg: ctx.cfg,
+    doctorOnlyStateMigrations: true,
+    ...(ctx.env ? { env: ctx.env } : {}),
+    legacySessionSurfaces: await prepareLegacySessionSurfaces({ config: ctx.cfg }),
+  });
+  const pendingDetails = [
+    ...legacyState.warnings.map((warning) => (warning.startsWith("- ") ? warning : `- ${warning}`)),
+    ...legacyState.preview,
+  ];
+  if (pendingDetails.length === 0) {
+    return;
   }
-  if (isTruthyEnvValue(params.env[UPDATE_PARENT_SUPPORTS_DOCTOR_CONFIG_WRITE_ENV])) {
-    return false;
-  }
-  return true;
-}
-
-function createDoctorHealthContribution(params: {
-  id: string;
-  label: string;
-  hint?: string;
-  run: (ctx: DoctorHealthFlowContext) => Promise<void>;
-}): DoctorHealthContribution {
-  return {
-    id: params.id,
-    kind: "core",
-    surface: "health",
-    option: {
-      value: params.id,
-      label: params.label,
-      ...(params.hint ? { hint: params.hint } : {}),
-    },
-    source: "doctor",
-    run: params.run,
-  };
+  const displayedDetails = pendingDetails.slice(0, MAX_DEFERRED_LEGACY_STATE_DETAILS);
+  const omittedDetailCount = pendingDetails.length - displayedDetails.length;
+  const remediation =
+    ctx.configWriteRefusal === "validation"
+      ? "Fix the config errors above."
+      : ctx.configWriteRefusal === "include-ownership"
+        ? "Repair the include boundary named above by hand."
+        : "Resolve the Gateway or cron-store condition above.";
+  note(
+    [
+      "Pending owners and blockers:",
+      ...displayedDetails,
+      ...(omittedDetailCount > 0
+        ? [`${omittedDetailCount} additional pending entries were omitted from this report.`]
+        : []),
+      "No listed legacy source was removed.",
+      remediation,
+    ].join("\n"),
+    "Legacy state deferred",
+  );
 }
 
 async function runGatewayConfigHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { formatCliCommand } = await import("../cli/command-format.js");
-  const { hasAmbiguousGatewayAuthModeConfig } = await import("../gateway/auth-mode-policy.js");
-  const { note } = await import("../terminal/note.js");
-  if (!ctx.cfg.gateway?.mode) {
-    const lines = [
-      "gateway.mode is unset; gateway start will be blocked.",
-      `Fix: run ${formatCliCommand("openclaw configure")} and set Gateway mode (local/remote).`,
-      `Or set directly: ${formatCliCommand("openclaw config set gateway.mode local")}`,
-    ];
-    if (!fs.existsSync(ctx.configPath)) {
-      lines.push(`Missing config: run ${formatCliCommand("openclaw setup")} first.`);
-    }
-    note(lines.join("\n"), "Gateway");
-  }
-  if (resolveDoctorMode(ctx.cfg) === "local" && hasAmbiguousGatewayAuthModeConfig(ctx.cfg)) {
-    note(
-      [
-        "gateway.auth.token and gateway.auth.password are both configured while gateway.auth.mode is unset.",
-        "Set an explicit mode to avoid ambiguous auth selection and startup/runtime failures.",
-        `Set token mode: ${formatCliCommand("openclaw config set gateway.auth.mode token")}`,
-        `Set password mode: ${formatCliCommand("openclaw config set gateway.auth.mode password")}`,
-      ].join("\n"),
-      "Gateway auth",
-    );
-  }
-}
-
-async function runAuthProfileHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { maybeRepairLegacyFlatAuthProfileStores } =
-    await import("../commands/doctor-auth-flat-profiles.js");
-  const { maybeRepairLegacyOAuthProfileIds } =
-    await import("../commands/doctor-auth-legacy-oauth.js");
-  const { maybeRepairLegacyOAuthSidecarProfiles } =
-    await import("../commands/doctor-auth-oauth-sidecar.js");
-  const { noteAuthProfileHealth, noteLegacyCodexProviderOverride } =
-    await import("../commands/doctor-auth.js");
-  const { buildGatewayConnectionDetails } = await import("../gateway/call.js");
-  const { note } = await import("../terminal/note.js");
-  await maybeRepairLegacyFlatAuthProfileStores({
-    cfg: ctx.cfg,
-    prompter: ctx.prompter,
-  });
-  await maybeRepairLegacyOAuthSidecarProfiles({
-    cfg: ctx.cfg,
-    prompter: ctx.prompter,
-  });
-  ctx.cfg = await maybeRepairLegacyOAuthProfileIds(ctx.cfg, ctx.prompter);
-  await noteAuthProfileHealth({
-    cfg: ctx.cfg,
-    prompter: ctx.prompter,
-    allowKeychainPrompt: ctx.options.nonInteractive !== true && process.stdin.isTTY,
-  });
-  noteLegacyCodexProviderOverride(ctx.cfg);
-  ctx.gatewayDetails = buildGatewayConnectionDetails({ config: ctx.cfg });
-  if (ctx.gatewayDetails.remoteFallbackNote) {
-    note(ctx.gatewayDetails.remoteFallbackNote, "Gateway");
-  }
-}
-
-async function runGatewayAuthHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { resolveSecretInputRef } = await import("../config/types.secrets.js");
-  const { resolveGatewayAuth } = await import("../gateway/auth.js");
-  const { note } = await import("../terminal/note.js");
-  const { randomToken } = await import("../commands/onboard-helpers.js");
-  if (resolveDoctorMode(ctx.cfg) !== "local" || !ctx.sourceConfigValid) {
-    return;
-  }
-  const gatewayTokenRef = resolveSecretInputRef({
-    value: ctx.cfg.gateway?.auth?.token,
-    defaults: ctx.cfg.secrets?.defaults,
-  }).ref;
-  const auth = resolveGatewayAuth({
-    authConfig: ctx.cfg.gateway?.auth,
-    tailscaleMode: ctx.cfg.gateway?.tailscale?.mode ?? "off",
-  });
-  // Modes that don't need a token: password, none, trusted-proxy.
-  // This aligns with hasExplicitGatewayInstallAuthMode() in auth-install-policy.ts.
-  // Previously, only "password" and "token" (with a token present) were excluded,
-  // causing doctor --fix to overwrite trusted-proxy/none configs with token mode.
-  const needsToken =
-    auth.mode !== "password" &&
-    auth.mode !== "none" &&
-    auth.mode !== "trusted-proxy" &&
-    (auth.mode !== "token" || !auth.token);
-  if (!needsToken) {
-    return;
-  }
-  if (gatewayTokenRef) {
-    note(
-      [
-        "Gateway token is managed via SecretRef and is currently unavailable.",
-        "Doctor will not overwrite gateway.auth.token with a plaintext value.",
-        "Resolve/rotate the external secret source, then rerun doctor.",
-      ].join("\n"),
-      "Gateway auth",
-    );
-    return;
-  }
-
-  note(
-    "Gateway auth is off or missing a token. Token auth is now the recommended default (including loopback).",
-    "Gateway auth",
-  );
-  const shouldSetToken =
-    ctx.options.generateGatewayToken === true
-      ? true
-      : ctx.options.nonInteractive === true
-        ? false
-        : await ctx.prompter.confirmAutoFix({
-            message: "Generate and configure a gateway token now?",
-            initialValue: true,
-          });
-  if (!shouldSetToken) {
-    return;
-  }
-  const nextToken = randomToken();
-  ctx.cfg = {
-    ...ctx.cfg,
-    gateway: {
-      ...ctx.cfg.gateway,
-      auth: {
-        ...ctx.cfg.gateway?.auth,
-        mode: "token",
-        token: nextToken,
-      },
-    },
-  };
-  note("Gateway token configured.", "Gateway auth");
-}
-
-async function runCommandOwnerHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { noteCommandOwnerHealth } = await import("../commands/doctor-command-owner.js");
-  noteCommandOwnerHealth(ctx.cfg);
-}
-
-async function runStructuredHealthRepairs(ctx: DoctorHealthFlowContext): Promise<void> {
-  if (!ctx.prompter.shouldRepair) {
-    return;
-  }
-  const { registerCoreHealthChecks } = await import("./doctor-core-checks.js");
-  const { runDoctorHealthRepairs } = await import("./doctor-repair-flow.js");
-  const { resolveAgentWorkspaceDir, resolveDefaultAgentId } =
-    await import("../agents/agent-scope.js");
-  const { note } = await import("../terminal/note.js");
-
-  registerCoreHealthChecks();
-  const workspaceDir = resolveAgentWorkspaceDir(ctx.cfg, resolveDefaultAgentId(ctx.cfg));
-  const result = await runDoctorHealthRepairs({
-    mode: "fix",
-    runtime: ctx.runtime,
-    cfg: ctx.cfg,
-    cwd: workspaceDir,
-    configPath: ctx.configPath,
-  });
-  ctx.cfg = result.config;
-  if (result.changes.length > 0) {
-    note(result.changes.join("\n"), "Doctor changes");
-  }
-  if (result.warnings.length > 0) {
-    note(result.warnings.join("\n"), "Doctor warnings");
-  }
-}
-
-async function runClaudeCliHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { noteClaudeCliHealth } = await import("../commands/doctor-claude-cli.js");
-  noteClaudeCliHealth(ctx.cfg);
+  await runCoreHealthFindingNote(ctx, "core/doctor/gateway-config");
 }
 
 async function runLegacyStateHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { detectLegacyStateMigrations, runLegacyStateMigrations } =
-    await import("../commands/doctor-state-migrations.js");
-  const { note } = await import("../terminal/note.js");
-  const legacyState = await detectLegacyStateMigrations({ cfg: ctx.cfg });
-  if (legacyState.preview.length === 0) {
-    return;
-  }
-  note(legacyState.preview.join("\n"), "Legacy state detected");
-  const migrate =
-    ctx.options.nonInteractive === true
-      ? true
-      : await ctx.prompter.confirm({
-          message: "Migrate legacy state (sessions/agent/WhatsApp auth) now?",
-          initialValue: true,
-        });
-  if (!migrate) {
-    return;
-  }
-  const migrated = await runLegacyStateMigrations({
-    detected: legacyState,
-  });
-  if (migrated.changes.length > 0) {
-    note(migrated.changes.join("\n"), "Doctor changes");
-  }
-  if (migrated.warnings.length > 0) {
-    note(migrated.warnings.join("\n"), "Doctor warnings");
-  }
-}
-
-async function runLegacyPluginManifestHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { maybeRepairLegacyPluginManifestContracts } =
-    await import("../commands/doctor-plugin-manifests.js");
-  await maybeRepairLegacyPluginManifestContracts({
-    config: ctx.cfg,
-    env: process.env,
-    runtime: ctx.runtime,
-    prompter: ctx.prompter,
-  });
-}
-
-async function runPluginRegistryHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { maybeRepairPluginRegistryState } = await import("../commands/doctor-plugin-registry.js");
-  ctx.cfg = await maybeRepairPluginRegistryState({
-    config: ctx.cfg,
-    env: process.env,
-    prompter: ctx.prompter,
-  });
-}
-
-async function runReleaseConfiguredPluginInstallsHealth(
-  ctx: DoctorHealthFlowContext,
-): Promise<void> {
-  if (!ctx.sourceConfigValid) {
-    return;
-  }
-  if (!ctx.prompter.shouldRepair) {
-    return;
-  }
-  const { maybeRunConfiguredPluginInstallReleaseStep } =
-    await import("../commands/doctor/shared/release-configured-plugin-installs.js");
-  const { note } = await import("../terminal/note.js");
-  const { VERSION } = await import("../version.js");
-  const result = await maybeRunConfiguredPluginInstallReleaseStep({
-    cfg: ctx.cfg,
-    env: ctx.env ?? process.env,
-    touchedVersion: ctx.configResult.sourceLastTouchedVersion ?? ctx.cfg.meta?.lastTouchedVersion,
-  });
-  if (result.changes.length > 0) {
-    note(result.changes.join("\n"), "Doctor changes");
-  }
-  if (result.warnings.length > 0) {
-    note(result.warnings.join("\n"), "Doctor warnings");
-  }
-  if (!result.touchedConfig) {
-    return;
-  }
-  const lastTouchedVersion = isLegacyParentWritableUpdateDoctorPass(ctx.env ?? process.env)
-    ? ctx.configResult.sourceLastTouchedVersion?.trim() ||
-      ctx.cfg.meta?.lastTouchedVersion ||
-      VERSION
-    : VERSION;
-  ctx.cfg = {
-    ...ctx.cfg,
-    meta: {
-      ...ctx.cfg.meta,
-      lastTouchedVersion,
-      lastTouchedAt: new Date().toISOString(),
-    },
-  };
-}
-
-async function runStateIntegrityHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { noteStateIntegrity } = await import("../commands/doctor-state-integrity.js");
-  await noteStateIntegrity(ctx.cfg, ctx.prompter, ctx.configPath);
-}
-
-async function runCodexSessionRouteHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { maybeRepairCodexSessionRoutes } =
-    await import("../commands/doctor/shared/codex-route-warnings.js");
-  const { note } = await import("../terminal/note.js");
-  const result = await maybeRepairCodexSessionRoutes({
-    cfg: ctx.cfg,
-    env: ctx.env ?? process.env,
-    shouldRepair: ctx.prompter.shouldRepair,
-  });
-  if (result.changes.length > 0) {
-    note(result.changes.join("\n"), "Doctor changes");
-  }
-  if (result.warnings.length > 0) {
-    note(result.warnings.join("\n"), "Doctor warnings");
-  }
-}
-
-async function runSessionLocksHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { noteSessionLockHealth } = await import("../commands/doctor-session-locks.js");
-  await noteSessionLockHealth({
-    shouldRepair: ctx.prompter.shouldRepair,
-    config: ctx.cfg,
-    env: ctx.env,
-  });
-}
-
-async function runSessionTranscriptsHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { noteSessionTranscriptHealth } = await import("../commands/doctor-session-transcripts.js");
-  await noteSessionTranscriptHealth({ shouldRepair: ctx.prompter.shouldRepair });
-}
-
-async function runSessionSnapshotsHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { noteSessionSnapshotHealth } = await import("../commands/doctor-session-snapshots.js");
-  await noteSessionSnapshotHealth({ cfg: ctx.cfg, env: ctx.env ?? process.env });
-}
-
-async function runConfigAuditScrubHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { maybeScrubConfigAuditLog } = await import("../commands/doctor-config-audit-scrub.js");
-  await maybeScrubConfigAuditLog({ shouldRepair: ctx.prompter.shouldRepair });
-}
-
-async function runLegacyCronHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { maybeRepairLegacyCronStore, noteLegacyWhatsAppCrontabHealthCheck } =
-    await import("../commands/doctor-cron.js");
-  await noteLegacyWhatsAppCrontabHealthCheck();
-  await maybeRepairLegacyCronStore({
-    cfg: ctx.cfg,
-    options: ctx.options,
-    prompter: ctx.prompter,
-  });
-}
-
-async function runSandboxHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { maybeRepairSandboxImages, maybeRepairSandboxRegistryFiles, noteSandboxScopeWarnings } =
-    await import("../commands/doctor-sandbox.js");
-  await maybeRepairSandboxRegistryFiles(ctx.prompter);
-  ctx.cfg = await maybeRepairSandboxImages(ctx.cfg, ctx.runtime, ctx.prompter);
-  noteSandboxScopeWarnings(ctx.cfg);
-}
-
-async function runGatewayServicesHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { maybeRepairGatewayServiceConfig, maybeScanExtraGatewayServices } =
-    await import("../commands/doctor-gateway-services.js");
-  const {
-    noteMacLaunchAgentOverrides,
-    noteMacLaunchctlGatewayEnvOverrides,
-    noteMacStaleOpenClawUpdateLaunchdJobs,
-  } = await import("../commands/doctor-platform-notes.js");
-  await maybeScanExtraGatewayServices(ctx.options, ctx.runtime, ctx.prompter);
-  await maybeRepairGatewayServiceConfig(
-    ctx.cfg,
-    resolveDoctorMode(ctx.cfg),
-    ctx.runtime,
-    ctx.prompter,
-  );
-  await noteMacLaunchAgentOverrides();
-  await noteMacStaleOpenClawUpdateLaunchdJobs();
-  await noteMacLaunchctlGatewayEnvOverrides(ctx.cfg);
-}
-
-async function runStartupChannelMaintenanceHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { maybeRunDoctorStartupChannelMaintenance } =
-    await import("./doctor-startup-channel-maintenance.js");
-  await maybeRunDoctorStartupChannelMaintenance({
-    cfg: ctx.cfg,
-    env: process.env,
-    runtime: ctx.runtime,
-    shouldRepair: ctx.prompter.shouldRepair,
-  });
-}
-
-async function runSecurityHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { noteSecurityWarnings } = await import("../commands/doctor-security.js");
-  await noteSecurityWarnings(ctx.cfg);
-}
-
-async function runBrowserHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { noteChromeMcpBrowserReadiness } = await import("../commands/doctor-browser.js");
-  await noteChromeMcpBrowserReadiness(ctx.cfg);
-}
-
-async function runOpenAIOAuthTlsHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { noteOpenAIOAuthTlsPrerequisites } = await import("../commands/oauth-tls-preflight.js");
-  await noteOpenAIOAuthTlsPrerequisites({
-    cfg: ctx.cfg,
-    deep: ctx.options.deep === true,
-  });
-}
-
-async function runHooksModelHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  if (!ctx.cfg.hooks?.gmail?.model?.trim()) {
-    return;
-  }
-  const { DEFAULT_MODEL, DEFAULT_PROVIDER } = await import("../agents/defaults.js");
-  const { loadModelCatalog } = await import("../agents/model-catalog.js");
-  const { getModelRefStatus, resolveConfiguredModelRef, resolveHooksGmailModel } =
-    await import("../agents/model-selection.js");
-  const { note } = await import("../terminal/note.js");
-  const hooksModelRef = resolveHooksGmailModel({
-    cfg: ctx.cfg,
-    defaultProvider: DEFAULT_PROVIDER,
-  });
-  if (!hooksModelRef) {
-    note(`- hooks.gmail.model "${ctx.cfg.hooks.gmail.model}" could not be resolved`, "Hooks");
-    return;
-  }
-  const { provider: defaultProvider, model: defaultModel } = resolveConfiguredModelRef({
-    cfg: ctx.cfg,
-    defaultProvider: DEFAULT_PROVIDER,
-    defaultModel: DEFAULT_MODEL,
-  });
-  const catalog = await loadModelCatalog({ config: ctx.cfg });
-  const status = getModelRefStatus({
-    cfg: ctx.cfg,
-    catalog,
-    ref: hooksModelRef,
-    defaultProvider,
-    defaultModel,
-  });
-  const warnings: string[] = [];
-  if (!status.allowed) {
-    warnings.push(
-      `- hooks.gmail.model "${status.key}" not in agents.defaults.models allowlist (will use primary instead)`,
-    );
-  }
-  if (!status.inCatalog) {
-    warnings.push(
-      `- hooks.gmail.model "${status.key}" not in the model catalog (may fail at runtime)`,
-    );
-  }
-  if (warnings.length > 0) {
-    note(warnings.join("\n"), "Hooks");
-  }
-}
-
-async function runSystemdLingerHealth(ctx: DoctorHealthFlowContext): Promise<void> {
+  // Settle retired-plugin state cleanup (may replace ctx.cfg) before the
+  // legacy-state detect/migrate pair reads the config.
+  await runCoreContributionHealth(ctx, [
+    "core/doctor/removed-workspaces-state",
+    "core/doctor/session-archive-read-cache",
+  ]);
+  const doctorOnlyStateMigrations = ctx.options.repair === true || ctx.options.yes === true;
   if (
-    ctx.options.nonInteractive === true ||
-    process.platform !== "linux" ||
-    resolveDoctorMode(ctx.cfg) !== "local"
+    !doctorOnlyStateMigrations ||
+    !isDeepStrictEqual(ctx.configResult.preflightLegacyStateConfig, ctx.cfg)
   ) {
+    const { detectLegacyStateMigrations, runLegacyStateMigrations } =
+      await import("../infra/state-migrations.doctor.js");
+    const { prepareLegacySessionSurfaces } = await import("../plugins/legacy-session-surfaces.js");
+    const legacySessionSurfaces = await prepareLegacySessionSurfaces({ config: ctx.cfg });
+    const legacyState = await detectLegacyStateMigrations({
+      cfg: ctx.cfg,
+      ...(doctorOnlyStateMigrations ? { doctorOnlyStateMigrations: true } : {}),
+      legacySessionSurfaces,
+    });
+    const prior = ctx.configResult.stateMigrationStepReceipts?.find(
+      (receipt) => receipt.id === "migration-detection",
+    );
+    noteDoctorRepairResult({
+      changes: [],
+      warnings: legacyState.warnings.filter((warning) => !prior?.warnings.includes(warning)),
+      notices: legacyState.notices.filter((notice) => !prior?.notices?.includes(notice)),
+    });
+    if (legacyState.preview.length > 0) {
+      note(legacyState.preview.join("\n"), "Legacy state detected");
+      if (
+        ctx.options.nonInteractive === true ||
+        (await ctx.prompter.confirm({
+          message: "Migrate detected legacy state now?",
+          initialValue: true,
+        }))
+      ) {
+        const migrated = await runLegacyStateMigrations({
+          detected: legacyState,
+          integrityCheck: ctx.options.fullIntegrityCheck ? "full" : "quick",
+          config: ctx.cfg,
+          legacySessionSurfaces,
+        });
+        recordDoctorHealthWarnings(
+          ctx,
+          [],
+          migrated.stepReceipts.flatMap((receipt) =>
+            receipt.outcome === "warning" || receipt.outcome === "deferred" ? receipt.warnings : [],
+          ),
+        );
+        noteDoctorRepairResult(migrated);
+      }
+    }
+  }
+  if (!doctorOnlyStateMigrations) {
     return;
   }
-  const { resolveGatewayService } = await import("../daemon/service.js");
-  const { ensureSystemdUserLingerInteractive } = await import("../commands/systemd-linger.js");
-  const { note } = await import("../terminal/note.js");
-  const service = resolveGatewayService();
-  let loaded = false;
+  const { repairObsoleteGeneratedExecApprovals } =
+    await import("../infra/exec-approvals-generated-migration.js");
+  const { ExecApprovalsMigrationRequiredError } =
+    await import("../infra/exec-approvals-migration-gate.js");
+  let removedExecApprovals: number;
   try {
-    loaded = await service.isLoaded({ env: process.env });
-  } catch {
-    loaded = false;
+    // The legacy-state owner must import retired JSON before this gated SQLite update.
+    removedExecApprovals = repairObsoleteGeneratedExecApprovals();
+  } catch (error) {
+    if (error instanceof ExecApprovalsMigrationRequiredError) {
+      return;
+    }
+    throw error;
   }
-  if (!loaded) {
-    return;
+  if (removedExecApprovals > 0) {
+    note(
+      `Exec approvals updated: removed ${removedExecApprovals} older generated ${removedExecApprovals === 1 ? "approval" : "approvals"} that were not tied to a working directory. Manual allowlist rules were not changed. Rerun affected workflows and choose "Always allow here" when prompted.`,
+      "Doctor changes",
+    );
   }
-  await ensureSystemdUserLingerInteractive({
-    runtime: ctx.runtime,
-    prompter: {
-      confirm: async (p) => ctx.prompter.confirm(p),
-      note,
-    },
-    reason:
-      "Gateway runs as a systemd user service. Without lingering, systemd stops the user session on logout/idle and kills the Gateway.",
-    requireConfirm: true,
-  });
-}
-
-async function runWorkspaceStatusHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { noteWorkspaceStatus } = await import("../commands/doctor-workspace-status.js");
-  noteWorkspaceStatus(ctx.cfg);
-}
-
-async function runSkillsHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { maybeRepairSkillReadiness } = await import("../commands/doctor-skills.js");
-  ctx.cfg = await maybeRepairSkillReadiness({
-    cfg: ctx.cfg,
-    prompter: ctx.prompter,
-  });
-}
-
-async function runBootstrapSizeHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { noteBootstrapFileSize } = await import("../commands/doctor-bootstrap-size.js");
-  await noteBootstrapFileSize(ctx.cfg);
 }
 
 async function runShellCompletionHealth(ctx: DoctorHealthFlowContext): Promise<void> {
   const { doctorShellCompletion } = await import("../commands/doctor-completion.js");
-  await doctorShellCompletion(ctx.runtime, ctx.prompter, {
+  await doctorShellCompletion(ctx.prompter, {
     nonInteractive: ctx.options.nonInteractive,
   });
 }
 
 async function runGatewayHealthChecks(ctx: DoctorHealthFlowContext): Promise<void> {
+  const skipReason = ctx.gatewayMaintenanceActive
+    ? "Gateway health will be checked after Doctor repair."
+    : (await hasActiveGatewayExecCredential(ctx)) && ctx.options.allowExec !== true
+      ? "Gateway health checks skipped because gateway credentials use an exec SecretRef. Run `openclaw doctor --allow-exec` to verify Gateway health with exec SecretRefs."
+      : undefined;
+  if (skipReason) {
+    note(skipReason, "Gateway");
+    ctx.gatewayHealthSkipped = true;
+    ctx.gatewayMemoryProbe = { checked: false, ready: false, skipped: true };
+    return;
+  }
   const { checkGatewayHealth, probeGatewayMemoryStatus } =
     await import("../commands/doctor-gateway-health.js");
-  const { healthOk, status } = await checkGatewayHealth({
+  const { healthOk, authenticated, status } = await checkGatewayHealth({
     runtime: ctx.runtime,
     cfg: ctx.cfg,
-    timeoutMs: ctx.options.nonInteractive === true ? 3000 : 10_000,
+    onFinding: (finding) => reportDoctorHealthFinding(ctx, finding),
   });
+  ctx.gatewayHealthSkipped = false;
   ctx.healthOk = healthOk;
   ctx.gatewayStatus = status;
-  ctx.gatewayMemoryProbe = healthOk
+  ctx.gatewayMemoryProbe = authenticated
     ? await probeGatewayMemoryStatus({
         cfg: ctx.cfg,
-        timeoutMs: ctx.options.nonInteractive === true ? 3000 : 10_000,
       })
-    : { checked: false, ready: false, skipped: false };
+    : { checked: false, ready: false, skipped: healthOk };
 }
 
-async function runWhatsappResponsivenessHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { noteWhatsappResponsivenessHealth } =
-    await import("../commands/doctor-whatsapp-responsiveness.js");
-  await noteWhatsappResponsivenessHealth({
-    cfg: ctx.cfg,
-    status: ctx.gatewayStatus,
-    shouldRepair: ctx.prompter.shouldRepair,
-  });
-}
-
-async function runMemorySearchHealthContribution(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { maybeRepairMemoryRecallHealth, noteMemoryRecallHealth, noteMemorySearchHealth } =
-    await import("../commands/doctor-memory-search.js");
-  if (ctx.prompter.shouldRepair) {
-    await maybeRepairMemoryRecallHealth({
-      cfg: ctx.cfg,
-      prompter: ctx.prompter,
-    });
-  }
-  await noteMemorySearchHealth(ctx.cfg, {
-    gatewayMemoryProbe: ctx.gatewayMemoryProbe ?? { checked: false, ready: false, skipped: false },
-  });
-  if (ctx.options.deep === true) {
-    await noteMemoryRecallHealth(ctx.cfg);
-  }
-}
-
-async function runDevicePairingHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { noteDevicePairingHealth } = await import("../commands/doctor-device-pairing.js");
-  await noteDevicePairingHealth({
-    cfg: ctx.cfg,
-    healthOk: ctx.healthOk ?? false,
-  });
-}
-
-async function runGatewayDaemonHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { maybeRepairGatewayDaemon } = await import("../commands/doctor-gateway-daemon-flow.js");
-  await maybeRepairGatewayDaemon({
-    cfg: ctx.cfg,
-    runtime: ctx.runtime,
-    prompter: ctx.prompter,
-    options: ctx.options,
-    gatewayDetailsMessage: ctx.gatewayDetails?.message ?? "",
-    healthOk: ctx.healthOk ?? false,
-  });
-}
-
-async function runWriteConfigHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { formatCliCommand } = await import("../cli/command-format.js");
-  const { applyWizardMetadata } = await import("../commands/onboard-helpers.js");
-  const { replaceConfigFile } = await import("../config/config.js");
-  const { logConfigUpdated } = await import("../config/logging.js");
-  const { shortenHomePath } = await import("../utils.js");
-  const shouldWriteConfig =
-    ctx.configResult.shouldWriteConfig ||
-    JSON.stringify(ctx.cfg) !== JSON.stringify(ctx.cfgForPersistence);
-  if (shouldWriteConfig) {
-    const updateDoctorRun = isUpdateDoctorRun(ctx.env ?? process.env);
-    ctx.cfg = applyWizardMetadata(ctx.cfg, {
-      command: "doctor",
-      mode: resolveDoctorMode(ctx.cfg),
-    });
-    if (shouldSkipLegacyUpdateDoctorConfigWrite({ env: ctx.env ?? process.env })) {
-      ctx.runtime.log("Skipping doctor config write during legacy update handoff.");
-      return;
-    }
-    const legacyParentVersionOverride = isLegacyParentWritableUpdateDoctorPass(
-      ctx.env ?? process.env,
-    )
-      ? ctx.configResult.sourceLastTouchedVersion?.trim() || ctx.cfg.meta?.lastTouchedVersion
-      : undefined;
-    await replaceConfigFile({
-      nextConfig: ctx.cfg,
-      afterWrite: { mode: "auto" },
-      writeOptions: {
-        allowConfigSizeDrop: ctx.configResult.shouldWriteConfig === true || updateDoctorRun,
-        skipPluginValidation:
-          ctx.configResult.skipPluginValidationOnWrite === true || updateDoctorRun,
-        preservedLegacyRootKeys: ctx.configResult.preservedLegacyRootKeys,
-        ...(legacyParentVersionOverride
-          ? { lastTouchedVersionOverride: legacyParentVersionOverride }
-          : {}),
-      },
-    });
-    logConfigUpdated(ctx.runtime);
-    const preUpdateSnapshotPath = `${ctx.configPath}.pre-update`;
-    if (updateDoctorRun && fs.existsSync(preUpdateSnapshotPath)) {
-      ctx.runtime.log(
-        `Update changed config; pre-update backup: ${shortenHomePath(preUpdateSnapshotPath)}`,
-      );
-    }
-    const backupPath = `${ctx.configPath}.bak`;
-    if (fs.existsSync(backupPath)) {
-      ctx.runtime.log(`Backup: ${shortenHomePath(backupPath)}`);
-    }
-    return;
-  }
-  if (!ctx.prompter.shouldRepair) {
-    ctx.runtime.log(`Run "${formatCliCommand("openclaw doctor --fix")}" to apply changes.`);
-  }
-}
-
-async function runWorkspaceSuggestionsHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  if (ctx.options.workspaceSuggestions === false) {
-    return;
-  }
-  const { resolveAgentWorkspaceDir, resolveDefaultAgentId } =
-    await import("../agents/agent-scope.js");
-  const { noteWorkspaceBackupTip } = await import("../commands/doctor-state-integrity.js");
-  const { MEMORY_SYSTEM_PROMPT, shouldSuggestMemorySystem } =
-    await import("../commands/doctor-workspace.js");
-  const { note } = await import("../terminal/note.js");
-  const workspaceDir = resolveAgentWorkspaceDir(ctx.cfg, resolveDefaultAgentId(ctx.cfg));
-  noteWorkspaceBackupTip(workspaceDir);
-  if (await shouldSuggestMemorySystem(workspaceDir)) {
-    note(MEMORY_SYSTEM_PROMPT, "Workspace");
-  }
-}
-
-async function runFinalConfigValidationHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { readConfigFileSnapshot } = await import("../config/config.js");
-  const finalSnapshot = await readConfigFileSnapshot({
-    skipPluginValidation: isUpdateDoctorRun(ctx.env ?? process.env),
-    preservedLegacyRootKeys: ctx.configResult.preservedLegacyRootKeys,
-  });
-  if (finalSnapshot.exists && !finalSnapshot.valid) {
-    ctx.runtime.error("Invalid config:");
-    for (const issue of finalSnapshot.issues) {
-      const path = issue.path || "<root>";
-      ctx.runtime.error(`- ${path}: ${issue.message}`);
-    }
-  }
-}
-
-export function resolveDoctorHealthContributions(): DoctorHealthContribution[] {
+function resolveDoctorHealthContributions(): DoctorHealthContribution[] {
   return [
-    createDoctorHealthContribution({
-      id: "doctor:gateway-config",
-      label: "Gateway config",
-      run: runGatewayConfigHealth,
+    ...resolveInitialDoctorHealthContributions({
+      runStructuredHealthRepairs: (ctx) =>
+        runStructuredHealthRepairs(ctx, resolveDoctorContributionHealthChecks),
+      runGatewayConfigHealth,
+      runAuthProfileMigration,
+      runAuthProfileHealth,
+      runLegacyStateHealth,
     }),
-    createDoctorHealthContribution({
-      id: "doctor:auth-profiles",
-      label: "Auth profiles",
-      run: runAuthProfileHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:claude-cli",
-      label: "Claude CLI",
-      run: runClaudeCliHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:gateway-auth",
-      label: "Gateway auth",
-      run: runGatewayAuthHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:command-owner",
-      label: "Command owner",
-      run: runCommandOwnerHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:structured-health-repairs",
-      label: "Structured health repairs",
-      run: runStructuredHealthRepairs,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:legacy-state",
-      label: "Legacy state",
-      run: runLegacyStateHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:legacy-plugin-manifests",
-      label: "Legacy plugin manifests",
-      run: runLegacyPluginManifestHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:release-configured-plugin-installs",
-      label: "Configured plugin repair",
-      run: runReleaseConfiguredPluginInstallsHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:plugin-registry",
-      label: "Plugin registry",
-      run: runPluginRegistryHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:state-integrity",
-      label: "State integrity",
-      run: runStateIntegrityHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:codex-session-routes",
-      label: "Codex session routes",
-      run: runCodexSessionRouteHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:session-locks",
-      label: "Session locks",
-      run: runSessionLocksHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:session-transcripts",
-      label: "Session transcripts",
-      run: runSessionTranscriptsHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:session-snapshots",
-      label: "Session snapshots",
-      run: runSessionSnapshotsHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:config-audit-scrub",
-      label: "Config audit",
-      run: runConfigAuditScrubHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:legacy-cron",
-      label: "Legacy cron",
-      run: runLegacyCronHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:sandbox",
-      label: "Sandbox",
-      run: runSandboxHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:gateway-services",
-      label: "Gateway services",
-      run: runGatewayServicesHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:startup-channel-maintenance",
-      label: "Startup channel maintenance",
-      run: runStartupChannelMaintenanceHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:security",
-      label: "Security",
-      run: runSecurityHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:browser",
-      label: "Browser",
-      run: runBrowserHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:oauth-tls",
-      label: "OAuth TLS",
-      run: runOpenAIOAuthTlsHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:hooks-model",
-      label: "Hooks model",
-      run: runHooksModelHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:systemd-linger",
-      label: "systemd linger",
-      run: runSystemdLingerHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:workspace-status",
-      label: "Workspace status",
-      run: runWorkspaceStatusHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:skills",
-      label: "Skills",
-      run: runSkillsHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:bootstrap-size",
-      label: "Bootstrap size",
-      run: runBootstrapSizeHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:shell-completion",
-      label: "Shell completion",
-      run: runShellCompletionHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:gateway-health",
-      label: "Gateway health",
-      run: runGatewayHealthChecks,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:whatsapp-responsiveness",
-      label: "WhatsApp responsiveness",
-      run: runWhatsappResponsivenessHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:memory-search",
-      label: "Memory search",
-      run: runMemorySearchHealthContribution,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:device-pairing",
-      label: "Device pairing",
-      run: runDevicePairingHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:gateway-daemon",
-      label: "Gateway daemon",
-      run: runGatewayDaemonHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:write-config",
-      label: "Write config",
-      run: runWriteConfigHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:workspace-suggestions",
-      label: "Workspace suggestions",
-      run: runWorkspaceSuggestionsHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:final-config-validation",
-      label: "Final config validation",
-      run: runFinalConfigValidationHealth,
+    ...resolveFinalDoctorHealthContributions({
+      runShellCompletionHealth,
+      runGatewayHealthChecks,
     }),
   ];
 }
 
-export async function runDoctorHealthContributions(ctx: DoctorHealthFlowContext): Promise<void> {
-  for (const contribution of resolveDoctorHealthContributions()) {
-    await contribution.run(ctx);
+async function loadCoreHealthChecksById(): Promise<ReadonlyMap<string, DoctorHealthCheck>> {
+  const { createCoreHealthChecks } = await import("./doctor-core-checks.js");
+  return new Map(createCoreHealthChecks().map((check) => [check.id, check]));
+}
+
+function resolveContributionHealthChecks(
+  contribution: DoctorHealthContribution,
+  checksById: ReadonlyMap<string, DoctorHealthCheck>,
+): DoctorHealthCheck[] {
+  if (contribution.healthChecks.length > 0) {
+    return contribution.healthChecks.map((check) => ({
+      ...normalizeHealthCheck(check),
+      updateWork: contribution.updateWork,
+    }));
   }
+  return contribution.healthCheckIds.map((id) => {
+    const check = checksById.get(id);
+    if (check === undefined) {
+      throw new Error(
+        `doctor contribution ${contribution.id} references unknown core health check ${id}`,
+      );
+    }
+    return { ...check, updateWork: contribution.updateWork };
+  });
+}
+
+export async function resolveDoctorContributionHealthChecks(): Promise<
+  readonly DoctorHealthCheck[]
+> {
+  const checksById = await loadCoreHealthChecksById();
+  return resolveDoctorHealthContributions().flatMap((contribution) =>
+    resolveContributionHealthChecks(contribution, checksById),
+  );
+}
+
+/**
+ * Optional inspections whose every finding `doctor --lint` reproduces, so an
+ * updater can run them after the restarted Gateway is ready. Repairs, readiness
+ * checks and inspections without a lint check stay in the stopped window.
+ */
+async function selectPostActivationInspections(
+  contributions: readonly DoctorHealthContribution[],
+): Promise<{ contribution: DoctorHealthContribution; checks: DoctorHealthCheck[] }[]> {
+  const checksById = await loadCoreHealthChecksById();
+  return contributions.flatMap((contribution) => {
+    if (
+      contribution.required ||
+      contribution.updateWork?.kind !== "inspection" ||
+      contribution.updateWork.repairs
+    ) {
+      return [];
+    }
+    // These runners also report diagnostics their lint checks do not preserve:
+    // snapshot scan errors and the identities of errored workspace plugins.
+    if (
+      contribution.id === "doctor:session-snapshots" ||
+      contribution.id === "doctor:workspace-status"
+    ) {
+      return [];
+    }
+    const checks = resolveContributionHealthChecks(contribution, checksById);
+    return checks.length > 0 &&
+      checks.every((check) => check.updateReadiness === undefined && check.repair === undefined)
+      ? [{ contribution, checks }]
+      : [];
+  });
+}
+
+async function runDoctorHealthContributionList(
+  ctx: DoctorHealthFlowContext,
+  contributions: readonly DoctorHealthContribution[],
+  afterRestart = false,
+): Promise<void> {
+  const signal = resolveCommandProcessSignal(getAsyncWorkSignal());
+  const retirementOnly = ctx.retirementOnly === true;
+  signal?.throwIfAborted();
+  const runWithPluginMetadataSnapshot = ctx.runWithPluginMetadataSnapshot;
+  throwIfDoctorStateMigrationRefused(ctx.configResult.stateMigrationStepReceipts);
+  const env = ctx.env ?? process.env;
+  ctx.updateBudget ??= await resolveDoctorUpdateBudget({
+    cfg: ctx.cfg,
+    env,
+    preparedAgentCount: ctx.preparedAgentCount,
+  });
+  const updateDoctorRun = isUpdateDoctorRun(env);
+  const rehearsalRoot = resolveUpdateRehearsalRoot(env);
+  const rehearsalInspections = new Set(
+    rehearsalRoot
+      ? contributions.filter(
+          (entry) =>
+            !entry.required && entry.updateWork?.kind === "inspection" && !entry.updateWork.repairs,
+        )
+      : [],
+  );
+  // Without an owned receipt, the marker cannot defer any inspections.
+  let deferredCheckIds = shouldDeferPostActivationInspections(env)
+    ? recordUpdateDoctorDeferredInspectionChecks([])
+    : undefined;
+  const postActivationInspections = new Map(
+    deferredCheckIds
+      ? (await selectPostActivationInspections(contributions)).map(
+          ({ contribution, checks }) => [contribution, checks.map((check) => check.id)] as const,
+        )
+      : [],
+  );
+  const deferred = updateDoctorRun
+    ? contributions.filter((contribution) => contribution.updateWork?.kind === "standalone")
+    : [];
+  if (deferred.length > 0) {
+    note(
+      `Omitted during update: ${deferred.map((contribution) => contribution.label).join(", ")}.\nRun \`openclaw doctor\` after the update to inspect these diagnostics.`,
+      "Update Doctor scope",
+    );
+  }
+  const ordered = ctx.updateBudget
+    ? [
+        ...contributions.filter(
+          (entry) =>
+            entry.updateWork === undefined ||
+            entry.updateWork.kind === "startup" ||
+            entry.updateWork.kind === "standalone",
+        ),
+        ...contributions.filter((entry) => entry.updateWork?.kind === "inspection"),
+        ...contributions.filter((entry) => entry.updateWork?.kind === "finalize"),
+      ]
+    : contributions;
+  const collectAhead =
+    afterRestart && !ctx.updateBudget && !updateDoctorRun && !isDoctorRepairRefused(ctx);
+  const preparedReports = new Map<DoctorHealthContribution, () => void | Promise<void>>();
+  const runWithProgress = (contribution: DoctorHealthContribution, run: () => Promise<void>) => {
+    const runInScope = () => {
+      if (!runWithPluginMetadataSnapshot) {
+        return run();
+      }
+      const workspaceDir = resolveDoctorWorkspaceDir(ctx.cfg, ctx.env);
+      return runWithPluginMetadataSnapshot({ config: ctx.cfg, workspaceDir }, run);
+    };
+    return withDoctorProgress(
+      contribution.label,
+      () => measureDoctorContribution(ctx, contribution, runInScope),
+      ctx.options.json !== true,
+    );
+  };
+  // A physical scan owns its worker. Use its wait for one serial lane of independent
+  // reports, and settle both lanes before continuing with the ordered interactive flow.
+  const collectDuringScan = async (
+    scan: Promise<void>,
+    remaining: readonly DoctorHealthContribution[],
+    scanId: string,
+  ) => {
+    let scanning = true;
+    const settled = Promise.allSettled([scan]).then(([result]) => {
+      scanning = false;
+      return result;
+    });
+    for (const contribution of remaining) {
+      if (!scanning || signal?.aborted) {
+        break;
+      }
+      const background = contribution.backgroundReport;
+      if (background?.during !== scanId) {
+        continue;
+      }
+      try {
+        await runWithProgress(contribution, async () => {
+          signal?.throwIfAborted();
+          preparedReports.set(contribution, await background.prepare(ctx));
+        });
+      } catch (error) {
+        // Keep optional warnings and fatal errors at the contribution's own position.
+        preparedReports.set(contribution, () => {
+          throw error;
+        });
+        if (
+          error instanceof DoctorStateMigrationRefusalError ||
+          error instanceof ConfigWritePostCommitError
+        ) {
+          break;
+        }
+      }
+    }
+    const result = await settled;
+    if (result.status === "rejected") {
+      throw result.reason;
+    }
+  };
+  try {
+    for (const [index, contribution] of ordered.entries()) {
+      signal?.throwIfAborted();
+      if (!afterRestart && contribution.placement && ctx.afterRestartContributions) {
+        ctx.afterRestartContributions.push(contribution);
+        continue;
+      }
+      const inspectionIds = postActivationInspections.get(contribution);
+      if (inspectionIds) {
+        deferredCheckIds = recordUpdateDoctorDeferredInspectionChecks(inspectionIds);
+        continue;
+      }
+      // Skip before opening a plugin snapshot; these diagnostics cannot establish
+      // required migration readiness and have their own standalone invocation.
+      if (
+        rehearsalInspections.has(contribution) ||
+        (updateDoctorRun && contribution.updateWork?.kind === "standalone")
+      ) {
+        continue;
+      }
+      if (
+        contribution.updateWork?.kind === "inspection" &&
+        !admitDoctorUpdateInspection(
+          ctx.updateBudget,
+          contribution.updateWork.scope,
+          (contribution.healthCheckIds.length
+            ? contribution.healthCheckIds
+            : [`core/doctor/${contribution.id.replace(/^doctor:/, "")}`]
+          ).map((id) => ({ id, label: contribution.label })),
+        )
+      ) {
+        continue;
+      }
+      try {
+        const report = preparedReports.get(contribution);
+        const run = async () => {
+          signal?.throwIfAborted();
+          try {
+            if (report) {
+              await report();
+            } else {
+              await contribution.run(ctx);
+            }
+          } finally {
+            // Deferred session writers settle here. An optional diagnostic cannot
+            // turn their recorded refusal into permission for later repairs.
+            throwIfDoctorStateMigrationRefused(ctx.configResult.stateMigrationStepReceipts);
+          }
+          if (ctx.configWriteRefusal && !afterRestart) {
+            await reportDeferredLegacyState(ctx);
+          }
+        };
+        // A prepared report has already announced and timed its collection.
+        const work = report ? run() : runWithProgress(contribution, run);
+        if (
+          collectAhead &&
+          !report &&
+          ordered.some((entry) => entry.backgroundReport?.during === contribution.id)
+        ) {
+          await collectDuringScan(work, ordered.slice(index + 1), contribution.id);
+        } else {
+          await work;
+        }
+        signal?.throwIfAborted();
+        if (retirementOnly && (ctx.healthFindings?.length || ctx.updateWarnings?.length)) {
+          ctx.retirementOnly = false;
+        }
+        if (ctx.configWriteRefusal && !afterRestart) {
+          // Later repairs consume the candidate. Stop before they persist state
+          // derived from config that the writer deliberately left non-durable.
+          return;
+        }
+        if (retirementOnly && !ctx.retirementOnly) {
+          ctx.runtime.error(`Retirement-only Doctor widened: ${contribution.id}`);
+          return;
+        }
+      } catch (error) {
+        // Cancellation ends the command, including when an optional check reports a warning.
+        signal?.throwIfAborted();
+        if (
+          contribution.required ||
+          error instanceof DoctorStateMigrationRefusalError ||
+          error instanceof ConfigWritePostCommitError
+        ) {
+          throw error;
+        }
+        const message = `${contribution.id} run failed: ${scrubDoctorErrorMessage(error)}`;
+        renderStructuredHealthFindings(ctx, [
+          {
+            checkId: contribution.id,
+            severity: "warning",
+            category: "fix-now",
+            message: `Doctor could not complete ${contribution.label}: ${scrubDoctorErrorMessage(error)}`,
+            fixHint:
+              "Resolve the reported inspection failure, then rerun openclaw doctor. This check could not establish its health.",
+          },
+        ]);
+        recordDoctorHealthWarnings(ctx, [], [message]);
+        if (retirementOnly) {
+          ctx.retirementOnly = false;
+          ctx.runtime.error(`Retirement-only Doctor widened: ${contribution.id}.failed`);
+          return;
+        }
+      }
+    }
+  } finally {
+    if (rehearsalInspections.size > 0) {
+      // Scope notices must not displace actionable warnings from the bounded result.
+      ctx.runtime.log(
+        `Deferred advisory inspections during copied-state rehearsal: ${[...rehearsalInspections].map((entry) => entry.id).join(", ")}. The live post-swap Doctor retains these checks.`,
+      );
+    }
+    if (deferredCheckIds?.length) {
+      ctx.runtime.log(
+        `Deferred advisory inspections until the restarted Gateway is ready: ${deferredCheckIds.join(", ")}. The updater runs their \`openclaw doctor --lint\` checks after restart.`,
+      );
+    }
+    const findings = [...(ctx.updateBudget?.deferred.values() ?? [])];
+    // Preserve the deferred set before the existing bounded advisory digest.
+    recordDoctorHealthWarnings(ctx, findings, [], { prepend: true });
+    for (const finding of findings) {
+      ctx.runtime.log(`[warning] ${finding.checkId} [${finding.errorCode}]: ${finding.message}`);
+    }
+    if (findings.length > 0) {
+      ctx.runtime.log(
+        "Run `openclaw doctor --fix` after activation to complete deferred checks and repairs.",
+      );
+    }
+  }
+}
+
+/**
+ * Runs the after-restart contributions the stopped pass reached. A refused pass would have
+ * reached them before its refusal, so they run as they did there, without refusal handling.
+ */
+export async function runDoctorAfterRestartContributions(
+  ctx: DoctorHealthFlowContext,
+): Promise<void> {
+  const deferred = ctx.afterRestartContributions ?? [];
+  ctx.afterRestartContributions = undefined;
+  if (deferred.length > 0) {
+    await runDoctorHealthContributionList(ctx, deferred, true);
+  }
+}
+
+export async function runDoctorHealthContributions(ctx: DoctorHealthFlowContext): Promise<void> {
+  const contributions = resolveDoctorHealthContributions();
+  if (ctx.retirementOnly) {
+    const blockers = [
+      ...(ctx.configResult.retirementOnly !== true
+        ? (ctx.configResult.retirementOnlyBlockers ?? ["preparation"]).map(
+            (reason) => `config.${reason}`,
+          )
+        : []),
+      Boolean(ctx.agentDatabaseRefusals?.length) && "agent-admission",
+      Boolean(ctx.healthFindings?.length) && "startup-findings",
+      Boolean(ctx.updateWarnings?.length) && "startup-warnings",
+    ].filter((blocker): blocker is string => Boolean(blocker));
+    if (blockers.length > 0) {
+      ctx.retirementOnly = false;
+      for (const blocker of blockers) {
+        ctx.runtime.error(`Retirement-only Doctor widened: ${blocker}`);
+      }
+    }
+  }
+  if (ctx.retirementOnly) {
+    const retained = new Set([
+      "doctor:write-config-migrations",
+      "doctor:auth-profile-migration",
+      "doctor:session-transcripts",
+      "doctor:codex-session-routes",
+      "doctor:write-config",
+      "doctor:final-config-validation",
+    ]);
+    // The last Doctor receipt replaces earlier selectors in shipped updaters.
+    // Keep deferrals in the narrow pass without running the inspections here.
+    if (shouldDeferPostActivationInspections(ctx.env ?? process.env)) {
+      for (const { contribution } of await selectPostActivationInspections(contributions)) {
+        retained.add(contribution.id);
+      }
+    }
+    await runDoctorHealthContributionList(
+      ctx,
+      contributions.filter((entry) => retained.has(entry.id)),
+    );
+    if (ctx.retirementOnly || ctx.configWriteRefusal) {
+      return;
+    }
+    // Late discovery reuses the same admitted context and committed-write receipts.
+  }
+  await runDoctorHealthContributionList(ctx, contributions);
+}
+
+if (process.env.VITEST || process.env.NODE_ENV === "test") {
+  (globalThis as Record<PropertyKey, unknown>)[
+    Symbol.for("openclaw.doctorHealthContributionsTestApi")
+  ] = {
+    resolveDoctorHealthContributions,
+    runDoctorHealthContributionList,
+  };
 }

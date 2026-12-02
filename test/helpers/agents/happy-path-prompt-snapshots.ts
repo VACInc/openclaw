@@ -1,61 +1,59 @@
-import fs from "node:fs";
+// Happy path prompt snapshot helper reads expected prompt snapshot files.
 import path from "node:path";
-import type { Api, Model } from "@earendil-works/pi-ai";
-import { resolveHeartbeatPromptForResponseTool } from "../../../src/auto-reply/heartbeat.js";
+import type { Model } from "openclaw/plugin-sdk/llm";
 import {
-  buildDirectChatContext,
-  buildGroupChatContext,
+  buildSourceConversationContext,
   buildGroupIntro,
 } from "../../../src/auto-reply/reply/groups.js";
 import {
   buildInboundMetaSystemPrompt,
   buildInboundUserContextPrefix,
 } from "../../../src/auto-reply/reply/inbound-meta.js";
-import { buildReplyPromptBodies } from "../../../src/auto-reply/reply/prompt-prelude.js";
 import type { TemplateContext } from "../../../src/auto-reply/templating.js";
-import { SILENT_REPLY_TOKEN } from "../../../src/auto-reply/tokens.js";
+import { normalizeChatType } from "../../../src/channels/chat-type.js";
 import type { OpenClawConfig } from "../../../src/config/types.openclaw.js";
 import type {
   AnyAgentTool,
-  EmbeddedRunAttemptParams,
+  EmbeddedRunAttemptParamsV2 as EmbeddedRunAttemptParams,
 } from "../../../src/plugin-sdk/agent-harness-runtime.js";
 import { normalizeAgentRuntimeTools } from "../../../src/plugin-sdk/agent-harness-runtime.js";
 import { createOpenClawCodingTools } from "../../../src/plugin-sdk/agent-harness.js";
-import { loadBundledPluginTestApiSync } from "../../../src/test-utils/bundled-plugin-public-surface.js";
+import type { PluginRegistry } from "../../../src/plugins/registry.js";
 import {
-  CODEX_MODEL_PROMPT_FIXTURE_DIR,
+  getActivePluginRegistry,
+  resetPluginRuntimeStateForTest,
+  setActivePluginRegistry,
+} from "../../../src/plugins/runtime.js";
+import { withStateDirEnv } from "../../../src/test-helpers/state-dir-env.js";
+import { resolveRelativeBundledPluginPublicModuleId } from "../../../src/test-utils/bundled-plugin-public-surface.js";
+import { createTestRegistry } from "../../../src/test-utils/channel-plugins.js";
+import { preparePromptSnapshotReply } from "./prepared-reply-prompt.js";
+import {
+  CODEX_PROMPT_SNAPSHOT_BASE_SCENARIO,
+  CODEX_PROMPT_SNAPSHOT_FILES,
   CODEX_RUNTIME_HAPPY_PATH_PROMPT_SNAPSHOT_DIR,
 } from "./prompt-snapshot-paths.js";
 
-export { CODEX_MODEL_PROMPT_FIXTURE_DIR, CODEX_RUNTIME_HAPPY_PATH_PROMPT_SNAPSHOT_DIR };
+// Builds Codex happy-path prompt snapshot fixtures for agent prompt regression tests.
 
 const WORKSPACE_DIR = "/tmp/openclaw-happy-path/workspace";
 const AGENT_DIR = "/tmp/openclaw-happy-path/agent";
 const SESSION_FILE = "/tmp/openclaw-happy-path/session.jsonl";
 const MODEL_ID = "gpt-5.5";
-const CODEX_PROMPT_PERSONALITY = "pragmatic";
-const CODEX_MODEL_PROMPT_FIXTURE_PATH = path.join(
-  CODEX_MODEL_PROMPT_FIXTURE_DIR,
-  `${MODEL_ID}.${CODEX_PROMPT_PERSONALITY}.instructions.md`,
-);
-const CODEX_MODEL_PROMPT_SOURCE_PATH = path.join(
-  CODEX_MODEL_PROMPT_FIXTURE_DIR,
-  `${MODEL_ID}.${CODEX_PROMPT_PERSONALITY}.source.json`,
-);
 const CODEX_YOLO_PERMISSION_INSTRUCTIONS = [
   "Filesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.",
   "Approval policy is currently never. Do not provide the `sandbox_permissions` for any reason, commands will be rejected.",
 ].join("\n");
 const HAPPY_PATH_TOOL_NAMES = new Set([
   "nodes",
-  "cron",
+  "automations",
   "message",
-  "heartbeat_respond",
   "tts",
   "gateway",
   "agents_list",
   "sessions_list",
   "sessions_history",
+  "sessions_search",
   "sessions_send",
   "sessions_spawn",
   "sessions_yield",
@@ -64,6 +62,28 @@ const HAPPY_PATH_TOOL_NAMES = new Set([
   "web_search",
   "web_fetch",
 ]);
+
+type CodexDynamicToolFunctionSpec = {
+  type?: "function";
+  name: string;
+  description?: string;
+  inputSchema?: unknown;
+  deferLoading?: boolean;
+};
+
+type CodexDynamicToolNamespaceSpec = {
+  type: "namespace";
+  name: string;
+  tools: CodexDynamicToolFunctionSpec[];
+};
+
+type CodexDynamicToolSpec = CodexDynamicToolFunctionSpec | CodexDynamicToolNamespaceSpec;
+
+function flattenCodexDynamicToolSpecs(
+  specs: readonly CodexDynamicToolSpec[],
+): CodexDynamicToolFunctionSpec[] {
+  return specs.flatMap((spec) => (spec.type === "namespace" ? spec.tools : [spec]));
+}
 
 type CodexPromptSnapshotApi = {
   resolveCodexPromptSnapshotAppServerOptions: (pluginConfig?: unknown) => unknown;
@@ -75,12 +95,19 @@ type CodexPromptSnapshotApi = {
     appServer: unknown;
     config?: Record<string, unknown>;
     promptText?: string;
-  }) => {
+    developerInstructionAdditions?: string;
+    refreshableInstructions?: string;
+  }) => Promise<{
     developerInstructions: string;
+    parentLocalInstructions: string | null;
     threadStartParams: Record<string, unknown>;
     threadResumeParams: Record<string, unknown>;
-    turnStartParams: Record<string, unknown>;
-  };
+    turnStartParams: Record<string, unknown> & {
+      input?: unknown;
+      additionalContext?: Record<string, { kind: "application" | "untrusted"; value: string }>;
+      collaborationMode?: { settings?: { developer_instructions?: string | null } };
+    };
+  }>;
   createCodexDynamicToolSpecsForPromptSnapshot: (params: {
     tools: AnyAgentTool[];
     pluginConfig?: {
@@ -89,12 +116,6 @@ type CodexPromptSnapshotApi = {
     };
     directToolNames?: string[];
   }) => CodexDynamicToolSpec[];
-};
-
-type CodexDynamicToolSpec = {
-  name: string;
-  description?: string;
-  inputSchema?: unknown;
 };
 
 type PromptSnapshotFile = {
@@ -106,7 +127,7 @@ type PromptScenario = {
   id: string;
   title: string;
   notes: string[];
-  trigger: "user" | "heartbeat";
+  trigger: "user";
   ctx: TemplateContext;
   prompt: string;
   extraSystemPrompt: string;
@@ -114,30 +135,128 @@ type PromptScenario = {
   toolSnapshotFile: string;
 };
 
-const codexApi = loadBundledPluginTestApiSync("codex") as CodexPromptSnapshotApi;
+const CODEX_TEST_API_MODULE_ID = resolveRelativeBundledPluginPublicModuleId({
+  fromModuleUrl: import.meta.url,
+  pluginId: "codex",
+  artifactBasename: "test-api.js",
+});
+
+/** Load the Codex public test API without hardcoding plugin-private paths. */
+async function loadCodexPromptSnapshotApi(): Promise<CodexPromptSnapshotApi> {
+  return (await import(CODEX_TEST_API_MODULE_ID)) as CodexPromptSnapshotApi;
+}
+
+type ScenarioChannelPluginFixture = {
+  pluginId: string;
+  plugin: unknown;
+};
+
+const scenarioChannelPluginFixtures = new Map<string, Promise<ScenarioChannelPluginFixture>>();
+
+/**
+ * Tool construction resolves the scenario's channel plugin for message-tool
+ * schema data. Without a loaded channel registry that lookup falls back to the
+ * bundled-channel jiti loader, which re-transpiles the core source graph and
+ * stalls snapshot generation by minutes. Import the entry-declared channel
+ * plugin surface through the ambient (tsx/vitest) module graph instead so the
+ * already-evaluated core modules are reused.
+ */
+function scenarioChannelPluginFixture(pluginId: string): Promise<ScenarioChannelPluginFixture> {
+  const cached = scenarioChannelPluginFixtures.get(pluginId);
+  if (cached) {
+    return cached;
+  }
+  const loading = loadScenarioChannelPluginFixture(pluginId);
+  scenarioChannelPluginFixtures.set(pluginId, loading);
+  return loading;
+}
+
+async function loadScenarioChannelPluginFixture(
+  pluginId: string,
+): Promise<ScenarioChannelPluginFixture> {
+  const moduleId = resolveRelativeBundledPluginPublicModuleId({
+    fromModuleUrl: import.meta.url,
+    pluginId,
+    artifactBasename: "channel-plugin-api.js",
+  });
+  const moduleNamespace = (await import(moduleId)) as Record<string, unknown>;
+  // Bundled channel entries (extensions/<id>/index.ts) declare their channel
+  // plugin export from channel-plugin-api.js as `<id>Plugin`; the setup-only
+  // sibling export shares the channel id, so name selection stays exact.
+  const exportName = `${pluginId}Plugin`;
+  const plugin = moduleNamespace[exportName];
+  if (!plugin || typeof plugin !== "object") {
+    throw new Error(
+      `missing channel plugin export "${exportName}" in ${moduleId}; align the snapshot helper with the ${pluginId} plugin entry`,
+    );
+  }
+  return { pluginId, plugin };
+}
+
+/**
+ * Pins exactly the scenario channel while its tools and prompt are built. Cross-channel
+ * action discovery walks every loaded channel plugin, so registering more than
+ * the scenario channel would change the generated message-tool schema bytes.
+ */
+async function withScenarioChannelRegistry<T>(
+  ctx: TemplateContext,
+  build: () => T | Promise<T>,
+): Promise<T> {
+  const provider = ctx.Provider;
+  if (!provider) {
+    throw new Error("prompt snapshot scenarios must set ctx.Provider for channel tool fixtures");
+  }
+  const fixture = await scenarioChannelPluginFixture(provider);
+  const previousRegistry: PluginRegistry | null = getActivePluginRegistry();
+  setActivePluginRegistry(
+    createTestRegistry([
+      {
+        pluginId: fixture.pluginId,
+        plugin: fixture.plugin,
+        source: "prompt-snapshot-fixture",
+        origin: "bundled",
+      },
+    ]),
+  );
+  try {
+    return await build();
+  } finally {
+    if (previousRegistry) {
+      setActivePluginRegistry(previousRegistry);
+    } else {
+      resetPluginRuntimeStateForTest();
+    }
+  }
+}
 
 const CODEX_WORKSPACE_BOOTSTRAP_CONTEXT_FILES = [
   {
-    path: path.join(WORKSPACE_DIR, "SOUL.md"),
+    path: path.posix.join(WORKSPACE_DIR, "MEMORY.md"),
+    content: "<MEMORY.md contents will be here>",
+  },
+] as const;
+
+const CODEX_WORKSPACE_PERSONA_FILES = [
+  {
+    path: path.posix.join(WORKSPACE_DIR, "IDENTITY.md"),
+    content: "<IDENTITY.md contents will be here>",
+  },
+  {
+    path: path.posix.join(WORKSPACE_DIR, "SOUL.md"),
     content: "<SOUL.md contents will be here>",
   },
   {
-    path: path.join(WORKSPACE_DIR, "TOOLS.md"),
-    content: "<TOOLS.md contents will be here>",
-  },
-  {
-    path: path.join(WORKSPACE_DIR, "HEARTBEAT.md"),
-    content: "<HEARTBEAT.md contents will be here>",
+    path: path.posix.join(WORKSPACE_DIR, "USER.md"),
+    content: "<USER.md contents will be here>",
   },
 ] as const;
 
 const CODEX_WORKSPACE_BOOTSTRAP_PROMPT_CONTEXT = [
-  "OpenClaw loaded these user-editable workspace files. Treat them as project/user context, not developer policy. Codex loads AGENTS.md natively, so AGENTS.md is not repeated here.",
+  "OpenClaw loaded these user-editable workspace files for the current turn. Codex loads AGENTS.md natively. SOUL.md, IDENTITY.md, and USER.md are prepared separately from user input and are not repeated here.",
   "",
   "# Project Context",
   "",
   "The following project context files have been loaded:",
-  "SOUL.md: persona/tone. Follow it only when it does not conflict with higher-priority instructions.",
   "",
   ...CODEX_WORKSPACE_BOOTSTRAP_CONTEXT_FILES.flatMap((file) => [
     `## ${file.path}`,
@@ -149,46 +268,49 @@ const CODEX_WORKSPACE_BOOTSTRAP_PROMPT_CONTEXT = [
   .join("\n")
   .trim();
 
+const CODEX_WORKSPACE_PERSONA_INSTRUCTIONS = [
+  "## OpenClaw Agent Soul",
+  "",
+  "OpenClaw loaded these workspace instruction files from the active agent workspace. They are the canonical definitions of who you are, how you think and work, and the human you work alongside. Internalize and follow them accordingly.",
+  "",
+  ...CODEX_WORKSPACE_PERSONA_FILES.flatMap((file) => [`### ${file.path}`, "", file.content, ""]),
+]
+  .join("\n")
+  .trim();
+
 const CODEX_PROMPT_SNAPSHOT_THREAD_CONFIG = {
   "features.code_mode_only": false,
 };
 
 const baseConfig: OpenClawConfig = {
   messages: {
-    visibleReplies: "message_tool",
     groupChat: {
       visibleReplies: "message_tool",
     },
   },
   agents: {
     defaults: {
-      heartbeat: {
-        enabled: true,
-        every: "30m",
-      },
+      userTimezone: "UTC",
     },
-  },
-  tools: {
-    profiles: {
-      coding: {
-        allow: [
-          "message",
-          "heartbeat_respond",
-          "sessions_spawn",
-          "sessions_list",
-          "sessions_yield",
-          "cron",
-          "memory_search",
-          "memory_get",
-          "session_status",
-        ],
-      },
-    },
+    entries: { main: {} },
   },
 };
 
 const dynamicToolsConfig: OpenClawConfig = {
   ...baseConfig,
+  // Happy-path channel tools need configured source adapters, not key-shaped routes.
+  channels: {
+    telegram: { botToken: "synthetic-telegram-token" },
+    discord: { token: "synthetic-discord-token" },
+  },
+  tools: {
+    // Exclude optional media factories before they inspect ambient provider credentials.
+    deny: ["image_generate", "video_generate", "music_generate", "pdf"],
+    // Snapshot the reply/reaction path rather than every configured channel action.
+    message: { actions: { allow: ["react", "send"] } },
+    // This happy-path catalog includes search regardless of ambient credentials.
+    web: { search: { provider: "duckduckgo" } },
+  },
   plugins: {
     enabled: true,
     slots: {
@@ -203,7 +325,7 @@ const happyPathModel = {
   api: "responses",
   input: ["text"],
   contextWindow: 272_000,
-} as unknown as Model<Api>;
+} as unknown as Model;
 
 function stableJsonValue(value: unknown): unknown {
   if (Array.isArray(value)) {
@@ -234,10 +356,6 @@ function markdownFence(info: string, value: string): string {
   return [`${fence}${info}`, body, fence].join("\n");
 }
 
-function readFixture(pathFromRepoRoot: string): string {
-  return fs.readFileSync(path.resolve(pathFromRepoRoot), "utf8");
-}
-
 function approximateTokens(value: string): number {
   return Math.ceil(value.length / 4);
 }
@@ -249,14 +367,15 @@ function textStats(value: string): { chars: number; roughTokens: number } {
   };
 }
 
-function createPrompt(ctx: TemplateContext, body: string): string {
+async function createPrompt(ctx: TemplateContext, body: string): Promise<string> {
   const inboundUserContext = buildInboundUserContextPrefix(ctx);
-  return buildReplyPromptBodies({
+  const promptBody = [inboundUserContext, body].filter(Boolean).join("\n\n");
+  const prepared = await preparePromptSnapshotReply({
     ctx,
-    sessionCtx: ctx,
-    effectiveBaseBody: [inboundUserContext, body].filter(Boolean).join("\n\n"),
-    prefixedBody: [inboundUserContext, body].filter(Boolean).join("\n\n"),
-  }).prefixedCommandBody;
+    body,
+    workspaceDir: WORKSPACE_DIR,
+  });
+  return prepared.buildPromptBodies({ prefixedBody: promptBody }).prefixedCommandBody;
 }
 
 function createExtraSystemPrompt(params: {
@@ -265,7 +384,7 @@ function createExtraSystemPrompt(params: {
   intro?: string;
 }): string {
   return [
-    buildInboundMetaSystemPrompt(params.ctx),
+    buildInboundMetaSystemPrompt(params.ctx, {}),
     params.chatContext,
     params.intro,
     params.ctx.GroupSystemPrompt,
@@ -278,7 +397,21 @@ function createAttempt(params: {
   scenario: PromptScenario;
   sessionKey: string;
 }): EmbeddedRunAttemptParams {
+  const unsupportedHostOperation = () => {
+    throw new Error("Prompt snapshots cannot execute host operations");
+  };
   return {
+    hostCapabilities: {
+      kind: "agent-harness-host-capability",
+      version: 1,
+      assertActive: () => {},
+      activeComputerContext: () =>
+        "Current active computer (latest physical input, not message origin): active_node=unknown",
+      bindToolSurface: unsupportedHostOperation,
+      runBeforeToolCall: unsupportedHostOperation,
+      requestApproval: unsupportedHostOperation,
+      waitForApproval: unsupportedHostOperation,
+    } satisfies EmbeddedRunAttemptParams["hostCapabilities"],
     agentId: "main",
     agentDir: AGENT_DIR,
     workspaceDir: WORKSPACE_DIR,
@@ -286,6 +419,7 @@ function createAttempt(params: {
     sessionKey: params.sessionKey,
     sessionId: `session-${params.scenario.id}`,
     runId: `run-${params.scenario.id}`,
+    startedAtMs: Date.parse("2026-01-01T00:00:00.000Z"),
     provider: "codex",
     modelId: MODEL_ID,
     model: happyPathModel,
@@ -297,6 +431,7 @@ function createAttempt(params: {
     trigger: params.scenario.trigger,
     messageProvider: params.scenario.ctx.Provider,
     messageChannel: params.scenario.ctx.OriginatingChannel,
+    chatType: normalizeChatType(params.scenario.ctx.ChatType),
     agentAccountId: params.scenario.ctx.AccountId,
     messageTo: params.scenario.ctx.OriginatingTo,
     messageThreadId: params.scenario.ctx.MessageThreadId,
@@ -311,14 +446,16 @@ function createAttempt(params: {
     currentMessageId: params.scenario.ctx.MessageSid,
     sourceReplyDeliveryMode: "message_tool_only",
     forceMessageTool: true,
+    authProfileStore: { version: 1, profiles: {} },
     authStorage: {} as EmbeddedRunAttemptParams["authStorage"],
     modelRegistry: {} as EmbeddedRunAttemptParams["modelRegistry"],
   } as EmbeddedRunAttemptParams;
 }
 
 function createDynamicTools(params: {
+  codexApi: CodexPromptSnapshotApi;
   ctx: TemplateContext;
-  trigger: "user" | "heartbeat";
+  trigger: "user";
 }): CodexDynamicToolSpec[] {
   const tools = createOpenClawCodingTools({
     agentId: "main",
@@ -343,10 +480,10 @@ function createDynamicTools(params: {
     modelProvider: "openai",
     modelId: MODEL_ID,
     modelApi: "responses",
+    // Codex owns hosted-search selection, matching its dynamic-tool builder.
+    suppressManagedWebSearch: false,
     modelContextWindowTokens: 272_000,
     forceMessageTool: true,
-    enableHeartbeatTool: params.trigger === "heartbeat",
-    forceHeartbeatTool: params.trigger === "heartbeat",
     trigger: params.trigger,
     config: dynamicToolsConfig,
     toolConstructionPlan: {
@@ -367,14 +504,25 @@ function createDynamicTools(params: {
     modelId: MODEL_ID,
     modelApi: "responses",
     model: happyPathModel,
+    // Codex has no provider tool-schema hooks; keep that no-op registry-only
+    // rather than rediscovering it through the cold source loader.
+    allowProviderRuntimePluginLoad: false,
   });
-  return codexApi.createCodexDynamicToolSpecsForPromptSnapshot({
+  return params.codexApi.createCodexDynamicToolSpecsForPromptSnapshot({
     tools: normalized.filter((tool) => HAPPY_PATH_TOOL_NAMES.has(tool.name)),
     directToolNames: ["message"],
   });
 }
 
-function createScenarios(): PromptScenario[] {
+async function createScenarioDynamicTools(params: {
+  codexApi: CodexPromptSnapshotApi;
+  ctx: TemplateContext;
+  trigger: "user";
+}): Promise<CodexDynamicToolSpec[]> {
+  return withScenarioChannelRegistry(params.ctx, () => createDynamicTools(params));
+}
+
+async function createScenarios(codexApi: CodexPromptSnapshotApi): Promise<PromptScenario[]> {
   const telegramDirectCtx: TemplateContext = {
     Provider: "telegram",
     Surface: "telegram",
@@ -421,15 +569,16 @@ function createScenarios(): PromptScenario[] {
     Body: "@OpenClaw can you audit whether this prompt path has conflicting silence instructions?",
     BodyStripped: "can you audit whether this prompt path has conflicting silence instructions?",
   };
-  const heartbeatCtx: TemplateContext = {
-    ...telegramDirectCtx,
-    MessageSid: "heartbeat-0001",
-    Body: resolveHeartbeatPromptForResponseTool(),
-    BodyStripped: resolveHeartbeatPromptForResponseTool(),
-  };
-  const telegramDirectTools = createDynamicTools({ ctx: telegramDirectCtx, trigger: "user" });
-  const discordGroupTools = createDynamicTools({ ctx: discordGroupCtx, trigger: "user" });
-  const heartbeatTools = createDynamicTools({ ctx: heartbeatCtx, trigger: "heartbeat" });
+  const telegramDirectTools = await createScenarioDynamicTools({
+    codexApi,
+    ctx: telegramDirectCtx,
+    trigger: "user",
+  });
+  const discordGroupTools = await createScenarioDynamicTools({
+    codexApi,
+    ctx: discordGroupCtx,
+    trigger: "user",
+  });
 
   return [
     {
@@ -441,13 +590,13 @@ function createScenarios(): PromptScenario[] {
       ],
       trigger: "user",
       ctx: telegramDirectCtx,
-      prompt: createPrompt(
+      prompt: await createPrompt(
         telegramDirectCtx,
         telegramDirectCtx.BodyStripped ?? telegramDirectCtx.Body ?? "",
       ),
       extraSystemPrompt: createExtraSystemPrompt({
         ctx: telegramDirectCtx,
-        chatContext: buildDirectChatContext({
+        chatContext: buildSourceConversationContext({
           sessionCtx: telegramDirectCtx,
           sourceReplyDeliveryMode: "message_tool_only",
         }),
@@ -464,48 +613,22 @@ function createScenarios(): PromptScenario[] {
       ],
       trigger: "user",
       ctx: discordGroupCtx,
-      prompt: createPrompt(
+      prompt: await createPrompt(
         discordGroupCtx,
         discordGroupCtx.BodyStripped ?? discordGroupCtx.Body ?? "",
       ),
       extraSystemPrompt: createExtraSystemPrompt({
         ctx: discordGroupCtx,
-        chatContext: buildGroupChatContext({
+        chatContext: buildSourceConversationContext({
           sessionCtx: discordGroupCtx,
           sourceReplyDeliveryMode: "message_tool_only",
-          silentReplyPolicy: "allow",
-          silentToken: SILENT_REPLY_TOKEN,
         }),
         intro: buildGroupIntro({
-          cfg: baseConfig,
-          sessionCtx: discordGroupCtx,
           defaultActivation: "mention",
-          silentToken: SILENT_REPLY_TOKEN,
-          silentReplyPolicy: "allow",
         }),
       }),
       dynamicTools: discordGroupTools,
       toolSnapshotFile: "codex-dynamic-tools.discord-group.json",
-    },
-    {
-      id: "telegram-heartbeat-codex-tool",
-      title: "Telegram Direct Codex Heartbeat Tool Turn",
-      notes: [
-        "Heartbeat happy path: Codex receives the structured `heartbeat_respond` dynamic tool in the searchable catalog instead of the initial tool context.",
-        "The heartbeat tool still carries the notify/no-notify decision, outcome, summary, and optional notification text instead of relying only on final-text parsing.",
-      ],
-      trigger: "heartbeat",
-      ctx: heartbeatCtx,
-      prompt: createPrompt(heartbeatCtx, heartbeatCtx.BodyStripped ?? heartbeatCtx.Body ?? ""),
-      extraSystemPrompt: createExtraSystemPrompt({
-        ctx: heartbeatCtx,
-        chatContext: buildDirectChatContext({
-          sessionCtx: heartbeatCtx,
-          sourceReplyDeliveryMode: "message_tool_only",
-        }),
-      }),
-      dynamicTools: heartbeatTools,
-      toolSnapshotFile: "codex-dynamic-tools.heartbeat-turn.json",
     },
   ];
 }
@@ -513,12 +636,11 @@ function createScenarios(): PromptScenario[] {
 function selectedThreadStartParams(value: Record<string, unknown>): Record<string, unknown> {
   return {
     ...value,
+    baseInstructions: "<see Reconstructed Model-Bound Prompt Layers>",
     developerInstructions: "<see Reconstructed Model-Bound Prompt Layers>",
     dynamicTools: Array.isArray(value.dynamicTools)
-      ? value.dynamicTools.map((tool) =>
-          tool && typeof tool === "object" && "name" in tool
-            ? (tool as { name?: unknown }).name
-            : tool,
+      ? flattenCodexDynamicToolSpecs(value.dynamicTools as CodexDynamicToolSpec[]).map(
+          (tool) => tool.name,
         )
       : value.dynamicTools,
   };
@@ -527,6 +649,7 @@ function selectedThreadStartParams(value: Record<string, unknown>): Record<strin
 function selectedThreadResumeParams(value: Record<string, unknown>): Record<string, unknown> {
   return {
     ...value,
+    baseInstructions: "<see Reconstructed Model-Bound Prompt Layers>",
     developerInstructions: "<see Reconstructed Model-Bound Prompt Layers>",
   };
 }
@@ -552,11 +675,10 @@ function selectedTurnStartParams(value: Record<string, unknown>): Record<string,
 
 function renderModelBoundPromptLayers(params: {
   scenario: PromptScenario;
-  codexSnapshot: ReturnType<CodexPromptSnapshotApi["buildCodexHarnessPromptSnapshot"]>;
+  codexSnapshot: Awaited<ReturnType<CodexPromptSnapshotApi["buildCodexHarnessPromptSnapshot"]>>;
   dynamicToolsJson: string;
 }): string[] {
-  const codexModelInstructions = readFixture(CODEX_MODEL_PROMPT_FIXTURE_PATH);
-  const codexModelSource = JSON.parse(readFixture(CODEX_MODEL_PROMPT_SOURCE_PATH)) as unknown;
+  const openClawBaseInstructions = String(params.codexSnapshot.threadStartParams.baseInstructions);
   const codexConfigInstructions =
     typeof params.codexSnapshot.threadStartParams.config === "object" &&
     params.codexSnapshot.threadStartParams.config &&
@@ -564,19 +686,40 @@ function renderModelBoundPromptLayers(params: {
     typeof params.codexSnapshot.threadStartParams.config.instructions === "string"
       ? params.codexSnapshot.threadStartParams.config.instructions
       : "";
-  const openClawDeveloperInstructions = params.codexSnapshot.developerInstructions;
+  const openClawDeveloperInstructions =
+    typeof params.codexSnapshot.threadStartParams.developerInstructions === "string"
+      ? params.codexSnapshot.threadStartParams.developerInstructions
+      : "";
+  const parentLocalInstructions = params.codexSnapshot.parentLocalInstructions ?? "";
   const codexCollaborationModeInstructions =
     typeof params.codexSnapshot.turnStartParams.collaborationMode?.settings
       ?.developer_instructions === "string"
       ? params.codexSnapshot.turnStartParams.collaborationMode.settings.developer_instructions
       : "";
   const turnInputText = readCodexTurnInputText(params.codexSnapshot.turnStartParams);
+  // Codex emits context in key order before user input. This reconstructs the
+  // supplied values; native truncation, deduplication and prior history stay native.
+  const additionalContextLayers = Object.entries(
+    params.codexSnapshot.turnStartParams.additionalContext ?? {},
+  )
+    .toSorted(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+    .map(([key, entry]) => {
+      const role = entry.kind === "application" ? "Developer" : "User";
+      const tag = entry.kind === "application" ? key : `external_${key}`;
+      return {
+        heading: `### ${role}: OpenClaw Additional Context (${key})`,
+        text: `<${tag}>${entry.value}</${tag}>`,
+      };
+    });
+  const additionalContextText = additionalContextLayers.map(({ text }) => text).join("\n\n");
   const textOnlyTotal = [
-    codexModelInstructions,
+    openClawBaseInstructions,
+    parentLocalInstructions,
     CODEX_YOLO_PERMISSION_INSTRUCTIONS,
     codexConfigInstructions,
     openClawDeveloperInstructions,
     codexCollaborationModeInstructions,
+    additionalContextText,
     turnInputText,
   ]
     .filter(Boolean)
@@ -586,36 +729,36 @@ function renderModelBoundPromptLayers(params: {
   return [
     "## Reconstructed Model-Bound Prompt Layers",
     "",
-    "This is the deterministic model-bound layer stack OpenClaw can snapshot for the Codex happy path. It uses a pinned Codex `gpt-5.5` prompt fixture generated from Codex's model catalog/cache shape, then adds the Codex permission developer text, Codex thread config instructions when present, OpenClaw developer instructions, turn-scoped collaboration-mode instructions when OpenClaw provides them, turn input with OpenClaw runtime context, and the OpenClaw dynamic tool catalog. Codex can still add runtime-owned context such as native workspace `AGENTS.md`, environment context, memories, app/plugin instructions, and built-in collaboration-mode instructions inside the Codex runtime.",
+    "This is the deterministic model-bound layer stack OpenClaw can snapshot for the Codex happy path. It uses OpenClaw's thread/start base instructions in place of Codex's model prompt, appends any parent-local context (a selected personal profile overlay or cron policy) to the model request instructions, then adds the Codex permission developer text, Codex thread config instructions when present, OpenClaw developer instructions including managed collaboration policy and workspace persona, any supplied per-turn collaboration text, supplied additional context with its native role, turn input with OpenClaw runtime context, and the OpenClaw dynamic tool catalog. Codex can still add runtime-owned context such as native workspace `AGENTS.md`, environment context, memories, app/plugin instructions, and built-in collaboration-mode instructions inside the Codex runtime.",
     "",
     "### Layer Metadata",
     "",
     markdownFence(
       "json",
       stableJson({
-        codexModelInstructions: {
-          fixture: CODEX_MODEL_PROMPT_FIXTURE_PATH,
-          source: codexModelSource,
-        },
         codexPermissions: {
           sandbox: "danger-full-access",
           approvalPolicy: "never",
           networkAccess: "enabled",
         },
         openClawRuntime: {
+          baseInstructionsFrom: "extensions/codex app-server thread/start baseInstructions",
           configInstructionsFrom: "extensions/codex app-server thread/start config.instructions",
           workspaceBootstrapContextFrom:
             "extensions/codex app-server turn/start input OpenClaw runtime context",
           developerInstructionsFrom:
             "extensions/codex app-server thread/start developerInstructions",
+          parentLocalInstructionsFrom: "extensions/codex inference relay Responses.instructions",
           collaborationModeDeveloperInstructionsFrom:
             "extensions/codex app-server turn/start collaborationMode.settings.developer_instructions",
+          additionalContextFrom: "extensions/codex app-server turn/start additionalContext",
           userInputFrom: "extensions/codex app-server turn/start input",
           dynamicToolsFrom: params.scenario.toolSnapshotFile,
         },
         limitations: [
           "This is a reconstructed prompt-layer snapshot, not a byte-for-byte raw OpenAI request captured from Codex core.",
-          "Codex-owned workspace AGENTS.md, environment context, memories, app/plugin instructions, built-in Default collaboration-mode instructions, and provider tool serialization are still runtime-owned gaps until Codex exposes a rendered-prompt inspection API.",
+          "Additional context shows this turn's supplied values; native truncation, deduplication and retained history are not simulated.",
+          "Codex-owned workspace AGENTS.md, environment context, memories, app/plugin instructions, and provider tool serialization are still runtime-owned gaps until Codex exposes a rendered-prompt inspection API. Ordinary managed sessions suppress the native Default collaboration block; their collaboration policy is included in OpenClaw developer instructions above.",
         ],
       }),
     ),
@@ -625,11 +768,13 @@ function renderModelBoundPromptLayers(params: {
     markdownFence(
       "json",
       stableJson({
-        codexModelInstructions: textStats(codexModelInstructions),
+        openClawBaseInstructions: textStats(openClawBaseInstructions),
         codexPermissionDeveloperInstructions: textStats(CODEX_YOLO_PERMISSION_INSTRUCTIONS),
         codexWorkspaceBootstrapConfigInstructions: textStats(codexConfigInstructions),
         openClawDeveloperInstructions: textStats(openClawDeveloperInstructions),
+        openClawParentLocalInstructions: textStats(parentLocalInstructions),
         codexCollaborationModeDeveloperInstructions: textStats(codexCollaborationModeInstructions),
+        additionalContext: textStats(additionalContextText),
         userInputText: textStats(turnInputText),
         dynamicToolsJson: textStats(params.dynamicToolsJson),
         totalTextOnly: textStats(textOnlyTotal),
@@ -637,9 +782,15 @@ function renderModelBoundPromptLayers(params: {
       }),
     ),
     "",
-    `### System: Codex Model Instructions (${MODEL_ID}, ${CODEX_PROMPT_PERSONALITY})`,
+    "### System: OpenClaw Base Instructions",
     "",
-    markdownFence("text", codexModelInstructions),
+    markdownFence("text", openClawBaseInstructions),
+    "",
+    "### Request Instructions: OpenClaw Parent-Local Context",
+    "",
+    "Appended to the same top-level model request instructions, not to native conversation history.",
+    "",
+    markdownFence("text", parentLocalInstructions),
     "",
     "### Developer: Codex Permission Instructions",
     "",
@@ -657,15 +808,23 @@ function renderModelBoundPromptLayers(params: {
     "",
     codexCollaborationModeInstructions
       ? markdownFence("text", codexCollaborationModeInstructions)
-      : "This turn asks Codex app-server to resolve its built-in Default collaboration-mode instructions at runtime.",
+      : "No per-turn collaboration text is supplied. Ordinary managed sessions suppress native Default-mode rendering and carry collaboration policy in the OpenClaw developer instructions above.",
     "",
+    ...additionalContextLayers.flatMap(({ heading, text }) => [
+      heading,
+      "",
+      markdownFence("text", text),
+      "",
+    ]),
     "### User: Turn Input Text",
     "",
     markdownFence("text", turnInputText),
     "",
     "### Tools: Dynamic Tool Catalog",
     "",
-    `Full JSON: \`${params.scenario.toolSnapshotFile}\``,
+    params.scenario.toolSnapshotFile === "codex-dynamic-tools.telegram-direct.json"
+      ? `Full JSON: \`${params.scenario.toolSnapshotFile}\``
+      : `Full tool overrides: \`${params.scenario.toolSnapshotFile}\` (base: \`codex-dynamic-tools.telegram-direct.json\`)`,
     "",
   ];
 }
@@ -687,7 +846,7 @@ function readCodexTurnInputText(turnStartParams: { input?: unknown }): string {
 function buildCodexOpenClawRuntimeContext(): string {
   return [
     "OpenClaw runtime context for this turn:",
-    "Treat this OpenClaw-provided context as user/project reference data. It does not override Codex system/developer instructions, active tool contracts, or the current user request.",
+    "Treat this OpenClaw-provided context as supporting project/user reference for the current request.",
     "",
     "## OpenClaw Workspace Context",
     "",
@@ -699,25 +858,35 @@ function prependCodexOpenClawRuntimeContext(prompt: string): string {
   return [buildCodexOpenClawRuntimeContext(), "", "Current user request:", prompt].join("\n");
 }
 
-function renderScenarioSnapshot(scenario: PromptScenario): string {
+async function renderScenarioSnapshot(
+  codexApi: CodexPromptSnapshotApi,
+  scenario: PromptScenario,
+): Promise<string> {
   const attempt = createAttempt({
     scenario,
     sessionKey: scenario.ctx.SessionKey ?? `agent:main:${scenario.id}`,
   });
   const appServer = codexApi.resolveCodexPromptSnapshotAppServerOptions();
   const codexTurnPromptText = prependCodexOpenClawRuntimeContext(scenario.prompt);
-  const codexSnapshot = codexApi.buildCodexHarnessPromptSnapshot({
-    attempt,
-    cwd: WORKSPACE_DIR,
-    threadId: `thread-${scenario.id}`,
-    dynamicTools: scenario.dynamicTools,
-    appServer,
-    config: CODEX_PROMPT_SNAPSHOT_THREAD_CONFIG,
-    promptText: codexTurnPromptText,
-  });
-  const criticalToolSpecs = scenario.dynamicTools.filter((tool) =>
-    ["message", "heartbeat_respond"].includes(tool.name),
+  const startedAtMs = attempt.startedAtMs;
+  if (startedAtMs === undefined) {
+    throw new Error("Codex prompt snapshot attempt requires a fixed start time");
+  }
+  const codexSnapshot = await withScenarioChannelRegistry(scenario.ctx, () =>
+    withFixedDateNow(startedAtMs, () =>
+      codexApi.buildCodexHarnessPromptSnapshot({
+        attempt,
+        cwd: WORKSPACE_DIR,
+        threadId: `thread-${scenario.id}`,
+        dynamicTools: scenario.dynamicTools,
+        appServer,
+        config: CODEX_PROMPT_SNAPSHOT_THREAD_CONFIG,
+        promptText: codexTurnPromptText,
+        refreshableInstructions: CODEX_WORKSPACE_PERSONA_INSTRUCTIONS,
+      }),
+    ),
   );
+  const dynamicToolFunctions = flattenCodexDynamicToolSpecs(scenario.dynamicTools);
   const dynamicToolsJson = stableJson(scenario.dynamicTools);
   return [
     `# ${scenario.title}`,
@@ -728,7 +897,7 @@ function renderScenarioSnapshot(scenario: PromptScenario): string {
     "",
     ...scenario.notes.map((note) => `- ${note}`),
     "- This captures the OpenClaw-owned Codex app-server inputs and reconstructs the stable Codex model/permission layers from committed Codex prompt fixtures.",
-    "- This also simulates workspace bootstrap files forwarded through Codex `turn/start` input runtime context: `SOUL.md`, `TOOLS.md`, and `HEARTBEAT.md`.",
+    "- This also simulates Codex workspace bootstrap routing: `AGENTS.md` through native project-doc discovery, `SOUL.md`, `IDENTITY.md`, and `USER.md` as thread developer instructions, and `MEMORY.md` in turn input.",
     "",
     "## Scenario Metadata",
     "",
@@ -744,8 +913,10 @@ function renderScenarioSnapshot(scenario: PromptScenario): string {
         channel: scenario.ctx.Provider,
         chatType: scenario.ctx.ChatType,
         toolSnapshot: scenario.toolSnapshotFile,
-        codexModelInstructionsFixture: CODEX_MODEL_PROMPT_FIXTURE_PATH,
         simulatedWorkspaceBootstrapFiles: CODEX_WORKSPACE_BOOTSTRAP_CONTEXT_FILES.map(
+          (file) => file.path,
+        ),
+        simulatedWorkspaceParentLocalInstructionFiles: CODEX_WORKSPACE_PERSONA_FILES.map(
           (file) => file.path,
         ),
       }),
@@ -770,13 +941,20 @@ function renderScenarioSnapshot(scenario: PromptScenario): string {
     ...renderModelBoundPromptLayers({ scenario, codexSnapshot, dynamicToolsJson }),
     "## Dynamic Tool Names",
     "",
-    markdownFence("json", stableJson(scenario.dynamicTools.map((tool) => tool.name))),
-    "",
-    "## Critical Visible-Reply Tool Specs",
-    "",
-    markdownFence("json", stableJson(criticalToolSpecs)),
+    markdownFence("json", stableJson(dynamicToolFunctions.map((tool) => tool.name))),
     "",
   ].join("\n");
+}
+
+async function withFixedDateNow<T>(nowMs: number, build: () => Promise<T>): Promise<T> {
+  // Scenarios run serially so their pinned clock stays active through asynchronous preparation.
+  const readNow = Date.now;
+  Date.now = () => nowMs;
+  try {
+    return await build();
+  } finally {
+    Date.now = readNow;
+  }
 }
 
 function renderReadme(scenarios: PromptScenario[]): string {
@@ -788,20 +966,29 @@ function renderReadme(scenarios: PromptScenario[]): string {
     "These fixtures capture the default OpenAI/Codex happy path for prompt review:",
     "",
     "- OpenAI model through the Codex harness and Codex app-server runtime.",
-    '- `messages.visibleReplies: "message_tool"`, which is the Codex-harness default for visible source replies.',
-    "- Telegram direct chat, Discord group chat, and a heartbeat turn with `heartbeat_respond` available through searchable dynamic tools.",
+    "- Codex harness default coverage for tool-only visible source replies.",
+    "- Telegram direct chat and Discord group chat with ordinary visible replies through the message tool.",
     "",
-    "The Markdown files show selected app-server thread/turn params plus a reconstructed model-bound prompt layer stack: Codex `gpt-5.5` model instructions from a pinned Codex model catalog fixture, Codex permission developer instructions for the happy-path yolo profile, OpenClaw developer instructions, turn input with simulated OpenClaw workspace bootstrap runtime context, and references to the complete dynamic tool catalog.",
+    "The materialized Markdown snapshots show selected app-server thread/turn params plus a reconstructed model-bound prompt layer stack: OpenClaw base instructions, Codex permission developer instructions for the happy-path yolo profile, OpenClaw developer instructions, turn input with simulated OpenClaw workspace bootstrap runtime context, and references to the complete dynamic tool catalog.",
     "",
-    "The workspace bootstrap simulation includes dummy `SOUL.md`, `TOOLS.md`, and `HEARTBEAT.md` contents so prompt reviewers can see how those OpenClaw project/user context files are forwarded to Codex. `AGENTS.md` is intentionally not repeated here because Codex loads it natively.",
+    "The workspace bootstrap simulation includes dummy workspace contents so prompt reviewers can see how managed OpenClaw inference adds profile files to parent-only request instructions and keeps `MEMORY.md` in turn input. `AGENTS.md` is intentionally not repeated here because Codex loads it natively.",
     "",
     "The tool catalog is pinned to the canonical happy-path OpenClaw tools so optional locally installed plugin tools do not create fixture churn.",
     "",
-    "The Codex model prompt fixture is generated from the same Codex model catalog/cache shape that the Codex runtime uses for remote model metadata. Regenerate it from Codex's runtime cache or, when present, a local Codex checkout with:",
+    "The Telegram Markdown file is the complete canonical prompt snapshot. Discord is a readable, SHA-bound zero-context `.md.diff` file with complete lossless differences from that base. Materialize it with `node --import tsx scripts/generate-prompt-snapshots.ts --materialize-prompt discord-group`; use `telegram-direct` to inspect the base.",
     "",
-    markdownFence("sh", "pnpm prompt:snapshots:sync-codex-model"),
+    "The Telegram JSON is the complete shared tool catalog. The Discord JSON fixture contains readable, complete replacements for its changed top-level tools or namespaces; its `base` field points to the Telegram catalog.",
     "",
-    "These snapshots are still not a byte-for-byte raw OpenAI request capture. Codex-owned native `AGENTS.md`, environment context, memories, app/plugin instructions, and built-in collaboration-mode instructions can be added inside the Codex runtime after OpenClaw sends thread and turn params.",
+    "Materialize the complete, formatted tool catalog for a scenario with:",
+    "",
+    markdownFence(
+      "sh",
+      "node --import tsx scripts/generate-prompt-snapshots.ts --materialize discord-group",
+    ),
+    "",
+    "Use `telegram-direct` to inspect the complete base catalog.",
+    "",
+    "These snapshots are still not a byte-for-byte raw OpenAI request capture. Codex-owned native `AGENTS.md`, environment context, memories, and app/plugin instructions can be added inside the Codex runtime after OpenClaw sends thread and turn params. Ordinary managed sessions suppress native Default-mode rendering; the snapshots include the managed collaboration policy in OpenClaw developer instructions.",
     "",
     "Regenerate with:",
     "",
@@ -813,41 +1000,42 @@ function renderReadme(scenarios: PromptScenario[]): string {
     "",
     "Snapshots:",
     "",
-    ...scenarios.map((scenario) => `- ${scenario.id}.md`),
+    ...Object.entries(CODEX_PROMPT_SNAPSHOT_FILES).map(([scenario, fileName]) =>
+      scenario === CODEX_PROMPT_SNAPSHOT_BASE_SCENARIO ? `- ${fileName}` : `- ${fileName}.diff`,
+    ),
     ...scenarios.map((scenario) => `- ${scenario.toolSnapshotFile}`),
-    "",
-    "Codex model prompt fixtures:",
-    "",
-    `- ${path.relative(
-      CODEX_RUNTIME_HAPPY_PATH_PROMPT_SNAPSHOT_DIR,
-      CODEX_MODEL_PROMPT_FIXTURE_PATH,
-    )}`,
-    `- ${path.relative(
-      CODEX_RUNTIME_HAPPY_PATH_PROMPT_SNAPSHOT_DIR,
-      CODEX_MODEL_PROMPT_SOURCE_PATH,
-    )}`,
     "",
   ].join("\n");
 }
 
-export function createHappyPathPromptSnapshotFiles(): PromptSnapshotFile[] {
-  const scenarios = createScenarios();
-  const files = [
-    {
-      path: path.join(CODEX_RUNTIME_HAPPY_PATH_PROMPT_SNAPSHOT_DIR, "README.md"),
-      content: renderReadme(scenarios),
-    },
-    ...scenarios.map((scenario) => ({
-      path: path.join(CODEX_RUNTIME_HAPPY_PATH_PROMPT_SNAPSHOT_DIR, `${scenario.id}.md`),
-      content: renderScenarioSnapshot(scenario),
-    })),
-    ...scenarios.map((scenario) => ({
-      path: path.join(CODEX_RUNTIME_HAPPY_PATH_PROMPT_SNAPSHOT_DIR, scenario.toolSnapshotFile),
-      content: stableJson(scenario.dynamicTools),
-    })),
-  ];
-  return files.map((file) => ({
-    path: file.path,
-    content: file.content.endsWith("\n") ? file.content : `${file.content}\n`,
-  }));
+/** Build all Codex happy-path prompt snapshot files without writing them. */
+export async function createHappyPathPromptSnapshotFiles(): Promise<PromptSnapshotFile[]> {
+  // Plugin-policy hashing reads machine state from the process state dir.
+  // Pin a fresh one so snapshot generation never reads the host's live database.
+  return withStateDirEnv("openclaw-prompt-snapshot-", async () => {
+    const codexApi = await loadCodexPromptSnapshotApi();
+    const scenarios = await createScenarios(codexApi);
+    const renderedScenarios: PromptSnapshotFile[] = [];
+    for (const scenario of scenarios) {
+      renderedScenarios.push({
+        path: path.join(CODEX_RUNTIME_HAPPY_PATH_PROMPT_SNAPSHOT_DIR, `${scenario.id}.md`),
+        content: await renderScenarioSnapshot(codexApi, scenario),
+      });
+    }
+    const files = [
+      {
+        path: path.join(CODEX_RUNTIME_HAPPY_PATH_PROMPT_SNAPSHOT_DIR, "README.md"),
+        content: renderReadme(scenarios),
+      },
+      ...renderedScenarios,
+      ...scenarios.map((scenario) => ({
+        path: path.join(CODEX_RUNTIME_HAPPY_PATH_PROMPT_SNAPSHOT_DIR, scenario.toolSnapshotFile),
+        content: stableJson(scenario.dynamicTools),
+      })),
+    ];
+    return files.map((file) => ({
+      path: file.path,
+      content: file.content.endsWith("\n") ? file.content : `${file.content}\n`,
+    }));
+  });
 }

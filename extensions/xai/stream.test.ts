@@ -1,174 +1,137 @@
-import type { StreamFn } from "@earendil-works/pi-agent-core";
-import type { Api, Context, Model } from "@earendil-works/pi-ai";
-import { streamSimpleOpenAIResponses } from "@earendil-works/pi-ai/openai-responses";
+import { streamSimple, type Model } from "openclaw/plugin-sdk/llm";
+import { asOptionalRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { describe, expect, it } from "vitest";
+import { XAI_BASE_URL } from "./model-definitions.js";
+import { resolveFastModeSupport } from "./provider-policy-api.js";
 import { applyXaiRuntimeModelCompat } from "./runtime-model-compat.js";
-import {
-  createXaiFastModeWrapper,
-  createXaiToolPayloadCompatibilityWrapper,
-  wrapXaiProviderStream,
-} from "./stream.js";
-import {
-  createXaiPayloadCaptureStream,
-  expectXaiFastToolStreamShaping,
-  runXaiGrok4ResponseStream,
-} from "./test-helpers.js";
-type XaiStreamApi = Extract<Api, "openai-completions" | "openai-responses">;
+import { wrapXaiProviderStream, wrapXaiSimpleCompletionStream } from "./stream.js";
+import { captureXaiRequest, xaiModel } from "./test-helpers.js";
 
-function captureWrappedModelId(params: {
-  modelId: string;
-  fastMode: boolean;
-  api?: XaiStreamApi;
-}): string {
-  let capturedModelId = "";
-  const baseStreamFn: StreamFn = (model) => {
-    capturedModelId = model.id;
-    return {} as ReturnType<StreamFn>;
-  };
+function patchPayload<T extends Record<string, unknown>>(
+  payload: T,
+  model: Partial<Model<"openai-responses">> = {},
+): T {
+  captureXaiRequest(xaiModel(model), { extraParams: { tool_stream: false }, payload });
+  return payload;
+}
 
-  const wrapped = createXaiFastModeWrapper(baseStreamFn, params.fastMode);
-  void wrapped(
-    {
-      api: params.api ?? "openai-responses",
+function project(
+  input: Array<Record<string, unknown>>,
+  model: Partial<Model<"openai-responses">> = {},
+) {
+  return patchPayload({ input: structuredClone(input) }, model).input;
+}
+
+function toolOutput(output: unknown, callId = "call_1") {
+  return { type: "function_call_output", call_id: callId, output };
+}
+
+const inputText = (text: string) => ({ type: "input_text", text });
+
+const imageMessage = (index: number, ...images: unknown[]) => ({
+  type: "message",
+  role: "user",
+  content: [inputText(`Image(s) from tool result #${index}:`), ...images],
+});
+
+const message = (role: string, content: string) => ({ type: "message", role, content });
+
+function toolCall(call_id: string) {
+  return { type: "function_call", call_id, name: "read", arguments: "{}" };
+}
+
+function imagePart(image_url = "data:image/png;base64,QUJDRA==") {
+  return { type: "input_image", image_url };
+}
+
+it.each([
+  { modelId: "grok-4-0709", target: "grok-4-fast", supported: true },
+  { modelId: "grok-4.3", target: "grok-4.3", supported: false },
+])("publishes the actual Fast mapping for $modelId", ({ modelId, target, supported }) => {
+  expect(
+    resolveFastModeSupport({
+      modelId,
       provider: "xai",
-      id: params.modelId,
-    } as Model<Extract<Api, "openai-completions" | "openai-responses">>,
-    { messages: [] } as Context,
-    {},
+      api: "openai-responses",
+      runtimeId: "openclaw",
+      requestCapabilities: { endpointClass: "xai-native", allowsAnthropicServiceTier: false },
+    }),
+  ).toBe(supported);
+  const capture = (fastMode: boolean | "ultrafast" | (() => "ultrafast")) =>
+    captureXaiRequest(xaiModel({ id: modelId }), { extraParams: { tool_stream: false, fastMode } })
+      .modelId;
+  expect([capture(true), capture("ultrafast"), capture(() => "ultrafast"), capture(false)]).toEqual(
+    [target, target, target, modelId],
   );
-
-  return capturedModelId;
-}
-
-function runXaiToolPayloadWrapper(params: {
-  payload: Record<string, unknown>;
-  api?: XaiStreamApi;
-  modelId?: string;
-  input?: string[];
-}) {
-  const baseStreamFn: StreamFn = (_model, _context, options) => {
-    options?.onPayload?.(params.payload, {} as Model<XaiStreamApi>);
-    return {} as ReturnType<StreamFn>;
-  };
-  const wrapped = createXaiToolPayloadCompatibilityWrapper(baseStreamFn);
-  const api = params.api ?? "openai-responses";
-
-  void wrapped(
-    {
-      api,
-      provider: "xai",
-      id:
-        params.modelId ??
-        (api === "openai-completions" ? "grok-4-1-fast-reasoning" : "grok-4-fast"),
-      reasoning: params.modelId ? !params.modelId.includes("non-reasoning") : true,
-      ...(params.input ? { input: params.input } : {}),
-    } as Model<XaiStreamApi>,
-    { messages: [] } as Context,
-    {},
-  );
-}
-
-async function captureXaiResponsesPayloadWithThinking(): Promise<Record<string, unknown>> {
-  const model = applyXaiRuntimeModelCompat({
-    api: "openai-responses",
-    provider: "xai",
-    id: "grok-4.3",
-    baseUrl: "https://api.x.ai/v1",
-    reasoning: true,
-    input: ["text", "image"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 1_000_000,
-    maxTokens: 64_000,
-  } as Model<"openai-responses">);
-
-  const payloadPromise = new Promise<Record<string, unknown>>((resolve, reject) => {
-    const timeout = setTimeout(
-      () => reject(new Error("provider payload callback was not invoked")),
-      1_000,
-    );
-    const stream = streamSimpleOpenAIResponses(
-      model,
-      { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
-      {
-        apiKey: "test-api-key",
-        cacheRetention: "none",
-        reasoning: "low",
-        onPayload: (payload) => {
-          clearTimeout(timeout);
-          resolve(structuredClone(payload as Record<string, unknown>));
-          throw new Error("stop after payload capture");
-        },
-      },
-    );
-    void stream.result();
-  });
-
-  return await payloadPromise;
-}
+});
 
 describe("xai stream wrappers", () => {
-  it("rewrites supported Grok models to fast variants when fast mode is enabled", () => {
-    expect(captureWrappedModelId({ modelId: "grok-3", fastMode: true })).toBe("grok-3-fast");
-    expect(
-      captureWrappedModelId({
-        modelId: "grok-3",
-        fastMode: true,
-        api: "openai-completions",
+  it("adds the Grok OAuth proxy request contract", () => {
+    const id = "grok-4.7";
+    const captured = captureXaiRequest(
+      xaiModel({
+        id,
+        name: "Subscription default",
+        input: ["text"],
+        params: { canonicalModelId: "grok-fixture-unselected" },
+        baseUrl: "https://cli-chat-proxy.grok.com/v1",
       }),
-    ).toBe("grok-3-fast");
-    expect(captureWrappedModelId({ modelId: "grok-4", fastMode: true })).toBe("grok-4-fast");
-    expect(
-      captureWrappedModelId({
-        modelId: "grok-3",
-        fastMode: true,
-        api: "openai-responses",
+      {
+        extraParams: { tool_stream: false },
+        headers: { "X-XAI-Token-Auth": "operator-value", "X-Existing": "kept", "x-delete": null },
+      },
+    );
+
+    expect(captured.modelId).toBe(id);
+    expect(captured.headers).toEqual({
+      "X-Existing": "kept",
+      "x-delete": null,
+      "x-grok-client-version": "1.0.13",
+      "x-grok-model-override": id,
+      "X-XAI-Token-Auth": "xai-grok-cli",
+    });
+  });
+
+  it("does not add Grok OAuth headers for a lookalike host", () => {
+    const { headers } = captureXaiRequest(
+      xaiModel({ id: "grok-4.5", baseUrl: "https://cli-chat-proxy.grok.com.example/v1" }),
+      { extraParams: { tool_stream: false }, headers: { "X-Existing": "kept" } },
+    );
+    expect(headers).toEqual({ "X-Existing": "kept" });
+  });
+
+  it("applies the Grok OAuth proxy contract to simple completions", () => {
+    const captured = captureXaiRequest(
+      xaiModel({
+        id: "grok-4.7",
+        reasoning: false,
+        baseUrl: "https://cli-chat-proxy.grok.com/v1",
       }),
-    ).toBe("grok-3-fast");
+      {
+        extraParams: { tool_stream: false },
+        headers: { "X-Existing": "kept" },
+        payload: { reasoning: { effort: "high" }, include: [] },
+        wrap: (ctx) => wrapXaiSimpleCompletionStream(ctx),
+      },
+    );
+
+    expect(captured.headers).toEqual({
+      "X-Existing": "kept",
+      "x-grok-client-version": "1.0.13",
+      "x-grok-model-override": "grok-4.7",
+      "X-XAI-Token-Auth": "xai-grok-cli",
+    });
+    expect(captured.payload).not.toHaveProperty("reasoning");
   });
 
-  it("leaves unsupported or disabled models unchanged", () => {
-    expect(captureWrappedModelId({ modelId: "grok-3-fast", fastMode: true })).toBe("grok-3-fast");
-    expect(captureWrappedModelId({ modelId: "grok-3", fastMode: false })).toBe("grok-3");
-  });
-
-  it("composes the xai provider stream chain from extra params", () => {
-    const capture = createXaiPayloadCaptureStream();
-
-    const wrapped = wrapXaiProviderStream({
-      streamFn: capture.streamFn,
-      extraParams: { fastMode: true },
-    } as never);
-
-    runXaiGrok4ResponseStream(wrapped);
-    expectXaiFastToolStreamShaping(capture);
-  });
-
-  it("strips unsupported strict and reasoning controls from tool payloads", () => {
-    const payload = {
-      reasoning: "high",
-      reasoningEffort: "high",
-      reasoning_effort: "high",
-      tools: [
-        {
-          type: "function",
-          function: {
-            name: "write",
-            parameters: { type: "object", properties: {} },
-            strict: true,
-          },
-        },
-      ],
-    };
-    runXaiToolPayloadWrapper({
-      payload,
-      api: "openai-completions",
-      modelId: "grok-4-fast-non-reasoning",
+  it("leaves simple completions to the public xAI endpoint unchanged", () => {
+    const captured = captureXaiRequest(xaiModel({ id: "grok-4.5", baseUrl: XAI_BASE_URL }), {
+      extraParams: { tool_stream: false },
+      headers: { "X-Existing": "kept" },
+      wrap: (ctx) => wrapXaiSimpleCompletionStream(ctx),
     });
 
-    expect(payload).not.toHaveProperty("reasoning");
-    expect(payload).not.toHaveProperty("reasoningEffort");
-    expect(payload).not.toHaveProperty("reasoning_effort");
-    expect(payload.tools[0]?.function).not.toHaveProperty("strict");
+    expect(captured.headers).toEqual({ "X-Existing": "kept" });
   });
 
   it("strips unsupported reasoning controls from non-reasoning xai payloads", () => {
@@ -177,234 +140,184 @@ describe("xai stream wrappers", () => {
       reasoningEffort: "high",
       reasoning_effort: "high",
     };
-    runXaiToolPayloadWrapper({ payload, modelId: "grok-4-fast-non-reasoning" });
+    patchPayload(payload, { id: "grok-4-fast-non-reasoning", reasoning: false });
 
-    expect(payload).not.toHaveProperty("reasoning");
-    expect(payload).not.toHaveProperty("reasoningEffort");
-    expect(payload).not.toHaveProperty("reasoning_effort");
+    expect(payload).toEqual({});
   });
 
-  it("passes reasoning controls through for reasoning-capable xai payloads", () => {
+  it("merges encrypted reasoning include with existing include entries", () => {
     const payload: Record<string, unknown> = {
-      reasoning: { effort: "high" },
-      reasoningEffort: "high",
-      reasoning_effort: "high",
+      include: ["file_search_call.results"],
     };
-    runXaiToolPayloadWrapper({ payload, modelId: "grok-4.3" });
+    patchPayload(payload, { id: "grok-build-0.1" });
 
-    expect(payload.reasoning).toEqual({ effort: "high" });
-    expect(payload.reasoningEffort).toBe("high");
-    expect(payload.reasoning_effort).toBe("high");
+    expect(payload.include).toEqual(["file_search_call.results", "reasoning.encrypted_content"]);
   });
 
-  it("strips reasoning controls when compat disables reasoning effort", () => {
-    const payload: Record<string, unknown> = {
-      reasoning: { effort: "high" },
-      reasoningEffort: "high",
-      reasoning_effort: "high",
-    };
-    const baseStreamFn: StreamFn = (model, _context, options) => {
-      options?.onPayload?.(payload, model);
-      return {} as ReturnType<StreamFn>;
-    };
-    const wrapped = createXaiToolPayloadCompatibilityWrapper(baseStreamFn);
-
-    void wrapped(
-      {
-        api: "openai-responses",
+  it.each([
+    ["grok-4.7", "xhigh", { effort: "xhigh", summary: "auto" }],
+    ["grok-4.3", "off", { effort: "none" }],
+    ["grok-4.20-0309-reasoning", "off", undefined],
+  ] as const)(
+    "preserves %s %s at the final xAI Responses payload boundary",
+    async (modelId, thinking, expectedReasoning) => {
+      const model = applyXaiRuntimeModelCompat(xaiModel({ id: modelId, baseUrl: XAI_BASE_URL }));
+      const wrapped = wrapXaiProviderStream({
         provider: "xai",
-        id: "grok-4.20-beta-latest-reasoning",
-        reasoning: true,
-        compat: { supportsReasoningEffort: false },
-      } as unknown as Model<"openai-responses">,
-      { messages: [] } as Context,
-      {},
+        modelId,
+        model,
+        streamFn: streamSimple,
+      });
+      if (!wrapped) {
+        throw new Error("expected the xAI stream wrapper");
+      }
+      let captured: Record<string, unknown> | undefined;
+      const stream = await wrapped(
+        model,
+        { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
+        {
+          apiKey: "test-api-key",
+          cacheRetention: "none",
+          reasoning: thinking,
+          onPayload: (payload) => {
+            captured = asOptionalRecord(structuredClone(payload));
+            throw new Error("stop after payload capture");
+          },
+        },
+      );
+      await stream.result();
+      expect(captured?.reasoning).toEqual(expectedReasoning);
+      expect(captured?.include).toEqual(["reasoning.encrypted_content"]);
+    },
+    10_000,
+  );
+
+  it.each(["png", "gif", "broken"] as const)("projects native images: %s", async (kind) => {
+    const gif =
+      kind === "broken"
+        ? "data:image/gif;base64,R0lGODlhIGJyb2tlbg=="
+        : "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+    const callId = `${"a".repeat(63)}🙈`;
+    const part = Object.freeze({ ...imagePart(kind === "png" ? undefined : gif), detail: "auto" });
+    const input = [toolOutput([inputText("Read image"), part], callId)];
+    const capture = captureXaiRequest(
+      xaiModel({ provider: "x-ai", baseUrl: ` ${XAI_BASE_URL}/// ` }),
+      { extraParams: { tool_stream: false }, payload: { input } },
     );
-
-    expect(payload).not.toHaveProperty("reasoning");
-    expect(payload).not.toHaveProperty("reasoningEffort");
-    expect(payload).not.toHaveProperty("reasoning_effort");
+    if (kind === "broken") {
+      await expect(capture.payloadResult).rejects.toThrow();
+      return;
+    }
+    const result = asOptionalRecord((await capture.payloadResult) ?? capture.payload);
+    const jpegUrl = expect.stringMatching(/^data:image\/jpeg;base64,\/9j\//);
+    const expected = kind === "gif" ? { ...part, image_url: jpegUrl } : part;
+    expect(result?.input).toEqual([toolOutput([inputText("Read image"), expected], callId)]);
   });
 
-  it("keeps native xAI Responses thinking efforts before pi-ai dispatches payloads", async () => {
-    const payload = await captureXaiResponsesPayloadWithThinking();
-
-    expect(payload.reasoning).toEqual({ effort: "low", summary: "auto" });
-    expect(payload.include).toEqual(["reasoning.encrypted_content"]);
+  it("preserves explicit null payload replacements", async () => {
+    const capture = captureXaiRequest(xaiModel(), { onPayload: () => null });
+    expect(await capture.payloadResult).toBeNull();
   });
 
-  it("moves image-bearing tool results out of function_call_output payloads", () => {
-    const payload: Record<string, unknown> = {
-      input: [
-        {
-          type: "function_call_output",
-          call_id: "call_1",
-          output: [
-            { type: "input_text", text: "Read image" },
-            {
-              type: "input_image",
-              detail: "auto",
-              image_url: "data:image/png;base64,QUJDRA==",
-            },
-          ],
-        },
-      ],
+  it("keeps parallel compatibility image history as a prefix across turns", () => {
+    const image = {
+      type: "input_image",
+      source: { type: "base64", media_type: "image/png", data: "QUJDRA==" },
     };
-    runXaiToolPayloadWrapper({ payload, input: ["text", "image"] });
+    const result = toolOutput([inputText("Read image"), image], "call_image");
+    const group = [result, toolOutput("No image", "call_text")];
+    const history = [
+      message("user", "Read the files"),
+      toolCall("call_image"),
+      toolCall("call_text"),
+      ...group,
+    ];
+    const first = project(history);
+    const nextTurns = [
+      message("assistant", "I read the files."),
+      message("user", "Read another image"),
+      toolCall("call_next"),
+      { ...result, call_id: "call_next" },
+    ];
+    const next = project([...history, ...nextTurns]);
 
-    expect(payload.input).toEqual([
-      {
-        type: "function_call_output",
-        call_id: "call_1",
-        output: "Read image",
-      },
-      {
-        type: "message",
-        role: "user",
-        content: [
-          { type: "input_text", text: "Attached image(s) from tool result:" },
-          {
-            type: "input_image",
-            detail: "auto",
-            image_url: "data:image/png;base64,QUJDRA==",
-          },
-        ],
-      },
+    // Compare the actual serialized message prefix, including the image bytes.
+    expect(JSON.stringify(next.slice(0, first.length))).toBe(JSON.stringify(first));
+    expect(first.slice(-group.length - 1)).toEqual([
+      { ...result, output: "Read image" },
+      group[1],
+      imageMessage(1, image),
+    ]);
+    expect(next.at(-1)).toEqual(imageMessage(group.length + 1, image));
+    expect(project(next)).toEqual(next);
+
+    // Compaction replaces old history; the retained tail establishes a fresh prefix.
+    const compactedHistory = [message("user", "Summary: the first files were read."), ...nextTurns];
+    const compacted = project(compactedHistory);
+    expect(compacted.at(-1)).toEqual(first.at(-1));
+    expect(compacted).toHaveLength(compactedHistory.length + 1);
+    expect(
+      project([
+        ...compactedHistory,
+        message("assistant", "The next image is blue."),
+        message("user", "Thanks"),
+      ]).slice(0, compacted.length),
+    ).toEqual(compacted);
+  });
+
+  it("preserves interleaved text and image references for image placeholders", () => {
+    const firstImage = {
+      type: "input_image",
+      source: { type: "url", url: "https://example.com/first.png" },
+    };
+    const secondImage = imagePart("data:image/png;base64,QkJCQg==");
+    const originalParts = [inputText(""), firstImage, inputText(""), secondImage];
+    const originalBytes = JSON.stringify(originalParts);
+    const payload = {
+      input: [toolOutput(originalParts, "call_1")],
+    };
+    patchPayload(payload);
+
+    const input = payload.input as Array<Record<string, unknown>>;
+    expect(input[0]).toEqual(toolOutput("(see attached image)"));
+    expect(input[1]).toEqual(imageMessage(1, firstImage, secondImage));
+    expect(JSON.stringify(originalParts)).toBe(originalBytes);
+  });
+
+  it("counts every function output before replaying sparse images for the Grok OAuth proxy", () => {
+    const callIds = [
+      "x".repeat(64) + "a",
+      "a".repeat(63) + "🙈",
+      ...["c", "d"].map((suffix) => `${"x".repeat(64)}${suffix}`),
+    ];
+    const firstImage = { ...imagePart("data:image/png;base64,QUFBQQ=="), detail: "auto" };
+    const secondImage = { ...firstImage, image_url: "data:image/png;base64,QkJCQg==" };
+    const input = [
+      message("user", "Read the tool results"),
+      toolOutput("No image", callIds[0]),
+      toolOutput([inputText("first"), structuredClone(firstImage)], callIds[1]),
+      toolOutput([inputText("Still no image")], callIds[2]),
+      toolOutput([inputText("second"), structuredClone(secondImage)], callIds[3]),
+    ];
+    expect(project(input, { baseUrl: "https://cli-chat-proxy.grok.com/v1" })).toEqual([
+      message("user", "Read the tool results"),
+      toolOutput("No image", callIds[0]),
+      toolOutput("first", callIds[1]),
+      toolOutput("Still no image", callIds[2]),
+      toolOutput("second", callIds[3]),
+      imageMessage(2, firstImage, inputText("Image(s) from tool result #4:"), secondImage),
     ]);
   });
 
-  it("replays source-based input_image parts from tool results", () => {
-    const payload: Record<string, unknown> = {
-      input: [
-        {
-          type: "function_call_output",
-          call_id: "call_1",
-          output: [
-            { type: "input_text", text: "Read image" },
-            {
-              type: "input_image",
-              source: {
-                type: "base64",
-                media_type: "image/png",
-                data: "QUJDRA==",
-              },
-            },
-          ],
-        },
-      ],
-    };
-    runXaiToolPayloadWrapper({ payload, input: ["text", "image"] });
-
-    expect(payload.input).toEqual([
-      {
-        type: "function_call_output",
-        call_id: "call_1",
-        output: "Read image",
-      },
-      {
-        type: "message",
-        role: "user",
-        content: [
-          { type: "input_text", text: "Attached image(s) from tool result:" },
-          {
-            type: "input_image",
-            source: {
-              type: "base64",
-              media_type: "image/png",
-              data: "QUJDRA==",
-            },
-          },
-        ],
-      },
-    ]);
-  });
-
-  it("keeps multiple tool outputs contiguous before replaying collected images", () => {
-    const payload: Record<string, unknown> = {
-      input: [
-        {
-          type: "function_call_output",
-          call_id: "call_1",
-          output: [
-            { type: "input_text", text: "first" },
-            {
-              type: "input_image",
-              detail: "auto",
-              image_url: "data:image/png;base64,QUFBQQ==",
-            },
-          ],
-        },
-        {
-          type: "function_call_output",
-          call_id: "call_2",
-          output: [
-            { type: "input_text", text: "second" },
-            {
-              type: "input_image",
-              detail: "auto",
-              image_url: "data:image/png;base64,QkJCQg==",
-            },
-          ],
-        },
-      ],
-    };
-    runXaiToolPayloadWrapper({ payload, input: ["text", "image"] });
-
-    expect(payload.input).toEqual([
-      {
-        type: "function_call_output",
-        call_id: "call_1",
-        output: "first",
-      },
-      {
-        type: "function_call_output",
-        call_id: "call_2",
-        output: "second",
-      },
-      {
-        type: "message",
-        role: "user",
-        content: [
-          { type: "input_text", text: "Attached image(s) from tool result:" },
-          {
-            type: "input_image",
-            detail: "auto",
-            image_url: "data:image/png;base64,QUFBQQ==",
-          },
-          {
-            type: "input_image",
-            detail: "auto",
-            image_url: "data:image/png;base64,QkJCQg==",
-          },
-        ],
-      },
-    ]);
-  });
-
-  it("drops image blocks and uses fallback text for models without image input", () => {
-    const payload: Record<string, unknown> = {
-      input: [
-        {
-          type: "function_call_output",
-          call_id: "call_1",
-          output: [
-            {
-              type: "input_image",
-              detail: "auto",
-              image_url: "data:image/png;base64,QUJDRA==",
-            },
-          ],
-        },
-      ],
-    };
-    runXaiToolPayloadWrapper({ payload, input: ["text"] });
-
-    expect(payload.input).toEqual([
-      {
-        type: "function_call_output",
-        call_id: "call_1",
-        output: "(see attached image)",
-      },
-    ]);
-  });
+  it.each([
+    ["image", { ...imagePart(), detail: "auto" }, "call_1"],
+    ["audio", { type: "input_audio", mimeType: "audio/wav", data: "QUJDRA==" }, "call_audio"],
+  ] as const)(
+    "uses %s fallback text without forwarding unsupported media",
+    (kind, part, callId) => {
+      expect(project([toolOutput([part], callId)], { input: ["text"] })).toEqual([
+        toolOutput(`(see attached ${kind})`, callId),
+      ]);
+    },
+  );
 });

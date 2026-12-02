@@ -1,40 +1,47 @@
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { collectChannelSchemaMetadata } from "../config/channel-config-metadata.js";
-import { collectBundledChannelConfigs } from "./bundled-channel-config-metadata.js";
+import { collectChannelSchemaMetadataCore } from "../config/channel-config-metadata.js";
+import type { PluginInstallRecord } from "../config/types.plugins.js";
+import { collectBundledChannelConfigsCore } from "./bundled-channel-config-metadata.js";
+import { recordPluginCandidateInstallOwner } from "./candidate-install-owner.js";
 import type { PluginCandidate } from "./discovery.js";
-import { loadPluginManifestRegistry } from "./manifest-registry.js";
-import type { OpenClawPackageManifest } from "./manifest.js";
-import { cleanupTrackedTempDirs, makeTrackedTempDir } from "./test-helpers/fs-fixtures.js";
+import { resolvePluginManifestInstallOwner } from "./manifest-install-owner.js";
+import { loadPluginManifestRegistryCore, type PluginManifestRecord } from "./manifest-registry.js";
+import { createPluginCache, withPluginCache } from "./plugin-cache.js";
+import {
+  cleanupTrackedTempDirs,
+  makeTrackedTempDir,
+  mkdirSafeDir as mkdirSafe,
+} from "./test-helpers/fs-fixtures.js";
 
 vi.unmock("../version.js");
 
 const tempDirs: string[] = [];
-
-function chmodSafeDir(dir: string) {
-  if (process.platform === "win32") {
-    return;
-  }
-  fs.chmodSync(dir, 0o755);
-}
-
-function mkdirSafe(dir: string) {
-  fs.mkdirSync(dir, { recursive: true });
-  chmodSafeDir(dir);
-}
-
 function makeTempDir() {
   return makeTrackedTempDir("openclaw-manifest-registry", tempDirs);
 }
 
-function writeManifest(dir: string, manifest: Record<string, unknown>) {
-  fs.writeFileSync(path.join(dir, "openclaw.plugin.json"), JSON.stringify(manifest), "utf-8");
+function makeOpenClawDevSourceRoot() {
+  const root = makeTempDir();
+  writeTextFile(root, "package.json", { name: "openclaw" });
+  writeTextFile(root, "pnpm-workspace.yaml", "packages: [extensions/*]\n");
+  mkdirSafe(path.join(root, "src"));
+  mkdirSafe(path.join(root, "extensions"));
+  return root;
 }
 
-function writeTextFile(rootDir: string, relativePath: string, value: string) {
+function writeManifest(dir: string, manifest: Record<string, unknown>) {
+  writeTextFile(dir, "openclaw.plugin.json", { configSchema: { type: "object" }, ...manifest });
+}
+
+function writeTextFile(rootDir: string, relativePath: string, value: string | object) {
   mkdirSafe(path.dirname(path.join(rootDir, relativePath)));
-  fs.writeFileSync(path.join(rootDir, relativePath), value, "utf-8");
+  fs.writeFileSync(
+    path.join(rootDir, relativePath),
+    typeof value === "string" ? value : JSON.stringify(value),
+    "utf-8",
+  );
 }
 
 function setupBundleFixture(params: {
@@ -55,40 +62,89 @@ function setupBundleFixture(params: {
   }
 }
 
-function createPluginCandidate(params: {
-  idHint: string;
-  rootDir: string;
-  sourceName?: string;
-  origin: "bundled" | "global" | "workspace" | "config";
-  format?: "openclaw" | "bundle";
-  bundleFormat?: "codex" | "claude" | "cursor";
-  packageName?: string;
-  packageVersion?: string;
-  packageManifest?: OpenClawPackageManifest;
-  packageDir?: string;
-  bundledManifest?: PluginCandidate["bundledManifest"];
-  bundledManifestPath?: string;
-}): PluginCandidate {
+function createPluginCandidate(
+  idHint: string,
+  rootDir: string,
+  origin: PluginCandidate["origin"],
+  options: Partial<
+    Pick<
+      PluginCandidate,
+      | "format"
+      | "bundleFormat"
+      | "packageName"
+      | "packageVersion"
+      | "packageManifest"
+      | "packageDir"
+    >
+  > & { sourceName?: string; installOwner?: string } = {},
+): PluginCandidate {
+  const { sourceName = "index.ts", installOwner, ...metadata } = options;
+  return recordPluginCandidateInstallOwner(
+    { idHint, rootDir, origin, source: path.join(rootDir, sourceName), ...metadata },
+    installOwner,
+  );
+}
+
+function makePluginDir(id: string, metadata: Record<string, unknown> = {}) {
+  const dir = makeTempDir();
+  writeManifest(dir, { id, ...metadata });
+  return dir;
+}
+
+function officialInstallRecord(
+  source: "npm" | "clawhub",
+  installPath: string,
+  overrides: Partial<PluginInstallRecord> = {},
+): PluginInstallRecord {
+  const name = source === "npm" ? "@openclaw/diffs" : "@openclaw/msteams";
   return {
-    idHint: params.idHint,
-    source: path.join(params.rootDir, params.sourceName ?? "index.ts"),
-    rootDir: params.rootDir,
-    origin: params.origin,
-    format: params.format,
-    bundleFormat: params.bundleFormat,
-    packageName: params.packageName,
-    packageVersion: params.packageVersion,
-    packageManifest: params.packageManifest,
-    packageDir: params.packageDir,
-    bundledManifest: params.bundledManifest,
-    bundledManifestPath: params.bundledManifestPath,
+    source,
+    installPath,
+    ...(source === "clawhub"
+      ? {
+          spec: `clawhub:${name}`,
+          clawhubUrl: "https://clawhub.ai",
+          clawhubPackage: name,
+          clawhubChannel: "official",
+        }
+      : {
+          spec: name,
+          resolvedName: name,
+          resolvedVersion: "2026.7.16",
+          resolvedSpec: `${name}@2026.7.16`,
+        }),
+    ...overrides,
   };
 }
 
-function loadRegistry(candidates: PluginCandidate[]) {
-  return loadPluginManifestRegistry({
-    candidates,
+function officialCandidate(id: string, dir: string, origin: PluginCandidate["origin"] = "global") {
+  return createPluginCandidate(id, dir, origin, {
+    packageName: `@openclaw/${id}`,
+    installOwner: id,
   });
+}
+
+function loadOfficialRegistry(
+  id: string,
+  dir: string,
+  record: PluginInstallRecord,
+  origins: PluginCandidate["origin"][] = ["global"],
+) {
+  return loadPluginManifestRegistryCore({
+    installRecords: { [id]: record },
+    candidates: origins.map((origin) => officialCandidate(id, dir, origin)),
+  });
+}
+
+function resolveOfficialTrust(source: "npm" | "clawhub", overrides: Partial<PluginInstallRecord>) {
+  const id = source === "npm" ? "diffs" : "msteams";
+  const dir = makePluginDir(id);
+  const record = officialInstallRecord(source, dir, overrides);
+  return loadOfficialRegistry(id, dir, record).plugins[0]?.trustedOfficialInstall;
+}
+
+function loadRegistry(candidates: PluginCandidate[]) {
+  return loadPluginManifestRegistryCore({ candidates });
 }
 
 function hermeticEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
@@ -100,266 +156,82 @@ function hermeticEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   };
 }
 
-function countDuplicateWarnings(registry: ReturnType<typeof loadPluginManifestRegistry>): number {
+type Registry = ReturnType<typeof loadPluginManifestRegistryCore>;
+
+function countDuplicateWarnings(registry: Registry): number {
   return registry.diagnostics.filter(
     (diagnostic) =>
       diagnostic.level === "warn" && diagnostic.message?.includes("duplicate plugin id"),
   ).length;
 }
 
-function hasPluginIdMismatchWarning(
-  registry: ReturnType<typeof loadPluginManifestRegistry>,
-): boolean {
-  return registry.diagnostics.some((diagnostic) =>
-    diagnostic.message.includes("plugin id mismatch"),
-  );
-}
-
-function expectRegistryDiagnosticContains(
-  registry: ReturnType<typeof loadPluginManifestRegistry>,
-  fragment: string,
-) {
+function expectRegistryDiagnosticContains(registry: Registry, fragment: string) {
   expect(registry.diagnostics.map((diag) => diag.message).join("\n")).toContain(fragment);
 }
 
-function expectNoRegistryDiagnosticContains(
-  registry: ReturnType<typeof loadPluginManifestRegistry>,
-  fragment: string,
-) {
+function expectNoRegistryDiagnosticContains(registry: Registry, fragment: string) {
   expect(registry.diagnostics.map((diag) => diag.message).join("\n")).not.toContain(fragment);
 }
 
-function requireRecord(value: unknown, label: string): Record<string, unknown> {
-  expect(
-    typeof value === "object" && value !== null && !Array.isArray(value),
-    `${label} object`,
-  ).toBe(true);
-  return value as Record<string, unknown>;
-}
-
-function expectRecordFields(
-  value: unknown,
-  label: string,
-  expected: Record<string, unknown>,
-): Record<string, unknown> {
-  const record = requireRecord(value, label);
-  for (const [key, expectedValue] of Object.entries(expected)) {
-    expect(record[key], `${label}.${key}`).toEqual(expectedValue);
-  }
-  return record;
-}
-
-function expectArrayIncludesAll(value: unknown, expected: readonly unknown[], label: string) {
-  expect(Array.isArray(value), `${label} array`).toBe(true);
-  for (const item of expected) {
-    expect(value as unknown[], `${label} item ${String(item)}`).toContain(item);
-  }
-}
-
 function expectDiagnosticFields(
-  registry: ReturnType<typeof loadPluginManifestRegistry>,
+  registry: Registry,
   expected: { level?: string; pluginId?: string; source?: string; messageIncludes?: string },
 ) {
-  const diagnostic = registry.diagnostics.find((entry) => {
-    if (expected.level && entry.level !== expected.level) {
-      return false;
-    }
-    if (expected.pluginId && entry.pluginId !== expected.pluginId) {
-      return false;
-    }
-    if (expected.source && entry.source !== expected.source) {
-      return false;
-    }
-    if (expected.messageIncludes && !entry.message.includes(expected.messageIncludes)) {
-      return false;
-    }
-    return true;
-  });
-  if (!diagnostic) {
-    throw new Error(`Expected diagnostic ${expected.messageIncludes ?? ""}`);
-  }
+  const { messageIncludes, ...fields } = expected;
+  expect(registry.diagnostics).toContainEqual(
+    expect.objectContaining({
+      ...fields,
+      ...(messageIncludes ? { message: expect.stringContaining(messageIncludes) } : {}),
+    }),
+  );
 }
 
-function prepareLinkedManifestFixture(params: { id: string; mode: "symlink" | "hardlink" }): {
-  rootDir: string;
-  linked: boolean;
-} {
-  const rootDir = makeTempDir();
-  const outsideDir = makeTempDir();
-  const outsideManifest = path.join(outsideDir, "openclaw.plugin.json");
-  const linkedManifest = path.join(rootDir, "openclaw.plugin.json");
-  fs.writeFileSync(path.join(rootDir, "index.ts"), "export default function () {}", "utf-8");
-  fs.writeFileSync(
-    outsideManifest,
-    JSON.stringify({ id: params.id, configSchema: { type: "object" } }),
-    "utf-8",
-  );
-
+function linkFile(mode: "symlink" | "hardlink", source: string, target: string) {
   try {
-    if (params.mode === "symlink") {
-      fs.symlinkSync(outsideManifest, linkedManifest);
-    } else {
-      fs.linkSync(outsideManifest, linkedManifest);
+    (mode === "symlink" ? fs.symlinkSync : fs.linkSync)(source, target);
+    return true;
+  } catch (error) {
+    if (
+      mode === "symlink" ||
+      (error instanceof Error && "code" in error && error.code === "EXDEV")
+    ) {
+      return false;
     }
-    return { rootDir, linked: true };
-  } catch (err) {
-    if (params.mode === "symlink") {
-      return { rootDir, linked: false };
-    }
-    if ((err as NodeJS.ErrnoException).code === "EXDEV") {
-      return { rootDir, linked: false };
-    }
-    throw err;
+    throw error;
   }
 }
 
-function loadSingleCandidateRegistry(params: {
-  idHint: string;
-  rootDir: string;
-  origin: "bundled" | "global" | "workspace" | "config";
-}) {
-  return loadRegistry([
-    createPluginCandidate({
-      idHint: params.idHint,
-      rootDir: params.rootDir,
-      origin: params.origin,
-    }),
-  ]);
-}
-
-function loadRegistryForMinHostVersionCase(params: {
-  rootDir: string;
-  minHostVersion: string;
-  env?: NodeJS.ProcessEnv;
-}) {
-  return loadPluginManifestRegistry({
-    ...(params.env ? { env: params.env } : {}),
-    candidates: [
-      createPluginCandidate({
-        idHint: "synology-chat",
-        rootDir: params.rootDir,
-        packageDir: params.rootDir,
-        origin: "global",
-        packageManifest: {
-          install: {
-            npmSpec: "@openclaw/synology-chat",
-            minHostVersion: params.minHostVersion,
-          },
-        },
-      }),
-    ],
-  });
-}
-
-function hasUnsafeManifestDiagnostic(registry: ReturnType<typeof loadPluginManifestRegistry>) {
-  return registry.diagnostics.some((diag) => diag.message.includes("unsafe plugin manifest path"));
-}
-
-function expectUnsafeWorkspaceManifestRejected(params: {
-  id: string;
-  mode: "symlink" | "hardlink";
-}) {
-  const fixture = prepareLinkedManifestFixture({ id: params.id, mode: params.mode });
-  if (!fixture.linked) {
-    return;
-  }
-  const registry = loadSingleCandidateRegistry({
-    idHint: params.id,
-    rootDir: fixture.rootDir,
-    origin: "workspace",
-  });
-  expect(registry.plugins).toHaveLength(0);
-  expect(hasUnsafeManifestDiagnostic(registry)).toBe(true);
-}
-
-function createDuplicateCandidateRegistry(params: {
-  pluginId: string;
-  duplicateOrigin: "global" | "workspace";
-}) {
-  const bundledDir = makeTempDir();
-  const duplicateDir = makeTempDir();
-  const manifest = { id: params.pluginId, configSchema: { type: "object" } };
-  writeManifest(bundledDir, manifest);
-  writeManifest(duplicateDir, manifest);
-
-  return loadPluginManifestRegistry({
-    candidates: [
-      createPluginCandidate({
-        idHint: params.pluginId,
-        rootDir: bundledDir,
-        origin: "bundled",
-      }),
-      createPluginCandidate({
-        idHint: params.pluginId,
-        rootDir: duplicateDir,
-        origin: params.duplicateOrigin,
-      }),
-    ],
-  });
-}
-
-function createManifestPluginRoot(params: {
-  baseDir: string;
-  pluginId: string;
-  name: string;
-  relativePath?: string;
-}) {
-  const pluginRoot = path.join(
-    params.baseDir,
-    ...(params.relativePath ? [params.relativePath] : []),
-  );
-  mkdirSafe(pluginRoot);
-  writeManifest(pluginRoot, {
-    id: params.pluginId,
-    name: params.name,
-    configSchema: { type: "object" },
-  });
-  fs.writeFileSync(path.join(pluginRoot, "index.ts"), "export default {}", "utf-8");
-  return pluginRoot;
-}
-
-function loadBundleRegistry(params: {
-  idHint: string;
-  bundleFormat: "codex" | "claude" | "cursor";
-  setup: (bundleDir: string) => void;
-}) {
-  const bundleDir = makeTempDir();
-  params.setup(bundleDir);
-  return loadRegistry([
-    createPluginCandidate({
-      idHint: params.idHint,
-      rootDir: bundleDir,
-      origin: "global",
-      format: "bundle",
-      bundleFormat: params.bundleFormat,
-    }),
-  ]);
-}
-
-function expectPluginRoot(
-  registry: ReturnType<typeof loadPluginManifestRegistry>,
-  pluginId: string,
+function loadSingleCandidateRegistry(
+  idHint: string,
+  rootDir: string,
+  origin: PluginCandidate["origin"],
 ) {
-  const plugin = registry.plugins.find((entry) => entry.id === pluginId);
-  if (!plugin) {
-    throw new Error(`expected plugin ${pluginId} in manifest registry`);
-  }
-  return plugin.rootDir;
+  return loadRegistry([createPluginCandidate(idHint, rootDir, origin)]);
 }
 
-function expectCachedPluginRoot(params: {
-  first: ReturnType<typeof loadPluginManifestRegistry>;
-  second: ReturnType<typeof loadPluginManifestRegistry>;
-  pluginId: string;
-  firstRoot: string;
-  secondRoot: string;
+function compatibilityCandidate({
+  rootDir,
+  minHostVersion = ">=2026.4.25",
+  pluginApi,
+  origin = "global",
+  idHint = "synology-chat",
+}: {
+  rootDir: string;
+  minHostVersion?: string;
+  pluginApi?: unknown;
+  origin?: PluginCandidate["origin"];
+  idHint?: string;
 }) {
-  expect(fs.realpathSync(expectPluginRoot(params.first, params.pluginId))).toBe(
-    fs.realpathSync(params.firstRoot),
-  );
-  expect(fs.realpathSync(expectPluginRoot(params.second, params.pluginId))).toBe(
-    fs.realpathSync(params.secondRoot),
-  );
+  return createPluginCandidate(idHint, rootDir, origin, {
+    packageDir: rootDir,
+    packageManifest: {
+      install: {
+        npmSpec: `@openclaw/${idHint}`,
+        minHostVersion,
+      },
+      ...(pluginApi === undefined ? {} : { compat: { pluginApi: pluginApi as string } }),
+    },
+  });
 }
 
 afterEach(() => {
@@ -368,298 +240,411 @@ afterEach(() => {
 });
 
 describe("loadPluginManifestRegistry", () => {
-  it("reflects plugin manifest changes on the next registry load", () => {
-    const stateDir = makeTempDir();
+  it("keeps manifest and artwork facts stable until a fresh operation reads changes", () => {
+    const stateDir = fs.realpathSync(makeTempDir());
     const pluginDir = path.join(stateDir, "extensions", "cached-manifest");
     mkdirSafe(pluginDir);
-    fs.writeFileSync(path.join(pluginDir, "index.js"), "export default function () {}", "utf-8");
-    fs.writeFileSync(
-      path.join(pluginDir, "package.json"),
-      JSON.stringify({
-        name: "@openclaw/cached-manifest",
-        openclaw: { extensions: ["./index.js"] },
-      }),
-      "utf-8",
-    );
+    writeTextFile(pluginDir, "index.js", "export default function () {}");
+    writeTextFile(pluginDir, "package.json", {
+      name: "@openclaw/cached-manifest",
+      openclaw: { extensions: ["./index.js"] },
+    });
     const manifestPath = path.join(pluginDir, "openclaw.plugin.json");
-    writeManifest(pluginDir, {
-      id: "cached-manifest",
-      name: "Before",
-      configSchema: { type: "object" },
-    });
-    const env = hermeticEnv({
-      OPENCLAW_STATE_DIR: stateDir,
-    });
+    writeManifest(pluginDir, { id: "cached-manifest", name: "Before" });
+    writeTextFile(pluginDir, "assets/activity/before.svg", "before activity");
+    const env = hermeticEnv({ OPENCLAW_STATE_DIR: stateDir });
+    const load = () => loadPluginManifestRegistryCore({ env });
+    const cachedPlugin = (registry: ReturnType<typeof load>) =>
+      registry.plugins.find((plugin) => plugin.id === "cached-manifest");
+    const first = load();
 
-    const first = loadPluginManifestRegistry({ env });
-    expect(first.plugins.find((plugin) => plugin.id === "cached-manifest")?.name).toBe("Before");
-
-    writeManifest(pluginDir, {
-      id: "cached-manifest",
-      name: "After",
-      configSchema: { type: "object" },
-    });
+    writeManifest(pluginDir, { id: "cached-manifest", name: "After" });
+    writeTextFile(pluginDir, "assets/activity.svg", "new default activity");
+    fs.unlinkSync(path.join(pluginDir, "assets/activity/before.svg"));
+    writeTextFile(pluginDir, "assets/activity/after.svg", "after activity");
     const updatedAt = new Date(Date.now() + 5000);
     fs.utimesSync(manifestPath, updatedAt, updatedAt);
 
-    const second = loadPluginManifestRegistry({ env });
-    expect(second.plugins.find((plugin) => plugin.id === "cached-manifest")?.name).toBe("After");
+    const open = vi.spyOn(fs, "openSync");
+    const second = load();
+    for (const snapshot of [first, second]) {
+      const plugin = cachedPlugin(snapshot);
+      expect([plugin?.name, plugin?.activityIconPath]).toEqual(["Before", undefined]);
+      expect(Object.keys(plugin?.toolActivityIconPaths ?? {})).toEqual(["before"]);
+    }
+    expect(open.mock.calls.filter(([file]) => file === manifestPath)).toEqual([]);
+
+    const refreshedPlugin = cachedPlugin(withPluginCache(createPluginCache(), load));
+    expect(refreshedPlugin).toMatchObject({
+      name: "After",
+      activityIconPath: path.join(pluginDir, "assets/activity.svg"),
+    });
+    expect(Object.keys(refreshedPlugin?.toolActivityIconPaths ?? {})).toEqual(["after"]);
+    expect(open.mock.calls.filter(([file]) => file === manifestPath)).toHaveLength(1);
+    expect(cachedPlugin(load())?.name).toBe("Before");
   });
 
-  it("keeps only the higher-precedence plugin for truly distinct duplicates", () => {
-    const dirA = makeTempDir();
-    const dirB = makeTempDir();
-    const manifest = { id: "test-plugin", configSchema: { type: "object" } };
-    writeManifest(dirA, manifest);
-    writeManifest(dirB, manifest);
+  it.each(["maintenance-access", "node-mcp"])(
+    "loads standalone files only with an unreserved id: %s",
+    (id) => {
+      const dir = makeTempDir();
+      const sourceName = `${id}.ts`;
+      const source = path.join(dir, sourceName);
+      writeTextFile(dir, sourceName, "export default { register() {} };");
+      const registry = loadPluginManifestRegistryCore({
+        config: { plugins: { load: { paths: [source] } } },
+        candidates: [createPluginCandidate(id, dir, "config", { sourceName })],
+      });
+      if (id === "node-mcp") {
+        expect(registry.plugins).toStrictEqual([]);
+        expectRegistryDiagnosticContains(registry, 'plugin manifest id "node-mcp" is reserved');
+      } else {
+        expect(registry.diagnostics).toStrictEqual([]);
+        expect(registry.plugins).toEqual([
+          expect.objectContaining({
+            id,
+            source,
+            manifestPath: source,
+            configSchema: { type: "object", additionalProperties: false },
+            activation: { onStartup: true },
+          }),
+        ]);
+      }
+    },
+  );
 
-    const candidates: PluginCandidate[] = [
-      createPluginCandidate({
-        idHint: "test-plugin",
-        rootDir: dirA,
-        origin: "bundled",
-      }),
-      createPluginCandidate({
-        idHint: "test-plugin",
-        rootDir: dirB,
-        origin: "global",
-      }),
-    ];
+  it("still requires manifests for explicitly configured directories", () => {
+    const dir = makeTempDir();
+    writeTextFile(dir, "index.ts", "export default { register() {} };");
+
+    const registry = loadPluginManifestRegistryCore({
+      config: { plugins: { load: { paths: [dir] } } },
+      env: hermeticEnv(),
+    });
+
+    expect(registry.plugins.filter((plugin) => plugin.origin === "config")).toStrictEqual([]);
+    expectRegistryDiagnosticContains(registry, "plugin manifest not found");
+  });
+
+  it.each(["native", "agent"] as const)(
+    "discovers separate identity and activity assets in %s plugins",
+    (format) => {
+      const dir = makePluginDir("icon-demo", { name: "Icon Demo" });
+      if (format === "agent") {
+        setupBundleFixture({
+          bundleDir: dir,
+          manifestRelativePath: "plugin.json",
+          manifest: {
+            $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+            name: "Portable Icon Bundle",
+          },
+        });
+      }
+      writeTextFile(dir, "assets/icon.png", "portable icon");
+      writeTextFile(dir, "assets/activity.svg", "default activity");
+      for (const name of ["z-last", "Exact.Tool", "__proto__", "a..b"]) {
+        writeTextFile(dir, `assets/activity/${name}.svg`, "tool activity");
+      }
+      for (const name of [
+        ".hidden.svg",
+        "invalid name.svg",
+        "écho.svg",
+        "notes.png",
+        `${"a".repeat(129)}.svg`,
+      ]) {
+        writeTextFile(dir, `assets/activity/${name}`, "not a tool icon");
+      }
+      mkdirSafe(path.join(dir, "assets/activity/directory.svg"));
+
+      const registry = loadRegistry([
+        createPluginCandidate(
+          "icon-demo",
+          dir,
+          format === "native" ? "bundled" : "global",
+          format === "agent" ? { format: "bundle", bundleFormat: "agent" } : {},
+        ),
+      ]);
+
+      expect(registry.plugins[0]).toMatchObject({
+        iconPath: path.join(dir, "assets/icon.png"),
+        activityIconPath: path.join(dir, "assets/activity.svg"),
+      });
+      const toolIcons = registry.plugins[0]?.toolActivityIconPaths;
+      expect(Object.keys(toolIcons ?? {})).toEqual(["Exact.Tool", "__proto__", "a..b", "z-last"]);
+      expect(toolIcons).toEqual(
+        Object.fromEntries(
+          ["Exact.Tool", "__proto__", "a..b", "z-last"].map((name) => [
+            name,
+            path.join(dir, `assets/activity/${name}.svg`),
+          ]),
+        ),
+      );
+    },
+  );
+
+  it.each([129])("bounds activity overrides without partially discovering %i entries", (count) => {
+    const dir = makePluginDir("activity-limit");
+    writeTextFile(dir, "assets/activity.svg", "default activity");
+    for (let index = 0; index < count; index += 1) {
+      writeTextFile(dir, `assets/activity/tool_${index}.svg`, "tool activity");
+    }
+    const registry = loadRegistry([createPluginCandidate("activity-limit", dir, "bundled")]);
+
+    expect(registry.plugins[0]?.activityIconPath).toBe(path.join(dir, "assets/activity.svg"));
+    expect(registry.plugins[0]?.toolActivityIconPaths).toBeUndefined();
+  });
+
+  it.each(["default-symlink", "directory-symlink", "tool-hardlink"])(
+    "ignores activity assets that escape their installed plugin boundary (%s)",
+    (mode) => {
+      const dir = makeTempDir();
+      const outside = makeTempDir();
+      writeManifest(dir, { id: "activity-boundary" });
+      writeTextFile(outside, "tool.svg", "external activity");
+      mkdirSafe(path.join(dir, "assets"));
+      try {
+        if (mode === "default-symlink") {
+          fs.symlinkSync(path.join(outside, "tool.svg"), path.join(dir, "assets/activity.svg"));
+        } else if (mode === "directory-symlink") {
+          fs.symlinkSync(outside, path.join(dir, "assets/activity"), "junction");
+        } else {
+          mkdirSafe(path.join(dir, "assets/activity"));
+          fs.linkSync(path.join(outside, "tool.svg"), path.join(dir, "assets/activity/tool.svg"));
+        }
+      } catch (error) {
+        if (
+          process.platform === "win32" &&
+          error instanceof Error &&
+          "code" in error &&
+          error.code === "EPERM"
+        ) {
+          return;
+        }
+        throw error;
+      }
+      const registry = loadRegistry([createPluginCandidate("activity-boundary", dir, "global")]);
+
+      expect(registry.plugins).toHaveLength(1);
+      const plugin = registry.plugins[0];
+      expect([plugin?.activityIconPath, plugin?.toolActivityIconPaths]).toEqual([
+        undefined,
+        undefined,
+      ]);
+    },
+  );
+
+  it.each([
+    { origins: ["bundled", "global"], winner: "bundled", level: "warn" },
+    { origins: ["bundled", "global", "workspace", "config"], winner: "config", level: "info" },
+    { origins: ["config", "config"], winner: "config", level: "warn" },
+  ] as const)(
+    "selects $winner from $origins with one $level diagnostic",
+    ({ origins, winner, level }) => {
+      const candidates = origins.map((origin) =>
+        createPluginCandidate("test-plugin", makePluginDir("test-plugin"), origin),
+      );
+      const registry = loadRegistry(candidates);
+      expect(registry.plugins).toEqual([expect.objectContaining({ origin: winner })]);
+      expect(registry.diagnostics).toMatchObject([{ level, pluginId: "test-plugin" }]);
+      expect(candidates.map((candidate) => candidate.source)).toContain(
+        registry.diagnostics[0]?.source,
+      );
+      expect(registry.diagnostics[0]?.source).not.toBe(registry.plugins[0]?.source);
+      expect(registry.diagnostics[0]?.message).toContain(registry.plugins[0]?.source);
+      expectRegistryDiagnosticContains(
+        registry,
+        level === "info"
+          ? "resolved by explicit config-selected plugin"
+          : "duplicate plugin id detected",
+      );
+    },
+  );
+
+  it("rejects plugins whose declared ids collide after case folding", () => {
+    const registry = loadRegistry([
+      createPluginCandidate("Case-Collision", makePluginDir("Case-Collision"), "workspace"),
+      createPluginCandidate("case-collision", makePluginDir("case-collision"), "config"),
+    ]);
+
+    expect(registry.plugins).toStrictEqual([]);
+    expect(
+      registry.diagnostics.filter((diagnostic) =>
+        diagnostic.message.includes('collide as normalized id "case-collision"'),
+      ),
+    ).toHaveLength(2);
+  });
+
+  it("keeps configured same-name default-entry manifest failures distinct by full root", () => {
+    const root = makeTempDir();
+    const candidates = ["first", "second"].map((parent) => {
+      const rootDir = path.join(root, parent, "plugin");
+      mkdirSafe(rootDir);
+      fs.writeFileSync(path.join(rootDir, "openclaw.plugin.json"), '{"id":', "utf-8");
+      writeTextFile(rootDir, "index.js", "export default {};");
+      return createPluginCandidate("index", rootDir, "config", { sourceName: "index.js" });
+    });
 
     const registry = loadRegistry(candidates);
-    expect(countDuplicateWarnings(registry)).toBe(1);
-    expect(registry.plugins).toHaveLength(1);
-    expect(registry.plugins[0]?.origin).toBe("bundled");
-    expectRegistryDiagnosticContains(
-      registry,
-      "global plugin will be overridden by bundled plugin",
+
+    expect(registry.diagnostics).toEqual(
+      candidates.map((candidate) =>
+        expect.objectContaining({
+          level: "error",
+          pluginId: "index",
+          source: path.join(candidate.rootDir, "openclaw.plugin.json"),
+        }),
+      ),
     );
   });
 
-  it("lets config-loaded plugins replace bundled duplicates", () => {
-    const bundledDir = makeTempDir();
-    const configDir = makeTempDir();
-    const manifest = { id: "config-shadow", configSchema: { type: "object" } };
-    writeManifest(bundledDir, manifest);
-    writeManifest(configDir, manifest);
+  it.each([false, true])(
+    "lets a recorded install override bundled candidates (reversed=%s)",
+    (reverse) => {
+      const bundledDir = makePluginDir("zalouser");
+      const globalDir = makePluginDir("zalouser");
+      const candidates = [
+        createPluginCandidate("zalouser", bundledDir, "bundled"),
+        createPluginCandidate("zalouser", globalDir, "global", { installOwner: "zalouser" }),
+      ];
+      const registry = loadPluginManifestRegistryCore({
+        installRecords: { zalouser: { source: "npm", installPath: globalDir } },
+        candidates: reverse ? candidates.toReversed() : candidates,
+      });
+      expect(countDuplicateWarnings(registry)).toBe(0);
+      expect(registry.plugins).toEqual([expect.objectContaining({ origin: "global" })]);
+    },
+  );
 
-    const registry = loadRegistry([
-      createPluginCandidate({
-        idHint: "config-shadow",
-        rootDir: bundledDir,
-        origin: "bundled",
-      }),
-      createPluginCandidate({
-        idHint: "config-shadow",
-        rootDir: configDir,
-        origin: "config",
-      }),
-    ]);
+  it("prefers dev dist-runtime plugins over installed globals with the same id", () => {
+    const devSourceRoot = makeOpenClawDevSourceRoot();
+    const bundledDir = path.join(devSourceRoot, "dist-runtime/extensions/codex");
+    const globalDir = makePluginDir("codex");
+    mkdirSafe(bundledDir);
+    writeManifest(bundledDir, { id: "codex" });
 
-    expect(countDuplicateWarnings(registry)).toBe(1);
-    expect(registry.plugins).toHaveLength(1);
-    expect(registry.plugins[0]?.origin).toBe("config");
-    const warning = registry.diagnostics.find((diag) => diag.pluginId === "config-shadow");
-    expect(warning?.source).toBe(path.join(bundledDir, "index.ts"));
-    expect(warning?.message).toContain(path.join(configDir, "index.ts"));
+    const registry = loadPluginManifestRegistryCore({
+      env: hermeticEnv({ OPENCLAW_DEV_SOURCE_ROOT: devSourceRoot }),
+      installRecords: {
+        codex: { source: "npm", installPath: globalDir },
+      },
+      candidates: [
+        createPluginCandidate("codex", bundledDir, "bundled"),
+        createPluginCandidate("codex", globalDir, "global", { installOwner: "codex" }),
+      ],
+    });
+
+    expect(registry.plugins).toMatchObject([{ origin: "bundled" }]);
   });
 
-  it("deduplicates compatibility diagnostics when a config plugin replaces a global candidate", () => {
-    const globalDir = makeTempDir();
-    const configDir = makeTempDir();
-    const manifest = {
-      id: "external-chat",
-      channels: ["external-chat"],
-      configSchema: { type: "object" },
-    };
-    writeManifest(globalDir, manifest);
-    writeManifest(configDir, manifest);
+  it("associates official trust with every child owned by the installed package", () => {
+    const dir = makePluginDir("diffs");
+    const registry = loadPluginManifestRegistryCore({
+      installRecords: {
+        diffs: officialInstallRecord("npm", dir, { resolvedVersion: undefined }),
+      },
+      candidates: ["diffs/two", "diffs/one"].map((id) =>
+        Object.assign(officialCandidate("diffs", dir), { idHint: id, effectivePluginId: id }),
+      ),
+    });
 
-    const registry = loadRegistry([
-      createPluginCandidate({
-        idHint: "external-chat",
-        rootDir: globalDir,
-        origin: "global",
-      }),
-      createPluginCandidate({
-        idHint: "external-chat",
-        rootDir: configDir,
-        origin: "config",
-      }),
+    expect(registry.plugins).toMatchObject([
+      { id: "diffs/two", trustedOfficialInstall: true },
+      { id: "diffs/one", trustedOfficialInstall: true },
     ]);
+    expect(registry.plugins.map(resolvePluginManifestInstallOwner)).toEqual(["diffs", "diffs"]);
+  });
 
-    const channelConfigWarnings = registry.diagnostics.filter((diagnostic) =>
-      diagnostic.message.includes("without channelConfigs metadata"),
+  it.each([
+    [
+      "missing npm identity",
+      "npm",
+      { spec: undefined, resolvedName: undefined, resolvedSpec: undefined },
+    ],
+    [
+      "npm-pack archive metadata",
+      "npm",
+      { sourcePath: "/tmp/diffs.tgz", artifactKind: "npm-pack", artifactFormat: "tgz" },
+    ],
+    ["local source path metadata", "npm", { sourcePath: "/tmp/diffs.tgz" }],
+    [
+      "consistent official ClawHub source and resolution identities",
+      "clawhub",
+      {
+        spec: "clawhub:@openclaw/msteams@2026.6.11",
+        resolvedSpec: "@openclaw/msteams@2026.6.11",
+        resolvedName: "@openclaw/msteams",
+      },
+      true,
+    ],
+    ["community ClawHub channel", "clawhub", { clawhubChannel: "community" }],
+    ["custom ClawHub URL", "clawhub", { clawhubUrl: "https://example.invalid" }],
+    ["conflicting requested spec", "clawhub", { spec: "clawhub:@openclaw/line" }],
+    ["malformed ClawHub package", "clawhub", { clawhubPackage: "@openclaw/msteams@2026.6.11" }],
+    ["malformed resolved spec", "clawhub", { resolvedSpec: "file:plugin.tgz" }],
+    [
+      "resolved identity without ClawHub source identity",
+      "clawhub",
+      {
+        clawhubPackage: undefined,
+        spec: undefined,
+        resolvedSpec: "@openclaw/msteams@2026.6.11",
+      },
+    ],
+  ] satisfies [string, "npm" | "clawhub", Partial<PluginInstallRecord>, boolean?][])(
+    "checks official install trust for %s",
+    (_name, source, overrides, expected?: boolean) => {
+      expect(resolveOfficialTrust(source, overrides)).toBe(expected);
+    },
+  );
+
+  it("binds official trust to installPath even when a stale sourcePath still matches", () => {
+    const dir = makePluginDir("msteams");
+    const registry = loadOfficialRegistry(
+      "msteams",
+      dir,
+      officialInstallRecord("clawhub", makeTempDir(), { sourcePath: dir }),
+      ["config"],
     );
-    expect(channelConfigWarnings).toHaveLength(1);
+    expect(registry.plugins[0]?.trustedOfficialInstall).toBeUndefined();
+    expect(registry.plugins[0]?.trust?.reason).toBe("install-path-mismatch");
   });
 
-  it("suppresses missing channel config diagnostics for inactive external channel plugins", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, {
-      id: "external-chat",
-      channels: ["external-chat"],
-      configSchema: { type: "object" },
-    });
-    const candidate = createPluginCandidate({
-      idHint: "external-chat",
-      rootDir: dir,
-      origin: "global",
+  it("does not trust legacy ClawHub records without source authority", () => {
+    const dir = makePluginDir("diagnostics-otel");
+    const registry = loadOfficialRegistry("diagnostics-otel", dir, {
+      source: "clawhub",
+      spec: "clawhub:@openclaw/diagnostics-otel@2026.5.18",
+      installPath: dir,
     });
 
-    const disabledRegistry = loadPluginManifestRegistry({
-      config: { plugins: { entries: { "external-chat": { enabled: false } } } },
-      candidates: [candidate],
-    });
-    expectNoRegistryDiagnosticContains(disabledRegistry, "without channelConfigs metadata");
-
-    const allowlistRegistry = loadPluginManifestRegistry({
-      config: { plugins: { allow: ["other-plugin"] } },
-      candidates: [candidate],
-    });
-    expectNoRegistryDiagnosticContains(allowlistRegistry, "without channelConfigs metadata");
-  });
-
-  it("suppresses duplicate warnings for explicit installed globals overriding bundled plugins", () => {
-    const bundledDir = makeTempDir();
-    const globalDir = makeTempDir();
-    const manifest = { id: "zalouser", configSchema: { type: "object" } };
-    writeManifest(bundledDir, manifest);
-    writeManifest(globalDir, manifest);
-
-    const registry = loadPluginManifestRegistry({
-      installRecords: {
-        zalouser: {
-          source: "npm",
-          installPath: globalDir,
-        },
-      },
-      candidates: [
-        createPluginCandidate({
-          idHint: "zalouser",
-          rootDir: bundledDir,
-          origin: "bundled",
-        }),
-        createPluginCandidate({
-          idHint: "zalouser",
-          rootDir: globalDir,
-          origin: "global",
-        }),
-      ],
-    });
-
-    expect(countDuplicateWarnings(registry)).toBe(0);
-    expect(registry.plugins).toHaveLength(1);
-    expect(registry.plugins[0]?.origin).toBe("global");
-  });
-
-  it("suppresses duplicate warnings when the installed global is discovered before bundled", () => {
-    const bundledDir = makeTempDir();
-    const globalDir = makeTempDir();
-    const manifest = { id: "zalouser", configSchema: { type: "object" } };
-    writeManifest(bundledDir, manifest);
-    writeManifest(globalDir, manifest);
-
-    const registry = loadPluginManifestRegistry({
-      installRecords: {
-        zalouser: {
-          source: "npm",
-          installPath: globalDir,
-        },
-      },
-      candidates: [
-        createPluginCandidate({
-          idHint: "zalouser",
-          rootDir: globalDir,
-          origin: "global",
-        }),
-        createPluginCandidate({
-          idHint: "zalouser",
-          rootDir: bundledDir,
-          origin: "bundled",
-        }),
-      ],
-    });
-
-    expect(countDuplicateWarnings(registry)).toBe(0);
-    expect(registry.plugins).toHaveLength(1);
-    expect(registry.plugins[0]?.origin).toBe("global");
-  });
-
-  it("marks official installed npm globals as trusted official installs", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, { id: "diagnostics-prometheus", configSchema: { type: "object" } });
-
-    const registry = loadPluginManifestRegistry({
-      installRecords: {
-        "diagnostics-prometheus": {
-          source: "npm",
-          installPath: dir,
-          resolvedName: "@openclaw/diagnostics-prometheus",
-          resolvedVersion: "2026.5.3",
-        },
-      },
-      candidates: [
-        createPluginCandidate({
-          idHint: "diagnostics-prometheus",
-          rootDir: dir,
-          packageName: "@openclaw/diagnostics-prometheus",
-          origin: "global",
-        }),
-      ],
-    });
-
-    expect(registry.plugins[0]?.trustedOfficialInstall).toBe(true);
+    expect(registry.plugins[0]?.trustedOfficialInstall).toBeUndefined();
   });
 
   it("preserves trusted official installs when a config path selects the installed package", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, { id: "diagnostics-prometheus", configSchema: { type: "object" } });
-
-    const registry = loadPluginManifestRegistry({
-      installRecords: {
-        "diagnostics-prometheus": {
-          source: "npm",
-          installPath: dir,
-          resolvedName: "@openclaw/diagnostics-prometheus",
-          resolvedVersion: "2026.5.3",
-        },
+    const dir = makePluginDir("diagnostics-prometheus");
+    const registry = loadOfficialRegistry(
+      "diagnostics-prometheus",
+      dir,
+      {
+        source: "npm",
+        installPath: dir,
+        resolvedName: "@openclaw/diagnostics-prometheus",
+        resolvedVersion: "2026.5.3",
       },
-      candidates: [
-        createPluginCandidate({
-          idHint: "diagnostics-prometheus",
-          rootDir: dir,
-          packageName: "@openclaw/diagnostics-prometheus",
-          origin: "global",
-        }),
-        createPluginCandidate({
-          idHint: "diagnostics-prometheus",
-          rootDir: dir,
-          packageName: "@openclaw/diagnostics-prometheus",
-          origin: "config",
-        }),
-      ],
-    });
+      ["global", "config"],
+    );
 
-    expect(registry.plugins).toHaveLength(1);
-    expectRecordFields(registry.plugins[0], "plugin", {
-      origin: "config",
-      trustedOfficialInstall: true,
-    });
+    expect(registry.plugins).toMatchObject([{ origin: "config", trustedOfficialInstall: true }]);
   });
 
   it("does not trust unrecorded globals that spoof official ids", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, { id: "diagnostics-prometheus", configSchema: { type: "object" } });
+    const dir = makePluginDir("diagnostics-prometheus");
 
-    const registry = loadPluginManifestRegistry({
+    const registry = loadPluginManifestRegistryCore({
       installRecords: {},
       candidates: [
-        createPluginCandidate({
-          idHint: "diagnostics-prometheus",
-          rootDir: dir,
+        createPluginCandidate("diagnostics-prometheus", dir, "global", {
           packageName: "@openclaw/diagnostics-prometheus",
-          origin: "global",
         }),
       ],
     });
@@ -667,536 +652,46 @@ describe("loadPluginManifestRegistry", () => {
     expect(registry.plugins[0]?.trustedOfficialInstall).toBeUndefined();
   });
 
-  it("preserves provider auth env metadata from plugin manifests", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, {
-      id: "openai",
-      enabledByDefault: true,
-      enabledByDefaultOnPlatforms: ["darwin", "not-a-platform"],
-      providers: ["openai", "openai-codex"],
-      providerAuthEnvVars: {
-        openai: ["OPENAI_API_KEY"],
-      },
-      providerEndpoints: [
-        {
-          endpointClass: "openai-public",
-          hosts: ["API.OPENAI.COM", ""],
-          hostSuffixes: [".openai.azure.com"],
-          baseUrls: ["https://api.openai.com/v1"],
-          googleVertexRegion: "global",
-          googleVertexRegionHostSuffix: "-aiplatform.googleapis.com",
-        },
-      ],
-      modelIdNormalization: {
-        providers: {
-          openai: {
-            aliases: {
-              "gpt-latest": "gpt-5.4",
-            },
-            stripPrefixes: ["openai/"],
-            prefixWhenBare: "openai",
-            prefixWhenBareAfterAliasStartsWith: [
-              {
-                modelPrefix: "gpt-",
-                prefix: "openai",
-              },
-              {
-                modelPrefix: "",
-                prefix: "ignored",
-              },
-            ],
-          },
-          ignored: {
-            prefixWhenBare: "ignored",
-          },
-        },
-      },
-      providerRequest: {
-        providers: {
-          openai: {
-            family: "openai-family",
-            compatibilityFamily: "moonshot",
-            openAICompletions: {
-              supportsStreamingUsage: true,
-            },
-          },
-          ignored: {
-            family: "ignored",
-          },
-        },
-      },
-      syntheticAuthRefs: ["openai-cli"],
-      nonSecretAuthMarkers: ["openai-cli"],
-      providerAuthAliases: {
-        "openai-codex": "openai",
-      },
-      providerAuthChoices: [
-        {
-          provider: "openai",
-          method: "api-key",
-          choiceId: "openai-api-key",
-          choiceLabel: "OpenAI API key",
-          assistantPriority: 10,
-          assistantVisibility: "visible",
-        },
-      ],
-      configSchema: { type: "object" },
-    });
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "openai",
-      rootDir: dir,
-      origin: "bundled",
-    });
-
-    expect(registry.plugins[0]?.providerAuthEnvVars).toEqual({
-      openai: ["OPENAI_API_KEY"],
-    });
-    expect(registry.plugins[0]?.providerEndpoints).toEqual([
-      {
-        endpointClass: "openai-public",
-        hosts: ["api.openai.com"],
-        hostSuffixes: [".openai.azure.com"],
-        baseUrls: ["https://api.openai.com/v1"],
-        googleVertexRegion: "global",
-        googleVertexRegionHostSuffix: "-aiplatform.googleapis.com",
-      },
-    ]);
-    expect(registry.plugins[0]?.modelIdNormalization).toEqual({
-      providers: {
-        openai: {
-          aliases: {
-            "gpt-latest": "gpt-5.4",
-          },
-          stripPrefixes: ["openai/"],
-          prefixWhenBare: "openai",
-          prefixWhenBareAfterAliasStartsWith: [
-            {
-              modelPrefix: "gpt-",
-              prefix: "openai",
-            },
-          ],
-        },
-      },
-    });
-    expect(registry.plugins[0]?.providerRequest).toEqual({
-      providers: {
-        openai: {
-          family: "openai-family",
-          compatibilityFamily: "moonshot",
-          openAICompletions: {
-            supportsStreamingUsage: true,
-          },
-        },
-      },
-    });
-    expect(registry.plugins[0]?.syntheticAuthRefs).toEqual(["openai-cli"]);
-    expect(registry.plugins[0]?.nonSecretAuthMarkers).toEqual(["openai-cli"]);
-    expect(registry.plugins[0]?.providerAuthAliases).toEqual({
-      "openai-codex": "openai",
-    });
-    expect(registry.plugins[0]?.enabledByDefault).toBe(true);
-    expect(registry.plugins[0]?.enabledByDefaultOnPlatforms).toEqual(["darwin"]);
-    expect(registry.plugins[0]?.providerAuthChoices).toEqual([
-      {
-        provider: "openai",
-        method: "api-key",
-        choiceId: "openai-api-key",
-        choiceLabel: "OpenAI API key",
-        assistantPriority: 10,
-        assistantVisibility: "visible",
-      },
-    ]);
-  });
-
-  it("preserves model catalog metadata from plugin manifests", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, {
-      id: "moonshot",
-      providers: ["moonshot"],
-      modelCatalog: {
-        providers: {
-          moonshot: {
-            baseUrl: "https://api.moonshot.ai/v1",
-            api: "openai-responses",
-            headers: {
-              "x-provider": "moonshot",
-            },
-            models: [
-              {
-                id: "kimi-k2.6",
-                name: "Kimi K2.6",
-                input: ["text", "image", "bogus"],
-                reasoning: true,
-                contextWindow: 256000,
-                contextTokens: 200000,
-                maxTokens: 128000,
-                cost: {
-                  input: 0.6,
-                  output: 2.5,
-                  cacheRead: 0.15,
-                  tieredPricing: [
-                    {
-                      input: 0.6,
-                      output: 2.5,
-                      cacheRead: 0.15,
-                      cacheWrite: 0.6,
-                      range: [0, "bad"],
-                    },
-                    {
-                      input: 0.6,
-                      output: 2.5,
-                      cacheRead: 0.15,
-                      cacheWrite: 0.6,
-                      range: [0, -1],
-                    },
-                    {
-                      input: 0.6,
-                      output: 2.5,
-                      cacheRead: 0.15,
-                      cacheWrite: 0.6,
-                      range: [0, 256000],
-                    },
-                  ],
-                },
-                compat: {
-                  supportsTools: true,
-                  supportedReasoningEfforts: ["low", "medium"],
-                  supportsStore: "yes",
-                  unknownFlag: true,
-                },
-                status: "available",
-                tags: ["default"],
-              },
-            ],
-          },
-          openai: {
-            models: [{ id: "gpt-5.4" }],
-          },
-        },
-        aliases: {
-          kimi: {
-            provider: "moonshot",
-            api: "openai-responses",
-          },
-          openai: {
-            provider: "openai",
-          },
-        },
-        suppressions: [
-          {
-            provider: "openai",
-            model: "legacy-kimi",
-            reason: "superseded by moonshot/kimi-k2.6",
-          },
-        ],
-        discovery: {
-          moonshot: "static",
-          openai: "static",
-          ignored: "unknown",
-        },
-      },
-      modelPricing: {
-        providers: {
-          moonshot: {
-            openRouter: {
-              provider: "moonshotai",
-              modelIdTransforms: ["version-dots", "unknown"],
-            },
-            liteLLM: {
-              provider: "moonshot",
-            },
-          },
-          openai: {
-            external: false,
-          },
-        },
-      },
-      configSchema: { type: "object" },
-    });
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "moonshot",
-      rootDir: dir,
-      origin: "bundled",
-    });
-
-    expect(registry.plugins[0]?.modelCatalog).toEqual({
-      providers: {
-        moonshot: {
-          baseUrl: "https://api.moonshot.ai/v1",
-          api: "openai-responses",
-          headers: {
-            "x-provider": "moonshot",
-          },
-          models: [
-            {
-              id: "kimi-k2.6",
-              name: "Kimi K2.6",
-              input: ["text", "image"],
-              reasoning: true,
-              contextWindow: 256000,
-              contextTokens: 200000,
-              maxTokens: 128000,
-              cost: {
-                input: 0.6,
-                output: 2.5,
-                cacheRead: 0.15,
-                tieredPricing: [
-                  {
-                    input: 0.6,
-                    output: 2.5,
-                    cacheRead: 0.15,
-                    cacheWrite: 0.6,
-                    range: [0, 256000],
-                  },
-                ],
-              },
-              compat: {
-                supportsTools: true,
-                supportedReasoningEfforts: ["low", "medium"],
-              },
-              status: "available",
-              tags: ["default"],
-            },
-          ],
-        },
-      },
-      aliases: {
-        kimi: {
-          provider: "moonshot",
-          api: "openai-responses",
-        },
-      },
-      suppressions: [
-        {
-          provider: "openai",
-          model: "legacy-kimi",
-          reason: "superseded by moonshot/kimi-k2.6",
-        },
-      ],
-      discovery: {
-        moonshot: "static",
-      },
-    });
-    expect(registry.plugins[0]?.modelPricing).toEqual({
-      providers: {
-        moonshot: {
-          openRouter: {
-            provider: "moonshotai",
-            modelIdTransforms: ["version-dots"],
-          },
-          liteLLM: {
-            provider: "moonshot",
-          },
-        },
-      },
-    });
-  });
-
   it("hydrates bundled channel config metadata from plugin-local config surfaces", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, {
-      id: "alpha",
+    const manifestSchema = { type: "object", properties: { manifestOnly: { type: "boolean" } } };
+    const generatedSchema = {
+      type: "object",
+      properties: { generatedOnly: { type: "string" } },
+      additionalProperties: false,
+    };
+    const manifestHint = { manifestOnly: { help: "manifest hint" } };
+    const generatedHint = { generatedOnly: { label: "Generated only" } };
+    const dir = makePluginDir("alpha", {
       channels: ["alpha"],
-      configSchema: { type: "object" },
-      channelConfigs: {
-        alpha: {
-          schema: {
-            type: "object",
-            properties: {
-              manifestOnly: { type: "boolean" },
-            },
-          },
-          uiHints: {
-            manifestOnly: { help: "manifest hint" },
-          },
-        },
-      },
+      channelConfigs: { alpha: { schema: manifestSchema, uiHints: manifestHint } },
     });
     writeTextFile(dir, "index.ts", "export {};\n");
     writeTextFile(
       dir,
       "src/config-schema.js",
-      [
-        "export const AlphaChannelConfigSchema = {",
-        "  schema: {",
-        "    type: 'object',",
-        "    properties: {",
-        "      generatedOnly: { type: 'string' },",
-        "    },",
-        "    additionalProperties: false,",
-        "  },",
-        "  uiHints: {",
-        "    generatedOnly: { label: 'Generated only' },",
-        "  },",
-        "};",
-      ].join("\n"),
+      `export const AlphaChannelConfigSchema = ${JSON.stringify({ schema: generatedSchema, uiHints: generatedHint })};`,
     );
-
-    const candidate = createPluginCandidate({
-      idHint: "alpha",
-      rootDir: dir,
-      origin: "bundled",
+    const candidate = createPluginCandidate("alpha", dir, "bundled", {
       packageDir: dir,
-      packageManifest: {
-        channel: {
-          id: "alpha",
-          label: "Alpha",
-          blurb: "Alpha channel",
-        },
-      },
+      packageManifest: { channel: { id: "alpha", label: "Alpha", blurb: "Alpha channel" } },
     });
-    expect(loadRegistry([candidate]).plugins[0]?.channelConfigs?.alpha?.schema).toEqual({
-      type: "object",
-      properties: {
-        manifestOnly: { type: "boolean" },
-      },
-    });
-
-    const registry = loadPluginManifestRegistry({
-      bundledChannelConfigCollector: collectBundledChannelConfigs,
+    expect(loadRegistry([candidate]).plugins[0]?.channelConfigs?.alpha?.schema).toEqual(
+      manifestSchema,
+    );
+    const registry = loadPluginManifestRegistryCore({
+      bundledChannelConfigCollector: collectBundledChannelConfigsCore,
       candidates: [candidate],
     });
-
-    expect(registry.plugins[0]?.channelConfigs?.alpha).toEqual({
-      schema: {
-        type: "object",
-        properties: {
-          generatedOnly: { type: "string" },
-        },
-        additionalProperties: false,
-      },
-      label: "Alpha",
-      description: "Alpha channel",
-      uiHints: {
-        generatedOnly: { label: "Generated only" },
-        manifestOnly: { help: "manifest hint" },
-      },
-    });
-    expect(collectChannelSchemaMetadata(registry)).toEqual([
+    const uiHints = { ...generatedHint, ...manifestHint };
+    expect(collectChannelSchemaMetadataCore(registry)).toEqual([
       {
         id: "alpha",
         label: "Alpha",
         description: "Alpha channel",
-        configSchema: {
-          type: "object",
-          properties: {
-            generatedOnly: { type: "string" },
-          },
-          additionalProperties: false,
-        },
-        configUiHints: {
-          generatedOnly: { label: "Generated only" },
-          manifestOnly: { help: "manifest hint" },
-        },
+        configSchema: generatedSchema,
+        configUiHints: uiHints,
       },
     ]);
-  });
-
-  it("reports non-bundled providerAuthEnvVars as deprecated compat metadata", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, {
-      id: "external-openai",
-      providers: ["openai"],
-      providerAuthEnvVars: {
-        openai: ["OPENAI_API_KEY"],
-      },
-      configSchema: { type: "object" },
-    });
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "external-openai",
-      rootDir: dir,
-      origin: "global",
-    });
-
-    expect(registry.plugins[0]?.providerAuthEnvVars).toEqual({
-      openai: ["OPENAI_API_KEY"],
-    });
-    expectDiagnosticFields(registry, {
-      level: "warn",
-      pluginId: "external-openai",
-      source: path.join(dir, "openclaw.plugin.json"),
-      messageIncludes: "providerAuthEnvVars is deprecated compatibility metadata",
-    });
-  });
-
-  it("does not report deprecated providerAuthEnvVars when setup providers mirror env vars", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, {
-      id: "external-openai",
-      providers: ["openai"],
-      setup: {
-        providers: [{ id: "openai", envVars: ["OPENAI_API_KEY"] }],
-      },
-      providerAuthEnvVars: {
-        openai: ["OPENAI_API_KEY"],
-      },
-      configSchema: { type: "object" },
-    });
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "external-openai",
-      rootDir: dir,
-      origin: "global",
-    });
-
-    expectNoRegistryDiagnosticContains(
-      registry,
-      "providerAuthEnvVars is deprecated compatibility metadata",
-    );
-  });
-
-  it("sanitizes manifest-controlled fields in provider auth compatibility diagnostics", () => {
-    const dir = makeTempDir();
-    const lineBreak = String.fromCharCode(10);
-    const ansiRed = `${String.fromCharCode(27)}[31m`;
-    writeManifest(dir, {
-      id: `external${lineBreak}openai${ansiRed}`,
-      providers: ["openai"],
-      providerAuthEnvVars: {
-        [`openai${lineBreak}${ansiRed}`]: ["OPENAI_API_KEY"],
-      },
-      configSchema: { type: "object" },
-    });
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "external-openai",
-      rootDir: dir,
-      origin: "global",
-    });
-    const diagnostic = registry.diagnostics.find((entry) =>
-      entry.message.includes("providerAuthEnvVars is deprecated compatibility metadata"),
-    );
-
-    expect(diagnostic?.pluginId).toBe("externalopenai");
-    expect(diagnostic?.message).toContain("openai");
-    expect(diagnostic?.message).not.toContain(lineBreak);
-    expect(diagnostic?.message).not.toContain(ansiRed);
-  });
-
-  it("reports non-bundled channel manifests without channel config descriptors", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, {
-      id: "external-chat",
-      channels: ["external-chat"],
-      configSchema: { type: "object" },
-    });
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "external-chat",
-      rootDir: dir,
-      origin: "global",
-    });
-
-    expect(registry.plugins[0]?.channels).toEqual(["external-chat"]);
-    expectDiagnosticFields(registry, {
-      level: "warn",
-      pluginId: "external-chat",
-      source: path.join(dir, "openclaw.plugin.json"),
-      messageIncludes: "without channelConfigs metadata",
-    });
   });
 
   it("sanitizes manifest-controlled fields in channel config descriptor diagnostics", () => {
@@ -1206,14 +701,9 @@ describe("loadPluginManifestRegistry", () => {
     writeManifest(dir, {
       id: `external${lineBreak}chat${ansiRed}`,
       channels: [`external${lineBreak}channel${ansiRed}`],
-      configSchema: { type: "object" },
     });
 
-    const registry = loadSingleCandidateRegistry({
-      idHint: "external-chat",
-      rootDir: dir,
-      origin: "global",
-    });
+    const registry = loadSingleCandidateRegistry("external-chat", dir, "global");
     const diagnostic = registry.diagnostics.find((entry) =>
       entry.message.includes("without channelConfigs metadata"),
     );
@@ -1224,611 +714,141 @@ describe("loadPluginManifestRegistry", () => {
     expect(diagnostic?.message).not.toContain(ansiRed);
   });
 
-  it("accepts non-bundled channel manifests with channel config descriptors", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, {
-      id: "external-chat",
-      channels: ["external-chat"],
-      configSchema: { type: "object" },
-      channelConfigs: {
-        "external-chat": {
-          schema: {
-            type: "object",
-            additionalProperties: false,
-            properties: {
-              token: { type: "string" },
-            },
-          },
-        },
-      },
-    });
+  it.each([
+    [
+      "slack",
+      "slack",
+      "@openclaw/slack",
+      "Slack",
+      "Slack channel, DM, command, and app event integration.",
+      undefined,
+      undefined,
+    ],
+    [
+      "wecom-openclaw-plugin",
+      "wecom",
+      "@wecom/wecom-openclaw-plugin",
+      "WeCom",
+      "Enterprise WeChat conversation channel.",
+      { type: "object", additionalProperties: false, properties: { corpId: { type: "string" } } },
+      ["wecom_mcp"],
+    ],
+  ] as const)(
+    "hydrates missing official %s descriptors without replacing schemas",
+    (id, channel, packageName, label, description, schema, tools) => {
+      const dir = makePluginDir(id, {
+        channels: [channel],
+        ...(schema ? { channelConfigs: { [channel]: { schema } } } : {}),
+      });
 
-    const registry = loadSingleCandidateRegistry({
-      idHint: "external-chat",
-      rootDir: dir,
-      origin: "global",
-    });
+      const registry = loadRegistry([createPluginCandidate(id, dir, "global", { packageName })]);
 
-    expectRecordFields(registry.plugins[0]?.channelConfigs?.["external-chat"]?.schema, "schema", {
-      type: "object",
-      additionalProperties: false,
-    });
-    expectNoRegistryDiagnosticContains(registry, "without channelConfigs metadata");
-  });
-
-  it("hydrates supplemental official external catalog contracts for lagging npm manifests", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, {
-      id: "wecom-openclaw-plugin",
-      channels: ["wecom"],
-      configSchema: { type: "object" },
-    });
-
-    const registry = loadRegistry([
-      createPluginCandidate({
-        idHint: "wecom-openclaw-plugin",
-        rootDir: dir,
-        origin: "global",
-        packageName: "@wecom/wecom-openclaw-plugin",
-      }),
-    ]);
-
-    expect(registry.plugins[0]?.contracts?.tools).toEqual(["wecom_mcp"]);
-    const wecomConfig = expectRecordFields(
-      registry.plugins[0]?.channelConfigs?.wecom,
-      "wecom config",
-      {
-        label: "WeCom",
-      },
-    );
-    expectRecordFields(wecomConfig.schema, "wecom schema", { type: "object" });
-    expectNoRegistryDiagnosticContains(registry, "without channelConfigs metadata");
-  });
-
-  it("fills missing official external catalog descriptors for partial npm channel configs", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, {
-      id: "wecom-openclaw-plugin",
-      channels: ["wecom"],
-      configSchema: { type: "object" },
-      channelConfigs: {
-        wecom: {
-          schema: {
-            type: "object",
-            additionalProperties: false,
-            properties: {
-              corpId: { type: "string" },
-            },
-          },
-        },
-      },
-    });
-
-    const registry = loadRegistry([
-      createPluginCandidate({
-        idHint: "wecom-openclaw-plugin",
-        rootDir: dir,
-        origin: "global",
-        packageName: "@wecom/wecom-openclaw-plugin",
-      }),
-    ]);
-
-    const wecomConfig = expectRecordFields(
-      registry.plugins[0]?.channelConfigs?.wecom,
-      "wecom config",
-      {
-        label: "WeCom",
-        description: "Enterprise WeChat conversation channel.",
-      },
-    );
-    expectRecordFields(wecomConfig.schema, "wecom schema", {
-      additionalProperties: false,
-      properties: {
-        corpId: { type: "string" },
-      },
-    });
-  });
+      const config = registry.plugins[0]?.channelConfigs?.[channel];
+      expect(config).toMatchObject({ label, description });
+      expect(config?.schema).toEqual(schema);
+      if (tools) {
+        expect(registry.plugins[0]?.contracts?.tools).toEqual(tools);
+      }
+      expectNoRegistryDiagnosticContains(registry, "without channelConfigs metadata");
+    },
+  );
 
   it("drops prototype-polluting channel config keys from plugin manifests", () => {
-    const dir = makeTempDir();
-    writeTextFile(
-      dir,
-      "openclaw.plugin.json",
-      JSON.stringify({
-        id: "external-chat",
-        channels: ["safe-chat"],
-        configSchema: { type: "object" },
-        channelConfigs: {
-          ["__proto__"]: {
-            schema: {
-              type: "object",
-              properties: {
-                polluted: { const: true },
-              },
+    const schema = { type: "object", additionalProperties: false };
+    const dir = makePluginDir("external-chat", {
+      channels: ["safe-chat"],
+      channelConfigs: {
+        ...Object.fromEntries(
+          ["__proto__", "constructor", "prototype"].map((key) => [
+            key,
+            {
+              schema: { type: "object", properties: { polluted: { const: true } } },
             },
-          },
-          constructor: {
-            schema: { type: "object" },
-          },
-          prototype: {
-            schema: { type: "object" },
-          },
-          "safe-chat": {
-            schema: {
-              type: "object",
-              additionalProperties: false,
-            },
-          },
-        },
-      }),
-    );
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "external-chat",
-      rootDir: dir,
-      origin: "global",
+          ]),
+        ),
+        "safe-chat": { schema },
+      },
     });
-    const channelConfigs = registry.plugins[0]?.channelConfigs;
-
-    if (!channelConfigs) {
-      throw new Error("expected external chat manifest channel config map");
+    const configs = loadSingleCandidateRegistry("external-chat", dir, "global").plugins[0]
+      ?.channelConfigs;
+    if (!configs) {
+      throw new Error("expected channel config map");
     }
-    expect(Object.getPrototypeOf(channelConfigs)).toBe(null);
-    expect(Object.prototype.hasOwnProperty.call(channelConfigs, "__proto__")).toBe(false);
-    expect(Object.prototype.hasOwnProperty.call(channelConfigs, "constructor")).toBe(false);
-    expect(Object.prototype.hasOwnProperty.call(channelConfigs, "prototype")).toBe(false);
-    expectRecordFields(channelConfigs["safe-chat"]?.schema, "safe-chat schema", {
-      type: "object",
-      additionalProperties: false,
-    });
+    expect(Object.getPrototypeOf(configs)).toBe(null);
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      expect(Object.hasOwn(configs, key)).toBe(false);
+    }
+    expect(configs["safe-chat"]?.schema).toEqual(schema);
   });
 
-  it("falls back providerDiscoverySource from .ts to emitted .js files", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, {
-      id: "anthropic-vertex",
+  it("falls back provider catalog source from .ts to emitted .js files", () => {
+    const dir = makePluginDir("anthropic-vertex", {
       providers: ["anthropic-vertex"],
-      providerDiscoveryEntry: "./provider-discovery.ts",
-      configSchema: { type: "object" },
+      providerCatalogEntry: "./provider-discovery.ts",
     });
     fs.writeFileSync(path.join(dir, "provider-discovery.js"), "export default {};\n", "utf8");
 
-    const registry = loadSingleCandidateRegistry({
-      idHint: "anthropic-vertex",
-      rootDir: dir,
-      origin: "bundled",
-    });
+    const registry = loadSingleCandidateRegistry("anthropic-vertex", dir, "bundled");
 
     expect(registry.plugins[0]?.providerDiscoverySource).toBe(
       path.join(dir, "provider-discovery.js"),
     );
   });
 
-  it("prefers providerCatalogEntry over legacy providerDiscoveryEntry", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, {
-      id: "catalog-provider",
-      providers: ["catalog-provider"],
-      providerCatalogEntry: "./provider-catalog.ts",
-      providerDiscoveryEntry: "./provider-discovery.ts",
-      configSchema: { type: "object" },
-    });
-    fs.writeFileSync(path.join(dir, "provider-catalog.js"), "export default {};\n", "utf8");
-    fs.writeFileSync(path.join(dir, "provider-discovery.js"), "export default {};\n", "utf8");
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "catalog-provider",
-      rootDir: dir,
-      origin: "bundled",
-    });
-
-    expect(registry.plugins[0]?.providerDiscoverySource).toBe(
-      path.join(dir, "provider-catalog.js"),
-    );
-  });
-
-  it("ignores legacy provider discovery entries outside the plugin root", () => {
+  it.each([
+    ["relative", "js"],
+    ["absolute", "js"],
+    ["symlink", "js"],
+    ["symlink", "ts"],
+    ["hardlink", "js"],
+    ["hardlink", "ts"],
+  ] as const)("rejects %s provider catalog escapes through a .%s entry", (mode, extension) => {
+    if (process.platform === "win32" && (mode === "symlink" || mode === "hardlink")) {
+      return;
+    }
     const root = makeTempDir();
-    const pluginDir = path.join(root, "plugin");
-    const outsideDir = path.join(root, "outside");
-    mkdirSafe(pluginDir);
-    mkdirSafe(outsideDir);
-    writeManifest(pluginDir, {
-      id: "outside-provider",
-      providers: ["outside-provider"],
-      providerDiscoveryEntry: "../outside/provider-discovery.js",
-      configSchema: { type: "object" },
+    const dir = path.join(root, "plugin");
+    const outsideEntry = path.join(root, "outside/provider-discovery.js");
+    writeTextFile(root, "outside/provider-discovery.js", "export default {};\n");
+    mkdirSafe(dir);
+    if (
+      (mode === "symlink" || mode === "hardlink") &&
+      !linkFile(mode, outsideEntry, path.join(dir, "provider-discovery.js"))
+    ) {
+      return;
+    }
+    writeManifest(dir, {
+      id: "boundary-provider",
+      providers: ["boundary-provider"],
+      providerCatalogEntry:
+        mode === "relative"
+          ? "../outside/provider-discovery.js"
+          : mode === "absolute"
+            ? outsideEntry
+            : `./provider-discovery.${extension}`,
     });
-    fs.writeFileSync(
-      path.join(outsideDir, "provider-discovery.js"),
-      "export default {};\n",
-      "utf8",
+    const registry = loadSingleCandidateRegistry(
+      "boundary-provider",
+      dir,
+      mode === "hardlink" ? "config" : "bundled",
     );
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "outside-provider",
-      rootDir: pluginDir,
-      origin: "bundled",
-    });
-
     expect(registry.plugins[0]?.providerDiscoverySource).toBeUndefined();
     expectDiagnosticFields(registry, {
       level: "warn",
-      pluginId: "outside-provider",
-      source: path.join(pluginDir, "openclaw.plugin.json"),
-      messageIncludes: "providerDiscoveryEntry must resolve inside the plugin root",
-    });
-  });
-
-  it("ignores absolute provider discovery entries", () => {
-    const dir = makeTempDir();
-    const outsideDir = makeTempDir();
-    const outsideEntry = path.join(outsideDir, "provider-discovery.js");
-    fs.writeFileSync(outsideEntry, "export default {};\n", "utf8");
-    writeManifest(dir, {
-      id: "absolute-provider",
-      providers: ["absolute-provider"],
-      providerDiscoveryEntry: outsideEntry,
-      configSchema: { type: "object" },
-    });
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "absolute-provider",
-      rootDir: dir,
-      origin: "bundled",
-    });
-
-    expect(registry.plugins[0]?.providerDiscoverySource).toBeUndefined();
-    expectDiagnosticFields(registry, {
-      level: "warn",
-      pluginId: "absolute-provider",
-      source: path.join(dir, "openclaw.plugin.json"),
-      messageIncludes: "providerDiscoveryEntry must resolve inside the plugin root",
-    });
-  });
-
-  it("ignores provider catalog entries that resolve outside the plugin root", () => {
-    const dir = makeTempDir();
-    const outsideDir = makeTempDir();
-    const outsideEntry = path.join(outsideDir, "provider-catalog.js");
-    fs.writeFileSync(outsideEntry, "export default {};\n", "utf8");
-    writeManifest(dir, {
-      id: "absolute-catalog",
-      providers: ["absolute-catalog"],
-      providerCatalogEntry: outsideEntry,
-      configSchema: { type: "object" },
-    });
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "absolute-catalog",
-      rootDir: dir,
-      origin: "bundled",
-    });
-
-    expect(registry.plugins[0]?.providerDiscoverySource).toBeUndefined();
-    expectDiagnosticFields(registry, {
-      level: "warn",
-      pluginId: "absolute-catalog",
+      pluginId: "boundary-provider",
       source: path.join(dir, "openclaw.plugin.json"),
       messageIncludes: "providerCatalogEntry must resolve inside the plugin root",
     });
   });
 
-  it("ignores provider discovery entries that resolve through a symlink outside the plugin root", () => {
-    if (process.platform === "win32") {
-      return;
-    }
-    const dir = makeTempDir();
-    const outsideDir = makeTempDir();
-    const outsideEntry = path.join(outsideDir, "provider-discovery.js");
-    const linkedEntry = path.join(dir, "provider-discovery.js");
-    fs.writeFileSync(outsideEntry, "export default {};\n", "utf8");
-    try {
-      fs.symlinkSync(outsideEntry, linkedEntry);
-    } catch {
-      return;
-    }
-    writeManifest(dir, {
-      id: "symlink-provider",
-      providers: ["symlink-provider"],
-      providerDiscoveryEntry: "./provider-discovery.js",
-      configSchema: { type: "object" },
-    });
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "symlink-provider",
-      rootDir: dir,
-      origin: "bundled",
-    });
-
-    expect(registry.plugins[0]?.providerDiscoverySource).toBeUndefined();
-    expectDiagnosticFields(registry, {
-      level: "warn",
-      pluginId: "symlink-provider",
-      source: path.join(dir, "openclaw.plugin.json"),
-      messageIncludes: "providerDiscoveryEntry must resolve inside the plugin root",
-    });
-  });
-
-  it("ignores provider discovery .js fallbacks that resolve outside the plugin root", () => {
-    if (process.platform === "win32") {
-      return;
-    }
-    const dir = makeTempDir();
-    const outsideDir = makeTempDir();
-    const outsideEntry = path.join(outsideDir, "provider-discovery.js");
-    const linkedEntry = path.join(dir, "provider-discovery.js");
-    fs.writeFileSync(outsideEntry, "export default {};\n", "utf8");
-    try {
-      fs.symlinkSync(outsideEntry, linkedEntry);
-    } catch {
-      return;
-    }
-    writeManifest(dir, {
-      id: "fallback-symlink-provider",
-      providers: ["fallback-symlink-provider"],
-      providerDiscoveryEntry: "./provider-discovery.ts",
-      configSchema: { type: "object" },
-    });
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "fallback-symlink-provider",
-      rootDir: dir,
-      origin: "bundled",
-    });
-
-    expect(registry.plugins[0]?.providerDiscoverySource).toBeUndefined();
-    expectDiagnosticFields(registry, {
-      level: "warn",
-      pluginId: "fallback-symlink-provider",
-      source: path.join(dir, "openclaw.plugin.json"),
-      messageIncludes: "providerDiscoveryEntry must resolve inside the plugin root",
-    });
-  });
-
-  it("ignores non-bundled provider discovery entries that are hardlinked", () => {
-    if (process.platform === "win32") {
-      return;
-    }
-    const dir = makeTempDir();
-    const outsideDir = makeTempDir();
-    const outsideEntry = path.join(outsideDir, "provider-discovery.js");
-    const linkedEntry = path.join(dir, "provider-discovery.js");
-    fs.writeFileSync(outsideEntry, "export default {};\n", "utf8");
-    try {
-      fs.linkSync(outsideEntry, linkedEntry);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "EXDEV") {
-        return;
-      }
-      throw err;
-    }
-    writeManifest(dir, {
-      id: "hardlink-provider",
-      providers: ["hardlink-provider"],
-      providerDiscoveryEntry: "./provider-discovery.js",
-      configSchema: { type: "object" },
-    });
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "hardlink-provider",
-      rootDir: dir,
-      origin: "config",
-    });
-
-    expect(registry.plugins[0]?.providerDiscoverySource).toBeUndefined();
-    expectDiagnosticFields(registry, {
-      level: "warn",
-      pluginId: "hardlink-provider",
-      source: path.join(dir, "openclaw.plugin.json"),
-      messageIncludes: "providerDiscoveryEntry must resolve inside the plugin root",
-    });
-  });
-
-  it("ignores non-bundled provider discovery .js fallbacks that are hardlinked", () => {
-    if (process.platform === "win32") {
-      return;
-    }
-    const dir = makeTempDir();
-    const outsideDir = makeTempDir();
-    const outsideEntry = path.join(outsideDir, "provider-discovery.js");
-    const linkedEntry = path.join(dir, "provider-discovery.js");
-    fs.writeFileSync(outsideEntry, "export default {};\n", "utf8");
-    try {
-      fs.linkSync(outsideEntry, linkedEntry);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "EXDEV") {
-        return;
-      }
-      throw err;
-    }
-    writeManifest(dir, {
-      id: "fallback-hardlink-provider",
-      providers: ["fallback-hardlink-provider"],
-      providerDiscoveryEntry: "./provider-discovery.ts",
-      configSchema: { type: "object" },
-    });
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "fallback-hardlink-provider",
-      rootDir: dir,
-      origin: "config",
-    });
-
-    expect(registry.plugins[0]?.providerDiscoverySource).toBeUndefined();
-    expectDiagnosticFields(registry, {
-      level: "warn",
-      pluginId: "fallback-hardlink-provider",
-      source: path.join(dir, "openclaw.plugin.json"),
-      messageIncludes: "providerDiscoveryEntry must resolve inside the plugin root",
-    });
-  });
-
-  it("preserves activation and setup descriptors from plugin manifests", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, {
-      id: "openai",
-      providers: ["openai"],
-      activation: {
-        onProviders: ["openai"],
-        onCommands: ["models"],
-        onChannels: ["web"],
-        onRoutes: ["gateway-webhook"],
-        onConfigPaths: ["browser"],
-        onCapabilities: ["provider", "tool"],
-      },
-      setup: {
-        providers: [
-          {
-            id: "openai",
-            authMethods: ["api-key"],
-            envVars: ["OPENAI_API_KEY"],
-            authEvidence: [
-              {
-                type: "local-file-with-env",
-                fileEnvVar: "OPENAI_CREDENTIALS_FILE",
-                fallbackPaths: ["${HOME}/.config/openai/credentials.json"],
-                requiresAnyEnv: ["OPENAI_PROJECT", "OPENAI_ORG"],
-                requiresAllEnv: ["OPENAI_REGION"],
-                credentialMarker: "openai-local-credentials",
-                source: "openai local credentials",
-              },
-            ],
-          },
-        ],
-        cliBackends: ["openai-cli"],
-        configMigrations: ["legacy-openai-auth"],
-        requiresRuntime: false,
-      },
-      configSchema: { type: "object" },
-    });
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "openai",
-      rootDir: dir,
-      origin: "bundled",
-    });
-
-    expect(registry.plugins[0]?.activation).toEqual({
-      onProviders: ["openai"],
-      onCommands: ["models"],
-      onChannels: ["web"],
-      onRoutes: ["gateway-webhook"],
-      onConfigPaths: ["browser"],
-      onCapabilities: ["provider", "tool"],
-    });
-    expect(registry.plugins[0]?.setup).toEqual({
-      providers: [
-        {
-          id: "openai",
-          authMethods: ["api-key"],
-          envVars: ["OPENAI_API_KEY"],
-          authEvidence: [
-            {
-              type: "local-file-with-env",
-              fileEnvVar: "OPENAI_CREDENTIALS_FILE",
-              fallbackPaths: ["${HOME}/.config/openai/credentials.json"],
-              requiresAnyEnv: ["OPENAI_PROJECT", "OPENAI_ORG"],
-              requiresAllEnv: ["OPENAI_REGION"],
-              credentialMarker: "openai-local-credentials",
-              source: "openai local credentials",
-            },
-          ],
-        },
-      ],
-      cliBackends: ["openai-cli"],
-      configMigrations: ["legacy-openai-auth"],
-      requiresRuntime: false,
-    });
-  });
-
-  it("preserves media-understanding provider metadata from plugin manifests", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, {
-      id: "openai",
-      contracts: {
-        mediaUnderstandingProviders: ["openai"],
-        imageGenerationProviders: ["openai"],
-        tools: ["image_generate"],
-      },
-      imageGenerationProviderMetadata: {
-        openai: {
-          aliases: ["openai-codex"],
-          authProviders: ["openai"],
-          authSignals: [
-            {
-              provider: "openai-codex",
-              providerBaseUrl: {
-                provider: "openai",
-                defaultBaseUrl: "https://api.openai.com/v1",
-                allowedBaseUrls: ["https://api.openai.com/v1"],
-              },
-            },
-          ],
-          configSignals: [
-            {
-              rootPath: "plugins.entries.openai.config",
-              overlayPath: "image",
-              mode: {
-                path: "mode",
-                default: "local",
-                allowed: ["local"],
-              },
-              requiredAny: ["workflow", "workflowPath"],
-              required: ["promptNodeId"],
-            },
-          ],
-        },
-      },
-      mediaUnderstandingProviderMetadata: {
-        openai: {
-          capabilities: ["image", "audio", "unknown"],
-          defaultModels: {
-            image: "gpt-5.4-mini",
-            audio: "gpt-4o-transcribe",
-            unknown: "ignored",
-          },
-          autoPriority: {
-            image: 10,
-            audio: 20,
-            video: "ignored",
-          },
-          nativeDocumentInputs: ["pdf", "docx"],
-        },
-      },
-      toolMetadata: {
-        image_generate: {
-          optional: true,
-          authSignals: [
-            {
-              provider: "openai-codex",
-            },
-          ],
-          configSignals: [
-            {
-              rootPath: "plugins.entries.openai.config",
-              overlayPath: "image",
-              required: ["apiKey"],
-            },
-          ],
-        },
-      },
-      configSchema: { type: "object" },
-    });
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "openai",
-      rootDir: dir,
-      origin: "bundled",
-    });
-
-    expect(registry.plugins[0]?.imageGenerationProviderMetadata).toEqual({
+  it("normalizes media and tool metadata at the registry boundary", () => {
+    const imageGenerationProviderMetadata = {
       openai: {
-        aliases: ["openai-codex"],
+        aliases: ["openai"],
         authProviders: ["openai"],
         authSignals: [
           {
-            provider: "openai-codex",
+            provider: "openai",
             providerBaseUrl: {
               provider: "openai",
               defaultBaseUrl: "https://api.openai.com/v1",
@@ -1840,578 +860,235 @@ describe("loadPluginManifestRegistry", () => {
           {
             rootPath: "plugins.entries.openai.config",
             overlayPath: "image",
-            mode: {
-              path: "mode",
-              default: "local",
-              allowed: ["local"],
-            },
+            mode: { path: "mode", default: "local", allowed: ["local"] },
             requiredAny: ["workflow", "workflowPath"],
             required: ["promptNodeId"],
           },
         ],
       },
-    });
-    expect(registry.plugins[0]?.mediaUnderstandingProviderMetadata).toEqual({
-      openai: {
-        capabilities: ["image", "audio"],
-        defaultModels: {
-          image: "gpt-5.4-mini",
-          audio: "gpt-4o-transcribe",
-        },
-        autoPriority: {
-          image: 10,
-          audio: 20,
-        },
-        nativeDocumentInputs: ["pdf"],
-      },
-    });
-    expect(registry.plugins[0]?.toolMetadata).toEqual({
+    };
+    const media = {
+      capabilities: ["image", "audio"],
+      defaultModels: { image: "gpt-5.4-mini", audio: "gpt-4o-transcribe" },
+      autoPriority: { image: 10, audio: 20 },
+      nativeDocumentInputs: ["pdf"],
+      documentModels: { pdf: { textExtraction: "gpt-5.4-mini", image: false } },
+    };
+    const tools = {
       image_generate: {
         optional: true,
-        authSignals: [
-          {
-            provider: "openai-codex",
-          },
-        ],
+        authSignals: [{ provider: "openai" }],
         configSignals: [
           {
             rootPath: "plugins.entries.openai.config",
             overlayPath: "image",
+            overlayMapPath: "accounts",
             required: ["apiKey"],
           },
         ],
       },
-    });
-  });
-
-  it("preserves external auth provider contracts from plugin manifests", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, {
-      id: "acme-ai",
-      providers: ["acme-ai"],
+      memory_get: { replaySafe: true, profiles: ["coding", "messaging"] },
+      memory_store: { sideEffecting: true },
+    };
+    const dir = makePluginDir("openai", {
       contracts: {
-        externalAuthProviders: ["acme-ai"],
+        mediaUnderstandingProviders: ["openai"],
+        imageGenerationProviders: ["openai"],
+        tools: ["image_generate", "memory_get"],
       },
-      configSchema: { type: "object" },
-    });
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "acme-ai",
-      rootDir: dir,
-      origin: "bundled",
-    });
-
-    expect(registry.plugins[0]?.contracts).toEqual({
-      externalAuthProviders: ["acme-ai"],
-    });
-  });
-
-  it("preserves channel env metadata from plugin manifests", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, {
-      id: "slack",
-      channels: ["slack"],
-      channelEnvVars: {
-        slack: ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_USER_TOKEN"],
-      },
-      configSchema: { type: "object" },
-    });
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "slack",
-      rootDir: dir,
-      origin: "bundled",
-    });
-
-    expect(registry.plugins[0]?.channelEnvVars).toEqual({
-      slack: ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_USER_TOKEN"],
-    });
-  });
-
-  it("preserves qa runner descriptors from plugin manifests", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, {
-      id: "qa-matrix",
-      qaRunners: [
-        {
-          commandName: "matrix",
-          description: "Run the Matrix live QA lane",
+      imageGenerationProviderMetadata,
+      mediaUnderstandingProviderMetadata: {
+        openai: {
+          ...media,
+          capabilities: [...media.capabilities, "unknown"],
+          defaultModels: { ...media.defaultModels, unknown: "ignored" },
+          autoPriority: { ...media.autoPriority, video: "ignored" },
+          nativeDocumentInputs: ["pdf", "docx"],
+          documentModels: {
+            pdf: { ...media.documentModels.pdf, unsupported: "ignored" },
+            docx: { textExtraction: "ignored" },
+          },
         },
-      ],
-      configSchema: { type: "object" },
+      },
+      toolMetadata: {
+        ...tools,
+        memory_get: { ...tools.memory_get, profiles: [...tools.memory_get.profiles, "invalid"] },
+      },
     });
+    const plugin = loadSingleCandidateRegistry("openai", dir, "bundled").plugins[0];
+    expect(plugin?.imageGenerationProviderMetadata).toEqual(imageGenerationProviderMetadata);
+    expect(plugin?.mediaUnderstandingProviderMetadata).toEqual({ openai: media });
+    expect(plugin?.toolMetadata).toEqual(tools);
+  });
 
-    const registry = loadSingleCandidateRegistry({
-      idHint: "qa-matrix",
-      rootDir: dir,
-      origin: "bundled",
-    });
-
-    expect(registry.plugins[0]?.qaRunners).toEqual([
+  type CompatibilityCase = Omit<Parameters<typeof compatibilityCandidate>[0], "rootDir"> & {
+    version?: string;
+    recorded?: boolean;
+    unmatchedRecord?: boolean;
+    effectivePluginId?: string;
+  };
+  type CompatibilityDiagnostic = Pick<
+    Registry["diagnostics"][number],
+    "message" | "level" | "configDisposition"
+  >;
+  const invalidHostDiagnostic: CompatibilityDiagnostic = {
+    level: "error",
+    message:
+      'plugin manifest invalid | openclaw.install.minHostVersion must use a semver floor in the form ">=x.y.z[-prerelease][+build]"',
+  };
+  it.each<[string, CompatibilityCase, CompatibilityDiagnostic?]>([
+    [
+      "invalid host minimum before malformed API",
+      { minHostVersion: "2026.3.22", pluginApi: 20260527 },
+      invalidHostDiagnostic,
+    ],
+    [
+      "unknown host before malformed API",
+      { minHostVersion: ">=2026.3.22", version: "unknown", pluginApi: 20260527 },
       {
-        commandName: "matrix",
-        description: "Run the Matrix live QA lane",
+        level: "warn",
+        message:
+          "plugin requires OpenClaw >=2026.3.22, but this host version could not be determined; skipping load",
       },
-    ]);
-  });
-
-  it("preserves channel config metadata from plugin manifests", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, {
-      id: "matrix",
-      channels: ["matrix"],
-      configSchema: { type: "object" },
-      channelConfigs: {
-        matrix: {
-          schema: {
-            type: "object",
-            properties: {
-              homeserver: { type: "string" },
-            },
-          },
-          uiHints: {
-            homeserver: {
-              label: "Homeserver",
-            },
-          },
-          label: "Matrix",
-          description: "Matrix config",
-          preferOver: ["matrix-legacy"],
+    ],
+    [
+      "older host before malformed API",
+      { minHostVersion: ">=2026.5.27", version: "2026.5.26", pluginApi: 20260527 },
+      {
+        level: "warn",
+        message: "plugin requires OpenClaw >=2026.5.27, but this host is 2026.5.26; skipping load",
+      },
+    ],
+    ["recorded legacy minimum", { idHint: "codex", minHostVersion: "2026.3.22", recorded: true }],
+    [
+      "unmatched recorded legacy minimum",
+      { minHostVersion: "2026.3.22", recorded: true, unmatchedRecord: true },
+      invalidHostDiagnostic,
+    ],
+    [
+      "config origin with recorded legacy minimum",
+      { minHostVersion: "2026.3.22", recorded: true, origin: "config" },
+      invalidHostDiagnostic,
+    ],
+    [
+      "future API",
+      {
+        pluginApi: ">=2026.5.27",
+        version: "2026.5.10-beta.1",
+        effectivePluginId: "selected-plugin",
+      },
+      {
+        level: "warn",
+        configDisposition: "preserve",
+        message:
+          'plugin requires plugin API >=2026.5.27, but this host is 2026.5.10-beta.1; skipping load (check "openclaw --version", OPENCLAW_COMPATIBILITY_HOST_VERSION, or run "openclaw doctor")',
+      },
+    ],
+    [
+      "malformed API",
+      { pluginApi: 20260527, version: "2026.5.27" },
+      {
+        level: "error",
+        message:
+          "plugin manifest invalid | package.json openclaw.compat.pluginApi must be a string",
+      },
+    ],
+    ["beta on API floor", { pluginApi: ">=2026.5.27", version: "2026.5.27-beta.1" }],
+    [
+      "bundled exemption",
+      { minHostVersion: "invalid", pluginApi: 20260527, version: "2026.4.1", origin: "bundled" },
+    ],
+  ])("enforces package compatibility: %s", (_name, params, diagnostic) => {
+    const id = params.idHint ?? "synology-chat";
+    const dir = makePluginDir(id);
+    const candidate = compatibilityCandidate({ ...params, rootDir: dir });
+    candidate.effectivePluginId = params.effectivePluginId;
+    const installPath = params.unmatchedRecord ? makeTempDir() : dir;
+    const registry = loadPluginManifestRegistryCore({
+      installRecords: params.recorded ? { [id]: { source: "npm", installPath } } : {},
+      candidates: [params.recorded ? recordPluginCandidateInstallOwner(candidate, id) : candidate],
+      env: { OPENCLAW_VERSION: params.version ?? "2026.5.27" },
+    });
+    if (diagnostic) {
+      expect(registry.plugins).toStrictEqual([]);
+      expect(registry.diagnostics).toStrictEqual([
+        {
+          ...diagnostic,
+          pluginId: params.effectivePluginId ?? id,
+          source: path.join(dir, "package.json"),
         },
-      },
-    });
-
-    const registry = loadRegistry([
-      createPluginCandidate({
-        idHint: "matrix",
-        rootDir: dir,
-        origin: "workspace",
-      }),
-    ]);
-
-    expect(registry.plugins[0]?.channelConfigs).toEqual({
-      matrix: {
-        schema: {
-          type: "object",
-          properties: {
-            homeserver: { type: "string" },
-          },
-        },
-        uiHints: {
-          homeserver: {
-            label: "Homeserver",
-          },
-        },
-        label: "Matrix",
-        description: "Matrix config",
-        preferOver: ["matrix-legacy"],
-      },
-    });
-  });
-
-  it("hydrates bundled channel config metadata onto manifest records", () => {
-    const dir = makeTempDir();
-    const registry = loadRegistry([
-      createPluginCandidate({
-        idHint: "telegram",
-        rootDir: dir,
-        origin: "bundled",
-        bundledManifestPath: path.join(dir, "openclaw.plugin.json"),
-        bundledManifest: {
-          id: "telegram",
-          configSchema: { type: "object" },
-          channels: ["telegram"],
-          channelConfigs: {
-            telegram: {
-              schema: { type: "object" },
-            },
-          },
-        },
-      }),
-    ]);
-
-    const telegramConfig = requireRecord(
-      registry.plugins[0]?.channelConfigs?.telegram,
-      "telegram config",
-    );
-    expectRecordFields(telegramConfig.schema, "telegram schema", { type: "object" });
-  });
-
-  it("preserves manifest-owned config contracts from plugin manifests", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, {
-      id: "acpx",
-      configSchema: { type: "object" },
-      configContracts: {
-        compatibilityMigrationPaths: ["models.bedrockDiscovery"],
-        compatibilityRuntimePaths: ["tools.web.search.apiKey"],
-        dangerousFlags: [{ path: "permissionMode", equals: "approve-all" }],
-        secretInputs: {
-          bundledDefaultEnabled: false,
-          paths: [{ path: "mcpServers.*.env.*", expected: "string" }],
-        },
-      },
-    });
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "acpx",
-      rootDir: dir,
-      origin: "bundled",
-    });
-
-    expect(registry.plugins[0]?.configContracts).toEqual({
-      compatibilityMigrationPaths: ["models.bedrockDiscovery"],
-      compatibilityRuntimePaths: ["tools.web.search.apiKey"],
-      dangerousFlags: [{ path: "permissionMode", equals: "approve-all" }],
-      secretInputs: {
-        bundledDefaultEnabled: false,
-        paths: [{ path: "mcpServers.*.env.*", expected: "string" }],
-      },
-    });
-  });
-
-  it("resolves contract plugin ids by compatibility runtime path", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, {
-      id: "brave",
-      configSchema: { type: "object" },
-      contracts: {
-        webSearchProviders: ["brave"],
-      },
-      configContracts: {
-        compatibilityRuntimePaths: ["tools.web.search.apiKey"],
-      },
-    });
-
-    const otherDir = makeTempDir();
-    writeManifest(otherDir, {
-      id: "google",
-      configSchema: { type: "object" },
-      contracts: {
-        webSearchProviders: ["gemini"],
-      },
-    });
-
-    const registry = loadRegistry([
-      createPluginCandidate({
-        idHint: "brave",
-        rootDir: dir,
-        origin: "bundled",
-      }),
-      createPluginCandidate({
-        idHint: "google",
-        rootDir: otherDir,
-        origin: "bundled",
-      }),
-    ]);
-
-    expect(
-      registry.plugins
-        .filter(
-          (plugin) =>
-            (plugin.contracts?.webSearchProviders?.length ?? 0) > 0 &&
-            (plugin.configContracts?.compatibilityRuntimePaths ?? []).includes(
-              "tools.web.search.apiKey",
-            ),
-        )
-        .map((plugin) => plugin.id),
-    ).toEqual(["brave"]);
-  });
-  it("does not promote legacy top-level capability fields into contracts", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, {
-      id: "openai",
-      providers: ["openai", "openai-codex"],
-      speechProviders: ["openai"],
-      mediaUnderstandingProviders: ["openai", "openai-codex"],
-      imageGenerationProviders: ["openai"],
-      configSchema: { type: "object" },
-    });
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "openai",
-      rootDir: dir,
-      origin: "bundled",
-    });
-
-    expect(registry.plugins[0]?.contracts).toBeUndefined();
-  });
-  it.each([
-    {
-      name: "skips plugins whose minHostVersion is newer than the current host",
-      minHostVersion: ">=2026.3.22",
-      env: { OPENCLAW_VERSION: "2026.3.21" } as NodeJS.ProcessEnv,
-      expectedMessage: "plugin requires OpenClaw >=2026.3.22, but this host is 2026.3.21",
-      expectWarn: true,
-    },
-    {
-      name: "skips plugins whose beta minHostVersion is newer than the current host",
-      minHostVersion: ">=2026.5.1-beta.1",
-      env: { OPENCLAW_VERSION: "2026.4.30" } as NodeJS.ProcessEnv,
-      expectedMessage: "plugin requires OpenClaw >=2026.5.1-beta.1, but this host is 2026.4.30",
-      expectWarn: true,
-    },
-    {
-      name: "rejects invalid minHostVersion metadata",
-      minHostVersion: "2026.3.22",
-      expectedMessage: "plugin manifest invalid | openclaw.install.minHostVersion must use",
-      expectWarn: false,
-    },
-    {
-      name: "warns distinctly when host version cannot be determined",
-      minHostVersion: ">=2026.3.22",
-      env: { OPENCLAW_VERSION: "unknown" } as NodeJS.ProcessEnv,
-      expectedMessage: "host version could not be determined",
-      expectWarn: true,
-    },
-  ] as const)("$name", ({ minHostVersion, env, expectedMessage, expectWarn }) => {
-    const dir = makeTempDir();
-    writeManifest(dir, { id: "synology-chat", configSchema: { type: "object" } });
-
-    const registry = loadRegistryForMinHostVersionCase({
-      rootDir: dir,
-      minHostVersion,
-      ...(env ? { env } : {}),
-    });
-
-    expect(registry.plugins).toStrictEqual([]);
-    expectRegistryDiagnosticContains(registry, expectedMessage);
-    if (expectWarn) {
-      expect(registry.diagnostics.map((diag) => diag.level)).toContain("warn");
+      ]);
+    } else {
+      expect(registry.plugins.map((plugin) => plugin.id)).toEqual([id]);
+      expect(registry.diagnostics).toStrictEqual([]);
     }
   });
 
-  it("accepts legacy bare minHostVersion metadata for recorded installed globals", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, { id: "codex", configSchema: { type: "object" } });
-
-    const registry = loadPluginManifestRegistry({
-      installRecords: {
-        codex: {
-          source: "npm",
-          installPath: dir,
-        },
-      },
-      candidates: [
-        createPluginCandidate({
-          idHint: "codex",
-          rootDir: dir,
-          packageDir: dir,
-          origin: "global",
-          packageManifest: {
-            install: {
-              npmSpec: "@openclaw/codex",
-              minHostVersion: "2026.3.22",
-            },
-          },
-        }),
-      ],
-    });
-
-    expect(registry.plugins.map((plugin) => plugin.id)).toEqual(["codex"]);
-    expectNoRegistryDiagnosticContains(registry, "openclaw.install.minHostVersion must use");
-  });
-
-  it("does not runtime-gate bundled source plugins by install minHostVersion", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, { id: "codex", configSchema: { type: "object" } });
-
-    const registry = loadPluginManifestRegistry({
-      candidates: [
-        createPluginCandidate({
-          idHint: "codex",
-          rootDir: dir,
-          packageDir: dir,
-          origin: "bundled",
-          packageManifest: {
-            install: {
-              npmSpec: "@openclaw/codex",
-              minHostVersion: ">=2026.5.1-beta.1",
-            },
-          },
-        }),
-      ],
-      env: { OPENCLAW_VERSION: "2026.4.30" } as NodeJS.ProcessEnv,
-    });
-
-    expect(registry.plugins.map((plugin) => plugin.id)).toContain("codex");
-    expectNoRegistryDiagnosticContains(registry, "requires OpenClaw");
-  });
-
-  it.each([
-    {
-      name: "reports bundled plugins as the duplicate winner for auto-discovered globals",
-      registry: () =>
-        createDuplicateCandidateRegistry({
-          pluginId: "feishu",
-          duplicateOrigin: "global",
-        }),
-      expectedMessage: "global plugin will be overridden by bundled plugin",
-    },
-    {
-      name: "reports bundled plugins as the duplicate winner for workspace duplicates",
-      registry: () =>
-        createDuplicateCandidateRegistry({
-          pluginId: "shadowed",
-          duplicateOrigin: "workspace",
-        }),
-      expectedMessage: "workspace plugin will be overridden by bundled plugin",
-    },
-  ] as const)("$name", ({ registry: buildRegistry, expectedMessage }) => {
-    const registry = buildRegistry();
-    expectRegistryDiagnosticContains(registry, expectedMessage);
-    expect(registry.plugins).toHaveLength(1);
-    expect(registry.plugins[0]?.origin).toBe("bundled");
-  });
-
   it("suppresses duplicate warning when candidates share the same physical directory via symlink", () => {
-    const realDir = makeTempDir();
-    const manifest = { id: "feishu", configSchema: { type: "object" } };
-    writeManifest(realDir, manifest);
-
-    // Create a symlink pointing to the same directory
+    const realDir = makePluginDir("feishu");
     const symlinkParent = makeTempDir();
     const symlinkPath = path.join(symlinkParent, "feishu-link");
     try {
       fs.symlinkSync(realDir, symlinkPath, "junction");
     } catch {
-      // On systems where symlinks are not supported (e.g. restricted Windows),
-      // skip this test gracefully.
       return;
     }
 
     const candidates: PluginCandidate[] = [
-      createPluginCandidate({
-        idHint: "feishu",
-        rootDir: realDir,
-        origin: "bundled",
-      }),
-      createPluginCandidate({
-        idHint: "feishu",
-        rootDir: symlinkPath,
-        origin: "bundled",
-      }),
+      createPluginCandidate("feishu", realDir, "bundled"),
+      createPluginCandidate("feishu", symlinkPath, "global"),
     ];
 
-    expect(countDuplicateWarnings(loadRegistry(candidates))).toBe(0);
+    const registry = loadRegistry(candidates);
+    expect(countDuplicateWarnings(registry)).toBe(0);
+    expect(registry.plugins).toEqual([expect.objectContaining({ origin: "global" })]);
   });
 
-  it("suppresses duplicate warning when candidates have identical rootDir paths", () => {
-    const dir = makeTempDir();
-    const manifest = { id: "same-path-plugin", configSchema: { type: "object" } };
-    writeManifest(dir, manifest);
-
-    const candidates: PluginCandidate[] = [
-      createPluginCandidate({
-        idHint: "same-path-plugin",
-        rootDir: dir,
-        sourceName: "a.ts",
-        origin: "bundled",
-      }),
-      createPluginCandidate({
-        idHint: "same-path-plugin",
-        rootDir: dir,
-        sourceName: "b.ts",
-        origin: "global",
-      }),
-    ];
-
-    expect(countDuplicateWarnings(loadRegistry(candidates))).toBe(0);
-  });
-
-  it("suppresses duplicate warning when global candidates come from the same package artifact", () => {
-    const firstDir = makeTempDir();
-    const secondDir = makeTempDir();
-    const manifest = { id: "opik-openclaw", configSchema: { type: "object" } };
-    writeManifest(firstDir, manifest);
-    writeManifest(secondDir, manifest);
-
-    const candidates: PluginCandidate[] = [
-      createPluginCandidate({
-        idHint: "opik-openclaw",
-        rootDir: firstDir,
-        origin: "global",
-        packageName: "@opik/opik-openclaw",
-        packageVersion: "0.2.14",
-      }),
-      createPluginCandidate({
-        idHint: "opik-openclaw",
-        rootDir: secondDir,
-        origin: "global",
-        packageName: "@opik/opik-openclaw",
-        packageVersion: "0.2.14",
-      }),
-    ];
-
-    expect(countDuplicateWarnings(loadRegistry(candidates))).toBe(0);
-  });
-
-  it("does not warn for id hint mismatches when manifest id is authoritative", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, { id: "openai", configSchema: { type: "object" } });
-
-    const registry = loadRegistry([
-      createPluginCandidate({
-        idHint: "totally-different",
-        rootDir: dir,
-        origin: "bundled",
-      }),
-    ]);
-
-    expect(hasPluginIdMismatchWarning(registry)).toBe(false);
-  });
-
-  it.each([
+  const bundleCases: Array<{
+    idHint: string;
+    bundleFormat: "codex" | "claude" | "cursor";
+    fixture: Omit<Parameters<typeof setupBundleFixture>[0], "bundleDir">;
+    expected: Partial<
+      Pick<PluginManifestRecord, "id" | "hooks" | "skills" | "settingsFiles" | "activation">
+    >;
+    expectedCapabilities: readonly string[];
+  }> = [
     {
-      name: "loads Codex bundle manifests into the registry",
       idHint: "sample-bundle",
-      bundleFormat: "codex" as const,
-      setup: (bundleDir: string) => {
-        setupBundleFixture({
-          bundleDir,
-          dirs: [".codex-plugin", "skills", "hooks"],
-          manifestRelativePath: ".codex-plugin/plugin.json",
-          manifest: {
-            name: "Sample Bundle",
-            description: "Bundle fixture",
-            skills: "skills",
-            hooks: "hooks",
-          },
-        });
+      bundleFormat: "codex",
+      fixture: {
+        dirs: ["skills", "hooks"],
+        manifest: {
+          name: "Sample Bundle",
+          description: "Bundle fixture",
+          skills: "skills",
+          hooks: "hooks",
+        },
       },
       expected: {
         id: "sample-bundle",
-        format: "bundle",
-        bundleFormat: "codex",
         hooks: ["hooks"],
         skills: ["skills"],
       },
       expectedCapabilities: ["hooks", "skills"],
     },
     {
-      name: "loads Claude bundle manifests with command roots and settings files",
       idHint: "claude-sample",
-      bundleFormat: "claude" as const,
-      setup: (bundleDir: string) => {
-        setupBundleFixture({
-          bundleDir,
-          dirs: [".claude-plugin", "skill-packs/starter", "commands-pack"],
-          textFiles: {
-            "settings.json": '{"hideThinkingBlock":true}',
-          },
-          manifestRelativePath: ".claude-plugin/plugin.json",
-          manifest: {
-            name: "Claude Sample",
-            activation: { onStartup: false },
-            skills: ["skill-packs/starter"],
-            commands: "commands-pack",
-          },
-        });
+      bundleFormat: "claude",
+      fixture: {
+        dirs: ["skill-packs/starter", "commands-pack"],
+        textFiles: {
+          "settings.json": '{"hideThinkingBlock":true}',
+        },
+        manifest: {
+          name: "Claude Sample",
+          activation: { onStartup: false },
+          skills: ["skill-packs/starter"],
+          commands: "commands-pack",
+        },
       },
       expected: {
         id: "claude-sample",
-        format: "bundle",
-        bundleFormat: "claude",
         skills: ["skill-packs/starter", "commands-pack"],
         settingsFiles: ["settings.json"],
         activation: { onStartup: false },
@@ -2419,232 +1096,133 @@ describe("loadPluginManifestRegistry", () => {
       expectedCapabilities: ["skills", "commands", "settings"],
     },
     {
-      name: "loads manifestless Claude bundles into the registry",
       idHint: "manifestless-claude",
-      bundleFormat: "claude" as const,
-      setup: (bundleDir: string) => {
-        setupBundleFixture({
-          bundleDir,
-          dirs: ["commands"],
-          textFiles: {
-            "settings.json": '{"hideThinkingBlock":true}',
-          },
-        });
+      bundleFormat: "claude",
+      fixture: {
+        dirs: ["commands"],
+        textFiles: {
+          "settings.json": '{"hideThinkingBlock":true}',
+        },
       },
       expected: {
-        format: "bundle",
-        bundleFormat: "claude",
         skills: ["commands"],
         settingsFiles: ["settings.json"],
       },
       expectedCapabilities: ["skills", "commands", "settings"],
     },
     {
-      name: "loads Cursor bundle manifests into the registry",
       idHint: "cursor-sample",
-      bundleFormat: "cursor" as const,
-      setup: (bundleDir: string) => {
-        setupBundleFixture({
-          bundleDir,
-          dirs: [".cursor-plugin", "skills", ".cursor/commands", ".cursor/rules"],
-          textFiles: {
-            ".cursor/hooks.json": '{"hooks":[]}',
-            ".mcp.json": '{"servers":{}}',
-          },
-          manifestRelativePath: ".cursor-plugin/plugin.json",
-          manifest: {
-            name: "Cursor Sample",
-            mcpServers: "./.mcp.json",
-          },
-        });
+      bundleFormat: "cursor",
+      fixture: {
+        dirs: ["skills", ".cursor/commands", ".cursor/rules"],
+        textFiles: {
+          ".cursor/hooks.json": '{"hooks":[]}',
+          ".mcp.json": '{"servers":{}}',
+        },
+        manifest: {
+          name: "Cursor Sample",
+          mcpServers: "./.mcp.json",
+        },
       },
       expected: {
         id: "cursor-sample",
-        format: "bundle",
-        bundleFormat: "cursor",
         skills: ["skills", ".cursor/commands"],
       },
       expectedCapabilities: ["skills", "commands", "rules", "hooks", "mcpServers"],
     },
-  ] as const)("$name", ({ idHint, bundleFormat, setup, expected, expectedCapabilities }) => {
-    const registry = loadBundleRegistry({
-      idHint,
-      bundleFormat,
-      setup,
-    });
+  ];
+  it.each(bundleCases)(
+    "loads $bundleFormat bundle $idHint",
+    ({ idHint, bundleFormat, fixture, expected, expectedCapabilities }) => {
+      const dir = makeTempDir();
+      setupBundleFixture({
+        bundleDir: dir,
+        manifestRelativePath: `.${bundleFormat}-plugin/plugin.json`,
+        ...fixture,
+      });
+      const registry = loadRegistry([
+        createPluginCandidate(idHint, dir, "global", { format: "bundle", bundleFormat }),
+      ]);
 
-    expect(registry.plugins).toHaveLength(1);
-    expectRecordFields(registry.plugins[0], "bundle plugin", expected);
-    expectArrayIncludesAll(
-      registry.plugins[0]?.bundleCapabilities,
-      expectedCapabilities,
-      "bundle capabilities",
-    );
-  });
+      expect(registry.plugins).toMatchObject([{ format: "bundle", bundleFormat, ...expected }]);
+      expect(registry.plugins[0]?.bundleCapabilities).toEqual(
+        expect.arrayContaining([...expectedCapabilities]),
+      );
+    },
+  );
 
-  it("prefers higher-precedence origins for the same physical directory (config > workspace > global > bundled)", () => {
-    const dir = makeTempDir();
-    mkdirSafe(path.join(dir, "sub"));
-    const manifest = { id: "precedence-plugin", configSchema: { type: "object" } };
-    writeManifest(dir, manifest);
-
-    // Use a different-but-equivalent path representation without requiring symlinks.
-    const altDir = path.join(dir, "sub", "..");
-
-    const candidates: PluginCandidate[] = [
-      createPluginCandidate({
-        idHint: "precedence-plugin",
-        rootDir: dir,
-        origin: "bundled",
-      }),
-      createPluginCandidate({
-        idHint: "precedence-plugin",
-        rootDir: altDir,
-        origin: "config",
-      }),
-    ];
-
-    const registry = loadRegistry(candidates);
-    expect(countDuplicateWarnings(registry)).toBe(0);
-    expect(registry.plugins.length).toBe(1);
-    expect(registry.plugins[0]?.origin).toBe("config");
-  });
-
-  it("rejects manifest paths that escape plugin root via symlink", () => {
-    expectUnsafeWorkspaceManifestRejected({ id: "unsafe-symlink", mode: "symlink" });
-  });
-
-  it("rejects manifest paths that escape plugin root via hardlink", () => {
-    if (process.platform === "win32") {
-      return;
-    }
-    expectUnsafeWorkspaceManifestRejected({ id: "unsafe-hardlink", mode: "hardlink" });
-  });
-
-  it("still rejects config manifest hardlinks outside the Nix store in Nix mode", () => {
-    if (process.platform === "win32") {
-      return;
-    }
-    const fixture = prepareLinkedManifestFixture({
-      id: "unsafe-config-hardlink",
-      mode: "hardlink",
-    });
-    if (!fixture.linked) {
-      return;
-    }
-    const registry = loadPluginManifestRegistry({
-      env: hermeticEnv({ OPENCLAW_NIX_MODE: "1" }),
-      candidates: [
-        createPluginCandidate({
-          idHint: "unsafe-config-hardlink",
-          rootDir: fixture.rootDir,
-          origin: "config",
-        }),
-      ],
-    });
-    expect(registry.plugins).toHaveLength(0);
-    expect(hasUnsafeManifestDiagnostic(registry)).toBe(true);
-  });
-
-  it("allows bundled manifest paths that are hardlinked aliases", () => {
-    if (process.platform === "win32") {
-      return;
-    }
-    const fixture = prepareLinkedManifestFixture({ id: "bundled-hardlink", mode: "hardlink" });
-    if (!fixture.linked) {
-      return;
-    }
-
-    const registry = loadSingleCandidateRegistry({
-      idHint: "bundled-hardlink",
-      rootDir: fixture.rootDir,
-      origin: "bundled",
-    });
-    expect(registry.plugins.map((entry) => entry.id)).toContain("bundled-hardlink");
-    expect(hasUnsafeManifestDiagnostic(registry)).toBe(false);
-  });
+  it.each([
+    { mode: "symlink", origin: "workspace", nix: undefined, accepted: false },
+    { mode: "hardlink", origin: "workspace", nix: undefined, accepted: false },
+    { mode: "hardlink", origin: "config", nix: "1", accepted: false },
+    { mode: "hardlink", origin: "bundled", nix: undefined, accepted: true },
+  ] as const)(
+    "applies manifest link policy: $mode/$origin/nix=$nix",
+    ({ mode, origin, nix, accepted }) => {
+      if (mode === "hardlink" && process.platform === "win32") {
+        return;
+      }
+      const rootDir = makeTempDir();
+      const outsideDir = makePluginDir("linked");
+      writeTextFile(rootDir, "index.ts", "export default function () {}");
+      if (
+        !linkFile(
+          mode,
+          path.join(outsideDir, "openclaw.plugin.json"),
+          path.join(rootDir, "openclaw.plugin.json"),
+        )
+      ) {
+        return;
+      }
+      const registry = loadPluginManifestRegistryCore({
+        env: hermeticEnv({ OPENCLAW_NIX_MODE: nix }),
+        candidates: [createPluginCandidate("linked", rootDir, origin)],
+      });
+      expect(registry.plugins.map((plugin) => plugin.id)).toEqual(accepted ? ["linked"] : []);
+      expect(
+        registry.diagnostics.some((entry) => entry.message.includes("unsafe plugin manifest path")),
+      ).toBe(!accepted);
+    },
+  );
 
   it("resolves load-path manifests from the current env home", () => {
-    const homeA = makeTempDir();
-    const homeB = makeTempDir();
-    const demoA = createManifestPluginRoot({
-      baseDir: homeA,
-      pluginId: "demo",
-      name: "Demo A",
-      relativePath: path.join("plugins", "demo"),
+    const snapshots = ["Demo A", "Demo B"].map((name) => {
+      const home = makeTempDir();
+      const rootDir = path.join(home, "plugins/demo");
+      mkdirSafe(rootDir);
+      writeManifest(rootDir, { id: "demo", name });
+      writeTextFile(rootDir, "index.ts", "export default {};");
+      const registry = loadPluginManifestRegistryCore({
+        config: { plugins: { load: { paths: ["~/plugins/demo"] } } },
+        env: hermeticEnv({
+          HOME: home,
+          OPENCLAW_HOME: undefined,
+          OPENCLAW_STATE_DIR: path.join(home, ".state"),
+        }),
+      });
+      return { registry, rootDir };
     });
-    const demoB = createManifestPluginRoot({
-      baseDir: homeB,
-      pluginId: "demo",
-      name: "Demo B",
-      relativePath: path.join("plugins", "demo"),
-    });
-
-    const config = {
-      plugins: {
-        load: {
-          paths: ["~/plugins/demo"],
-        },
-      },
-    };
-
-    const first = loadPluginManifestRegistry({
-      config,
-      env: hermeticEnv({
-        HOME: homeA,
-        OPENCLAW_HOME: undefined,
-        OPENCLAW_STATE_DIR: path.join(homeA, ".state"),
-      }),
-    });
-    const second = loadPluginManifestRegistry({
-      config,
-      env: hermeticEnv({
-        HOME: homeB,
-        OPENCLAW_HOME: undefined,
-        OPENCLAW_STATE_DIR: path.join(homeB, ".state"),
-      }),
-    });
-
-    expectCachedPluginRoot({
-      first,
-      second,
-      pluginId: "demo",
-      firstRoot: demoA,
-      secondRoot: demoB,
-    });
+    for (const { registry, rootDir } of snapshots) {
+      const plugin = registry.plugins.find((entry) => entry.id === "demo");
+      if (!plugin) {
+        throw new Error("expected demo manifest");
+      }
+      expect(fs.realpathSync(plugin.rootDir)).toBe(fs.realpathSync(rootDir));
+    }
   });
 
   it("resolves manifests against the current host version", () => {
-    const dir = makeTempDir();
-    writeManifest(dir, { id: "synology-chat", configSchema: { type: "object" } });
+    const dir = makePluginDir("synology-chat");
     fs.writeFileSync(path.join(dir, "index.ts"), "export default {}", "utf-8");
-    const candidates = [
-      createPluginCandidate({
-        idHint: "synology-chat",
-        rootDir: dir,
-        packageDir: dir,
-        origin: "global",
-        packageManifest: {
-          install: {
-            npmSpec: "@openclaw/synology-chat",
-            minHostVersion: ">=2026.3.22",
-          },
-        },
-      }),
-    ];
+    const candidates = [compatibilityCandidate({ rootDir: dir, minHostVersion: ">=2026.3.22" })];
 
-    const olderHost = loadPluginManifestRegistry({
-      candidates,
-      env: hermeticEnv({
-        OPENCLAW_VERSION: "2026.3.21",
-      }),
-    });
-    const newerHost = loadPluginManifestRegistry({
-      candidates,
-      env: hermeticEnv({
-        OPENCLAW_VERSION: "2026.3.22",
-      }),
-    });
+    const loadVersion = (version: string) =>
+      loadPluginManifestRegistryCore({
+        candidates,
+        env: hermeticEnv({ OPENCLAW_VERSION: version }),
+      });
+    const olderHost = loadVersion("2026.3.21");
+    const newerHost = loadVersion("2026.3.22");
 
     expect(olderHost.plugins).toStrictEqual([]);
     expectRegistryDiagnosticContains(olderHost, "this host is 2026.3.21");
@@ -2652,3 +1230,4 @@ describe("loadPluginManifestRegistry", () => {
     expectNoRegistryDiagnosticContains(newerHost, "this host is 2026.3.21");
   });
 });
+/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

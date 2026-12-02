@@ -1,1199 +1,739 @@
-import { hasAnyAuthProfileStoreSource } from "../../agents/auth-profiles/source-check.js";
-import { resolveAgentHarnessPolicy } from "../../agents/harness/selection.js";
-import { listOpenAIAuthProfileProvidersForAgentRuntime } from "../../agents/openai-codex-routing.js";
-import { retireSessionMcpRuntime } from "../../agents/pi-bundle-mcp-tools.js";
-import type { SkillSnapshot } from "../../agents/skills.js";
-import type { ThinkLevel } from "../../auto-reply/thinking.js";
-import type { CliDeps } from "../../cli/outbound-send-deps.js";
-import type { AgentDefaultsConfig } from "../../config/types.agent-defaults.js";
-import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { randomUUID } from "node:crypto";
+import { retireSessionMcpRuntime } from "../../agents/agent-bundle-mcp-tools.js";
+import type { AgentRunTerminalOutcome } from "../../agents/agent-run-terminal-outcome.js";
+import { readAgentTerminalSnapshot } from "../../agents/agent-terminal-snapshot.js";
+import { resolveDiagnosticModelResponse } from "../../agents/diagnostic-model-response.js";
+import { findErrorProperty, isFailoverError } from "../../agents/failover/error.js";
 import {
-  createSourceDeliveryPlan,
-  resolveSourceDeliveryOutcome,
-  type SourceDeliveryOutcome,
-  type SourceDeliveryPlan,
-  type SourceDeliveryVisibleDelivery,
-} from "../../infra/outbound/source-delivery-plan.js";
+  createPreparedModelRuntimeSnapshotBorrow,
+  withPreparedModelRuntimePluginGenerationScope,
+} from "../../agents/prepared-model-runtime-generation-scope.js";
+import {
+  createAgentRunDirectAbortError,
+  isAgentRunRestartAbortReason,
+  readAgentRunAbortCause,
+  resolveAgentRunErrorLifecycleFields,
+} from "../../agents/run-termination.js";
+import { createAgentLifecycleTerminalBackstop } from "../../auto-reply/reply/agent-lifecycle-terminal.js";
+import { cleanupBrowserSessionsForLifecycleEnd } from "../../browser-lifecycle-cleanup.js";
+import { selectLiveRuntimeConfig } from "../../config/runtime-snapshot.js";
+import {
+  assertAgentRunLifecycleGenerationCurrent,
+  getAgentEventLifecycleGeneration,
+  withAgentRunLifecycleGeneration,
+} from "../../infra/agent-events.js";
+import { consumeCronNextCheckProposal } from "../../infra/agent-run-registry.automation.js";
+import {
+  claimAgentRunContext,
+  getAgentRunContext,
+  releaseAgentRunContext,
+} from "../../infra/agent-run-registry.js";
+import { isDiagnosticsEnabled } from "../../infra/diagnostic-events.js";
+import { resolveDiagnosticModelContentCapturePolicy } from "../../infra/diagnostic-llm-content.js";
+import {
+  createDiagnosticTraceContextFromActiveScope,
+  runWithDiagnosticTraceContext,
+} from "../../infra/diagnostic-trace-context.js";
+import { isFastTestRuntimeEnv } from "../../infra/env.js";
+import { isOperatorAuthorityUnavailable } from "../../infra/operator-authority-error.js";
+import { GatewayDispatchUnavailableError } from "../../infra/restart-recovery-errors.js";
+import {
+  logMessageDispatchCompleted,
+  logMessageDispatchStarted,
+} from "../../logging/diagnostic.js";
+import { createDiagnosticMessageLifecycle } from "../../logging/message-lifecycle.js";
+import { withPluginRuntimeGenerationScope } from "../../plugins/runtime/generation-scope.js";
 import { isCommandLaneTaskTimeoutError } from "../../process/command-queue.js";
 import { CommandLane } from "../../process/lanes.js";
+import { getCurrentSessionControllerOwner } from "../../sessions/session-controller.lifecycle.js";
+import { finishReplyOperationBackend } from "../../sessions/session-controller.state.js";
 import { createLazyImportLoader } from "../../shared/lazy-promise.js";
-import { normalizeOptionalString } from "../../shared/string-coerce.js";
-import { resolveCronDeliveryPlan, type CronDeliveryPlan } from "../delivery-plan.js";
+import { isCronWithinActiveHours } from "../active-hours.js";
+import { resolveCronConfigurationRefusal } from "../configuration-refusal.js";
+import { isCronExecutionIdle } from "../execution-idle.js";
+import { resolveCronOwnerTransferRecoveryError } from "../human-owner.js";
+import { CronOperatorSourceError } from "../operator-source-error.js";
+import { resolveCronRateLimitResetAt } from "../rate-limit-reset.js";
+import { CronSessionLifecycleClaimError } from "../run-authority.js";
+import { createCronRunDiagnosticsFromError, mergeCronRunDiagnostics } from "../run-diagnostics.js";
 import {
-  createCronRunDiagnosticsFromAgentResult,
-  createCronRunDiagnosticsFromError,
-  mergeCronRunDiagnostics,
-} from "../run-diagnostics.js";
-import type {
-  CronAgentExecutionPhaseUpdate,
-  CronAgentExecutionStarted,
-  CronDeliveryTrace,
-  CronDeliveryTraceMessageTarget,
-  CronDeliveryTraceTarget,
-  CronJob,
-  CronRunTelemetry,
-} from "../types.js";
-import { resolveCronChannelOutputPolicy } from "./channel-output-policy.js";
+  resolveCronAgentErrorClassification,
+  resolveCronAgentTerminalOutcome,
+} from "../run-error-reason.js";
 import {
-  isHeartbeatOnlyResponse,
-  resolveCronPayloadOutcome,
-  resolveHeartbeatAckMaxChars,
-} from "./helpers.js";
-import { resolveCronModelSelection } from "./model-selection.js";
-import { buildCronAgentDefaultsConfig } from "./run-config.js";
+  normalizeCronRunErrorText,
+  resolveCronAbortReasonText,
+} from "../service/execution-errors.js";
+import { isCronOneShotContinuationJob } from "../service/one-shot-schedule.js";
+import type { CronAgentExecutionPhaseUpdate } from "../types.js";
+import type { CronRunExecutionParams } from "./run-execution.types.js";
 import {
-  adoptCronRunSessionMetadata,
-  createPersistCronSessionEntry,
-  markCronSessionPreRun,
-  persistCronSkillsSnapshotIfChanged,
-  type CronLiveSelection,
-  type MutableCronSession,
-  type PersistCronSessionEntry,
-} from "./run-session-state.js";
-import {
-  DEFAULT_CONTEXT_TOKENS,
-  deriveSessionTotalTokens,
-  ensureAgentWorkspace,
-  hasNonzeroUsage,
-  isCliProvider,
-  isExternalHookSession,
-  logWarn,
-  mapHookExternalContentSource,
-  normalizeAgentId,
-  normalizeThinkLevel,
-  resolveAgentConfig,
-  resolveAgentDir,
-  resolveAgentTimeoutMs,
-  resolveAgentWorkspaceDir,
-  resolveCronStyleNow,
-  resolveDefaultAgentId,
-  resolveHookExternalContentSource,
-  isThinkingLevelSupported,
-  resolveSupportedThinkingLevel,
-  resolveSessionTranscriptPath,
-  resolveThinkingDefault,
-  setSessionRuntimeModel,
-} from "./run.runtime.js";
-import type { RunCronAgentTurnResult } from "./run.types.js";
-import { resolveCronAgentSessionKey } from "./session-key.js";
-import { resolveCronSession } from "./session.js";
-import { resolveCronSkillsSnapshot } from "./skills-snapshot.js";
+  finalizeCronRun,
+  resolveCronRecoveryClassification,
+  resolveCronRecoveryFailureDetail,
+} from "./run-finalize.js";
+import { prepareCronRunContext } from "./run-prepare-context.js";
+import type { RunCronAgentTurnParams } from "./run-prepare-runtime.js";
+import type { PreparedCronRunContext } from "./run-prepare.js";
+import type { MutableCronSession } from "./run-session-state.js";
+import { applyCronRunUsage, recordCronRunUsage } from "./run-usage.js";
+import { logWarn } from "./run.runtime.js";
+import type { CronCompletedPromptRun, RunCronAgentTurnResult } from "./run.types.js";
+import { cleanupCronRunSessionAfterRun } from "./session-cleanup.js";
 
-const sessionStoreRuntimeLoader = createLazyImportLoader(
-  () => import("../../config/sessions/store.runtime.js"),
-);
 const cronExecutorRuntimeLoader = createLazyImportLoader(() => import("./run-executor.runtime.js"));
-const cronExternalContentRuntimeLoader = createLazyImportLoader(
-  () => import("./run-external-content.runtime.js"),
-);
-const cronAuthProfileRuntimeLoader = createLazyImportLoader(
-  () => import("./run-auth-profile.runtime.js"),
-);
-const cronContextRuntimeLoader = createLazyImportLoader(() => import("./run-context.runtime.js"));
-const cronModelCatalogRuntimeLoader = createLazyImportLoader(
-  () => import("./run-model-catalog.runtime.js"),
-);
-const cronDeliveryRuntimeLoader = createLazyImportLoader(() => import("./run-delivery.runtime.js"));
-const cronModelPreflightRuntimeLoader = createLazyImportLoader(
-  () => import("./model-preflight.runtime.js"),
-);
-const runtimePluginsLoader = createLazyImportLoader(
-  () => import("./run-runtime-plugins.runtime.js"),
-);
 
-async function loadSessionStoreRuntime() {
-  return await sessionStoreRuntimeLoader.load();
-}
-
-async function loadCronExecutorRuntime() {
-  return await cronExecutorRuntimeLoader.load();
-}
-
-async function loadCronExternalContentRuntime() {
-  return await cronExternalContentRuntimeLoader.load();
-}
-
-async function loadCronAuthProfileRuntime() {
-  return await cronAuthProfileRuntimeLoader.load();
-}
-
-async function loadCronContextRuntime() {
-  return await cronContextRuntimeLoader.load();
-}
-
-async function loadCronModelCatalogRuntime() {
-  return await cronModelCatalogRuntimeLoader.load();
-}
-
-async function loadCronDeliveryRuntime() {
-  return await cronDeliveryRuntimeLoader.load();
-}
-
-async function loadCronModelPreflightRuntime() {
-  return await cronModelPreflightRuntimeLoader.load();
-}
-
-async function loadRuntimePlugins() {
-  return await runtimePluginsLoader.load();
-}
-
-function hasConfiguredAuthProfiles(cfg: OpenClawConfig): boolean {
-  return (
-    Boolean(cfg.auth?.profiles && Object.keys(cfg.auth.profiles).length > 0) ||
-    Boolean(cfg.auth?.order && Object.keys(cfg.auth.order).length > 0)
-  );
-}
-
-function resolveNonNegativeNumber(value: number | undefined): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
-}
-
-function isCronNestedLaneTaskTimeoutError(err: unknown): boolean {
-  return isCommandLaneTaskTimeoutError(err, CommandLane.CronNested);
-}
-
-async function retireRolledCronSessionMcpRuntime(params: {
-  job: CronJob;
+// Release the full session snapshot after persistence and delivery to avoid retaining skill prompts.
+async function disposeCronRunContext(params: {
+  runId: string;
+  sessionId: string;
   cronSession: MutableCronSession;
-}) {
-  if (params.job.sessionTarget === "isolated") {
-    return;
-  }
-  const previousSessionId = normalizeOptionalString(params.cronSession.previousSessionId);
-  const currentSessionId = normalizeOptionalString(params.cronSession.sessionEntry.sessionId);
-  if (!previousSessionId || previousSessionId === currentSessionId) {
-    return;
-  }
-  await retireSessionMcpRuntime({
-    sessionId: previousSessionId,
-    reason: "cron-session-rollover",
-    onError: (error, sessionId) => {
-      logWarn(
-        `[cron:${params.job.id}] Failed to dispose retired bundle MCP runtime for session ${sessionId}: ${String(error)}`,
-      );
-    },
-  });
-}
-
-export type { RunCronAgentTurnResult } from "./run.types.js";
-
-type CronExecutionRuntime = typeof import("./run-executor.runtime.js");
-type CronExecutionResult = Awaited<ReturnType<CronExecutionRuntime["executeCronRun"]>>;
-type CronModelCatalogRuntime = typeof import("./run-model-catalog.runtime.js");
-type CronDeliveryRuntime = typeof import("./run-delivery.runtime.js");
-type ResolvedCronDeliveryTarget = Awaited<ReturnType<CronDeliveryRuntime["resolveDeliveryTarget"]>>;
-
-function normalizeCronTraceTarget(
-  target: CronDeliveryTraceTarget | undefined,
-): CronDeliveryTraceTarget | undefined {
-  if (!target) {
-    return undefined;
-  }
-  return {
-    ...(target.channel ? { channel: target.channel } : {}),
-    ...(target.to !== undefined ? { to: target.to } : {}),
-    ...(target.accountId ? { accountId: target.accountId } : {}),
-    ...(target.threadId !== undefined ? { threadId: target.threadId } : {}),
-    ...(target.source ? { source: target.source } : {}),
-  };
-}
-
-function normalizeMessagingToolTarget(
-  delivery: SourceDeliveryVisibleDelivery,
-  resolvedDelivery: ResolvedCronDeliveryTarget,
-): CronDeliveryTraceMessageTarget | undefined {
-  const { target } = delivery;
-  const channel = target.provider?.trim();
-  if (!channel) {
-    return undefined;
-  }
-  const traceChannel =
-    channel === "message" && resolvedDelivery.ok && delivery.verifiedTarget
-      ? resolvedDelivery.channel
-      : channel;
-  return {
-    channel: traceChannel,
-    ...(target.to ? { to: target.to } : {}),
-    ...(target.accountId ? { accountId: target.accountId } : {}),
-    ...(target.threadId ? { threadId: target.threadId } : {}),
-  };
-}
-
-function buildResolvedCronTraceTarget(
-  resolvedDelivery: ResolvedCronDeliveryTarget,
-): CronDeliveryTrace["resolved"] {
-  if (resolvedDelivery.ok) {
-    return {
-      ok: true,
-      ...normalizeCronTraceTarget({
-        channel: resolvedDelivery.channel,
-        to: resolvedDelivery.to,
-        accountId: resolvedDelivery.accountId,
-        threadId: resolvedDelivery.threadId,
-        source: resolvedDelivery.mode === "implicit" ? "last" : "explicit",
-      }),
-    };
-  }
-  return {
-    ok: false,
-    ...normalizeCronTraceTarget({
-      channel: resolvedDelivery.channel,
-      to: resolvedDelivery.to ?? null,
-      accountId: resolvedDelivery.accountId,
-      threadId: resolvedDelivery.threadId,
-      source: resolvedDelivery.mode === "implicit" ? "last" : "explicit",
-    }),
-    error: resolvedDelivery.error.message,
-  };
-}
-
-function buildCronDeliveryTrace(params: {
-  deliveryPlan: CronDeliveryPlan;
-  resolvedDelivery: ResolvedCronDeliveryTarget;
-  sourceDeliveryOutcome: SourceDeliveryOutcome;
-  fallbackUsed: boolean;
-  delivered: boolean;
-}): CronDeliveryTrace {
-  const intended = normalizeCronTraceTarget({
-    channel: params.deliveryPlan.channel ?? "last",
-    to: params.deliveryPlan.to ?? null,
-    accountId: params.deliveryPlan.accountId,
-    threadId: params.deliveryPlan.threadId,
-    source:
-      params.deliveryPlan.channel === "last" || !params.deliveryPlan.channel ? "last" : "explicit",
-  });
-  const includeResolved =
-    params.deliveryPlan.mode !== "none" || hasExplicitCronDeliveryTarget(params.deliveryPlan);
-  const resolved = includeResolved
-    ? buildResolvedCronTraceTarget(params.resolvedDelivery)
-    : undefined;
-  const messageToolSentTo = params.sourceDeliveryOutcome.visibleDeliveries
-    .map((delivery) => normalizeMessagingToolTarget(delivery, params.resolvedDelivery))
-    .filter((target): target is CronDeliveryTraceMessageTarget => Boolean(target));
-  return {
-    ...(intended ? { intended } : {}),
-    ...(resolved ? { resolved } : {}),
-    ...(messageToolSentTo.length > 0 ? { messageToolSentTo } : {}),
-    fallbackUsed: params.fallbackUsed,
-    delivered: params.delivered,
-  };
-}
-
-function resolveCronSourceDeliveryPlan(params: {
-  deliveryPlan: CronDeliveryPlan;
-  resolvedDelivery: ResolvedCronDeliveryTarget;
-}): SourceDeliveryPlan {
-  const target = {
-    channel: params.resolvedDelivery.channel,
-    to: params.resolvedDelivery.to,
-    accountId: params.resolvedDelivery.accountId,
-    threadId: params.resolvedDelivery.threadId,
-  };
-  if (params.deliveryPlan.mode === "webhook") {
-    return createSourceDeliveryPlan({
-      owner: "none",
-      reason: "cron_webhook",
-      messageToolEnabled: false,
-      directFallback: false,
-    });
-  }
-  if (params.deliveryPlan.mode === "none") {
-    return createSourceDeliveryPlan({
-      owner: "none",
-      reason: "cron_none",
-      target,
-      messageToolEnabled: true,
-      messageToolForced: true,
-      directFallback: false,
-    });
-  }
-  return createSourceDeliveryPlan({
-    owner: params.resolvedDelivery.ok ? "message_tool_then_direct_fallback" : "direct_fallback",
-    reason: "cron_announce",
-    target,
-    messageToolEnabled: true,
-    messageToolForced: true,
-    directFallback: true,
-    skipFallbackWhenMessageToolSentToTarget: params.resolvedDelivery.ok,
-  });
-}
-
-function canPromptForMessageTool(params: {
-  sourceDelivery: SourceDeliveryPlan;
-  toolsAllow?: string[];
-}): boolean {
-  if (!params.sourceDelivery.messageTool.enabled) {
-    return false;
-  }
-  return !params.toolsAllow?.length || params.toolsAllow.includes("message");
-}
-
-function hasExplicitCronDeliveryTarget(plan: CronDeliveryPlan): boolean {
-  return Boolean(
-    (plan.channel && plan.channel !== "last") || plan.to || plan.threadId || plan.accountId,
-  );
-}
-
-async function resolveCronDeliveryContext(params: {
-  cfg: OpenClawConfig;
-  job: CronJob;
-  agentId: string;
-}) {
-  const deliveryPlan = resolveCronDeliveryPlan(params.job);
-  if (deliveryPlan.mode === "webhook") {
-    const resolvedDelivery = {
-      ok: false as const,
-      channel: undefined,
-      to: undefined,
-      accountId: undefined,
-      threadId: undefined,
-      mode: "implicit" as const,
-      error: new Error("webhook delivery has no chat target"),
-    };
-    return {
-      deliveryPlan,
-      deliveryRequested: deliveryPlan.requested,
-      resolvedDelivery,
-      sourceDelivery: resolveCronSourceDeliveryPlan({ deliveryPlan, resolvedDelivery }),
-    };
-  }
-  if (deliveryPlan.mode === "none" && !hasExplicitCronDeliveryTarget(deliveryPlan)) {
-    const resolvedDelivery = {
-      ok: false as const,
-      channel: undefined,
-      to: undefined,
-      accountId: undefined,
-      threadId: undefined,
-      mode: "implicit" as const,
-      error: new Error("delivery is disabled"),
-    };
-    return {
-      deliveryPlan,
-      deliveryRequested: false,
-      resolvedDelivery,
-      sourceDelivery: resolveCronSourceDeliveryPlan({ deliveryPlan, resolvedDelivery }),
-    };
-  }
-  const { resolveDeliveryTarget } = await loadCronDeliveryRuntime();
-  const resolvedDelivery = await resolveDeliveryTarget(params.cfg, params.agentId, {
-    channel: deliveryPlan.channel ?? "last",
-    to: deliveryPlan.to,
-    threadId: deliveryPlan.threadId,
-    accountId: deliveryPlan.accountId,
-    sessionKey: params.job.sessionKey,
-  });
-  return {
-    deliveryPlan,
-    deliveryRequested: deliveryPlan.requested,
-    resolvedDelivery,
-    sourceDelivery: resolveCronSourceDeliveryPlan({ deliveryPlan, resolvedDelivery }),
-  };
-}
-
-function appendCronDeliveryInstruction(params: {
-  commandBody: string;
-  deliveryRequested: boolean;
-  messageToolEnabled: boolean;
-  resolvedDeliveryOk: boolean;
-}) {
-  if (!params.deliveryRequested) {
-    return params.commandBody;
-  }
-  if (params.messageToolEnabled) {
-    const targetHint = params.resolvedDeliveryOk
-      ? "for the current chat"
-      : "with an explicit target";
-    return `${params.commandBody}\n\nUse the message tool if you need to notify the user directly ${targetHint}. If you do not send directly, your final plain-text reply will be delivered automatically.`.trim();
-  }
-  return `${params.commandBody}\n\nReturn your response as plain text; it will be delivered automatically. If the task explicitly calls for messaging a specific external recipient, note who/where it should go instead of sending it yourself.`.trim();
-}
-
-function resolvePositiveContextTokens(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
-}
-
-async function loadCliRunnerRuntime() {
-  return await import("../../agents/cli-runner.runtime.js");
-}
-
-async function loadUsageFormatRuntime() {
-  return await import("../../utils/usage-format.js");
-}
-
-type RunCronAgentTurnParams = {
-  cfg: OpenClawConfig;
-  deps: CliDeps;
-  job: CronJob;
-  message: string;
-  abortSignal?: AbortSignal;
-  signal?: AbortSignal;
-  onExecutionStarted?: (info?: CronAgentExecutionStarted) => void;
-  onExecutionPhase?: (info: CronAgentExecutionPhaseUpdate) => void;
-  sessionKey: string;
-  agentId?: string;
-  lane?: string;
-};
-
-type WithRunSession = (
-  result: Omit<RunCronAgentTurnResult, "sessionId" | "sessionKey">,
-) => RunCronAgentTurnResult;
-
-type PreparedCronRunContext = {
-  input: RunCronAgentTurnParams;
-  cfgWithAgentDefaults: OpenClawConfig;
-  agentId: string;
-  agentCfg: AgentDefaultsConfig;
-  agentDir: string;
-  agentSessionKey: string;
-  runSessionId: string;
-  currentRunSessionId: () => string;
-  runSessionKey: string;
-  workspaceDir: string;
-  commandBody: string;
-  cronSession: MutableCronSession;
-  persistSessionEntry: PersistCronSessionEntry;
-  withRunSession: WithRunSession;
-  agentPayload: Extract<CronJob["payload"], { kind: "agentTurn" }> | null;
-  deliveryPlan: CronDeliveryPlan;
-  resolvedDelivery: ResolvedCronDeliveryTarget;
-  deliveryRequested: boolean;
-  sourceDelivery: SourceDeliveryPlan;
-  suppressExecNotifyOnExit: boolean;
-  senderIsOwner: boolean;
-  skillsSnapshot: SkillSnapshot;
-  liveSelection: CronLiveSelection;
-  useSubagentFallbacks: boolean;
-  thinkLevel: ThinkLevel | undefined;
-  timeoutMs: number;
-  /**
-   * Set when the cron payload's `timeoutSeconds` was explicitly configured
-   * for this run (independent of whether its numeric value happens to equal
-   * `agents.defaults.timeoutSeconds`). Forwarded to the embedded runner so
-   * the LLM idle watchdog can honor the cron's per-run choice.
-   */
-  runTimeoutOverrideMs?: number;
-};
-
-type CronPreparationResult =
-  | { ok: true; context: PreparedCronRunContext }
-  | { ok: false; result: RunCronAgentTurnResult };
-
-async function prepareCronRunContext(params: {
-  input: RunCronAgentTurnParams;
-  isFastTestEnv: boolean;
-}): Promise<CronPreparationResult> {
-  const { input } = params;
-  const defaultAgentId = resolveDefaultAgentId(input.cfg);
-  const requestedAgentId =
-    typeof input.agentId === "string" && input.agentId.trim()
-      ? input.agentId
-      : typeof input.job.agentId === "string" && input.job.agentId.trim()
-        ? input.job.agentId
-        : undefined;
-  const normalizedRequested = requestedAgentId ? normalizeAgentId(requestedAgentId) : undefined;
-  const agentConfigOverride = normalizedRequested
-    ? resolveAgentConfig(input.cfg, normalizedRequested)
-    : undefined;
-  const agentId = normalizedRequested ?? defaultAgentId;
-  const agentCfg: AgentDefaultsConfig = buildCronAgentDefaultsConfig({
-    defaults: input.cfg.agents?.defaults,
-    agentConfigOverride,
-  });
-  const cfgWithAgentDefaults: OpenClawConfig = {
-    ...input.cfg,
-    agents: Object.assign({}, input.cfg.agents, { defaults: agentCfg }),
-  };
-  let catalog: Awaited<ReturnType<CronModelCatalogRuntime["loadModelCatalog"]>> | undefined;
-  const loadCatalog = async () => {
-    if (!catalog) {
-      catalog = await (
-        await loadCronModelCatalogRuntime()
-      ).loadModelCatalog({
-        config: cfgWithAgentDefaults,
-      });
-    }
-    return catalog;
-  };
-
-  const baseSessionKey = (input.sessionKey?.trim() || `cron:${input.job.id}`).trim();
-  const agentSessionKey = resolveCronAgentSessionKey({
-    sessionKey: baseSessionKey,
-    agentId,
-    mainKey: input.cfg.session?.mainKey,
-    cfg: input.cfg,
-  });
-  const payloadHookExternalContentSource =
-    input.job.payload.kind === "agentTurn" ? input.job.payload.externalContentSource : undefined;
-  const hookExternalContentSource =
-    payloadHookExternalContentSource ?? resolveHookExternalContentSource(baseSessionKey);
-
-  const workspaceDirRaw = resolveAgentWorkspaceDir(input.cfg, agentId);
-  const agentDir = resolveAgentDir(input.cfg, agentId);
-  const workspace = await ensureAgentWorkspace({
-    dir: workspaceDirRaw,
-    ensureBootstrapFiles: !agentCfg?.skipBootstrap && !params.isFastTestEnv,
-    skipOptionalBootstrapFiles: agentCfg?.skipOptionalBootstrapFiles,
-  });
-  const workspaceDir = workspace.dir;
-
-  const { ensureRuntimePluginsLoaded } = await loadRuntimePlugins();
-  ensureRuntimePluginsLoaded({
-    config: cfgWithAgentDefaults,
-    workspaceDir,
-    allowGatewaySubagentBinding: true,
-  });
-
-  const isGmailHook = hookExternalContentSource === "gmail";
-  const now = Date.now();
-  const cronSession = resolveCronSession({
-    cfg: input.cfg,
-    sessionKey: agentSessionKey,
-    agentId,
-    nowMs: now,
-    forceNew: input.job.sessionTarget === "isolated",
-  });
-  const runSessionId = cronSession.sessionEntry.sessionId;
-  const currentRunSessionId = () => cronSession.sessionEntry.sessionId ?? runSessionId;
-  if (!cronSession.sessionEntry.sessionFile?.trim()) {
-    cronSession.sessionEntry.sessionFile = resolveSessionTranscriptPath(runSessionId, agentId);
-  }
-  const runSessionKey = baseSessionKey.startsWith("cron:")
-    ? `${agentSessionKey}:run:${runSessionId}`
-    : agentSessionKey;
-  const persistSessionEntry = createPersistCronSessionEntry({
-    isFastTestEnv: params.isFastTestEnv,
-    cronSession,
-    agentSessionKey,
-    updateSessionStore: async (storePath, update) => {
-      const { updateSessionStore } = await loadSessionStoreRuntime();
-      await updateSessionStore(storePath, update);
-    },
-  });
-  const withRunSession: WithRunSession = (result) => ({
-    ...result,
-    sessionId: currentRunSessionId(),
-    sessionKey: runSessionKey,
-  });
-  if (!cronSession.sessionEntry.label?.trim() && baseSessionKey.startsWith("cron:")) {
-    const labelSuffix =
-      typeof input.job.name === "string" && input.job.name.trim()
-        ? input.job.name.trim()
-        : input.job.id;
-    cronSession.sessionEntry.label = `Cron: ${labelSuffix}`;
-  }
-
-  const resolvedModelSelection = await resolveCronModelSelection({
-    cfg: input.cfg,
-    cfgWithAgentDefaults,
-    agentConfigOverride,
-    sessionEntry: cronSession.sessionEntry,
-    payload: input.job.payload,
-    isGmailHook,
-    agentId,
-  });
-  if (!resolvedModelSelection.ok) {
-    return {
-      ok: false,
-      result: withRunSession({
-        status: "error",
-        error: resolvedModelSelection.error,
-        diagnostics: createCronRunDiagnosticsFromError(
-          "cron-preflight",
-          resolvedModelSelection.error,
-        ),
-      }),
-    };
-  }
-  let provider = resolvedModelSelection.provider;
-  let model = resolvedModelSelection.model;
-  const useSubagentFallbacks = resolvedModelSelection.modelSource === "subagent";
-
-  const preflight = await (
-    await loadCronModelPreflightRuntime()
-  ).preflightCronModelProvider({
-    cfg: cfgWithAgentDefaults,
-    provider,
-    model,
-  });
-  if (preflight.status === "unavailable") {
-    logWarn(`[cron:${input.job.id}] ${preflight.reason}`);
-    return {
-      ok: false,
-      result: withRunSession({
-        status: "skipped",
-        error: preflight.reason,
-        diagnostics: createCronRunDiagnosticsFromError("model-preflight", preflight.reason, {
-          severity: "warn",
-        }),
-        provider,
-        model,
-      }),
-    };
-  }
-
-  const hooksGmailThinking = isGmailHook
-    ? normalizeThinkLevel(input.cfg.hooks?.gmail?.thinking)
-    : undefined;
-  const jobThink = normalizeThinkLevel(
-    (input.job.payload.kind === "agentTurn" ? input.job.payload.thinking : undefined) ?? undefined,
-  );
-  let thinkLevel: ThinkLevel | undefined = jobThink ?? hooksGmailThinking;
-  if (!thinkLevel) {
-    const thinkingCatalog = await loadCatalog();
-    thinkLevel = resolveThinkingDefault({
-      cfg: cfgWithAgentDefaults,
-      provider,
-      model,
-      catalog: thinkingCatalog,
-    });
-  }
-  const thinkingCatalog = await loadCatalog();
-  if (!isThinkingLevelSupported({ provider, model, level: thinkLevel, catalog: thinkingCatalog })) {
-    const fallbackThinkLevel = resolveSupportedThinkingLevel({
-      provider,
-      model,
-      level: thinkLevel,
-      catalog: thinkingCatalog,
-    });
-    if (fallbackThinkLevel !== thinkLevel) {
-      logWarn(
-        `[cron:${input.job.id}] Thinking level "${thinkLevel}" is not supported for ${provider}/${model}; downgrading to "${fallbackThinkLevel}".`,
-      );
-      thinkLevel = fallbackThinkLevel;
-    }
-  }
-
-  const explicitTimeoutSeconds =
-    input.job.payload.kind === "agentTurn" ? input.job.payload.timeoutSeconds : undefined;
-  const timeoutMs = resolveAgentTimeoutMs({
-    cfg: cfgWithAgentDefaults,
-    overrideSeconds: explicitTimeoutSeconds,
-  });
-  // Carry the "this run had an explicit per-run timeout" signal forward.
-  // `resolveAgentTimeoutMs` collapses overrideSeconds + the agent default into
-  // one number; the LLM idle watchdog at the embedded-runner attempt loses the
-  // explicit-vs-default distinction without this companion field, which would
-  // otherwise force the implicit 120 s cap whenever the cron payload's
-  // `timeoutSeconds` happens to numerically equal `agents.defaults.timeoutSeconds`.
-  const runTimeoutOverrideMs =
-    typeof explicitTimeoutSeconds === "number" &&
-    Number.isFinite(explicitTimeoutSeconds) &&
-    explicitTimeoutSeconds > 0
-      ? explicitTimeoutSeconds * 1000
-      : undefined;
-  const agentPayload = input.job.payload.kind === "agentTurn" ? input.job.payload : null;
-  const { deliveryPlan, deliveryRequested, resolvedDelivery, sourceDelivery } =
-    await resolveCronDeliveryContext({
-      cfg: cfgWithAgentDefaults,
-      job: input.job,
-      agentId,
-    });
-
-  const { formattedTime, timeLine } = resolveCronStyleNow(input.cfg, now);
-  const base = `[cron:${input.job.id} ${input.job.name}] ${input.message}`.trim();
-  const isExternalHook =
-    hookExternalContentSource !== undefined || isExternalHookSession(baseSessionKey);
-  const allowUnsafeExternalContent =
-    agentPayload?.allowUnsafeExternalContent === true ||
-    (isGmailHook && input.cfg.hooks?.gmail?.allowUnsafeExternalContent === true);
-  const shouldWrapExternal = isExternalHook && !allowUnsafeExternalContent;
-  let commandBody: string;
-
-  if (isExternalHook) {
-    const { detectSuspiciousPatterns } = await loadCronExternalContentRuntime();
-    const suspiciousPatterns = detectSuspiciousPatterns(input.message);
-    if (suspiciousPatterns.length > 0) {
-      logWarn(
-        `[security] Suspicious patterns detected in external hook content ` +
-          `(session=${baseSessionKey}, patterns=${suspiciousPatterns.length}): ${suspiciousPatterns.slice(0, 3).join(", ")}`,
-      );
-    }
-  }
-
-  if (shouldWrapExternal) {
-    const { buildSafeExternalPrompt } = await loadCronExternalContentRuntime();
-    const hookType = mapHookExternalContentSource(hookExternalContentSource ?? "webhook");
-    const safeContent = buildSafeExternalPrompt({
-      content: input.message,
-      source: hookType,
-      jobName: input.job.name,
-      jobId: input.job.id,
-      timestamp: formattedTime,
-    });
-    commandBody = `${safeContent}\n\n${timeLine}`.trim();
-  } else {
-    commandBody = `${base}\n${timeLine}`.trim();
-  }
-  commandBody = appendCronDeliveryInstruction({
-    commandBody,
-    deliveryRequested,
-    messageToolEnabled: canPromptForMessageTool({
-      sourceDelivery,
-      toolsAllow: agentPayload?.toolsAllow,
-    }),
-    resolvedDeliveryOk: resolvedDelivery.ok,
-  });
-
-  const skillsSnapshot = await resolveCronSkillsSnapshot({
-    workspaceDir,
-    config: cfgWithAgentDefaults,
-    agentId,
-    existingSnapshot: cronSession.sessionEntry.skillsSnapshot,
-    isFastTestEnv: params.isFastTestEnv,
-  });
-  await persistCronSkillsSnapshotIfChanged({
-    isFastTestEnv: params.isFastTestEnv,
-    cronSession,
-    skillsSnapshot,
-    nowMs: Date.now(),
-    persistSessionEntry,
-  });
-
-  markCronSessionPreRun({ entry: cronSession.sessionEntry, provider, model });
-  try {
-    await persistSessionEntry();
-  } catch (err) {
-    logWarn(`[cron:${input.job.id}] Failed to persist pre-run session entry: ${String(err)}`);
-  }
-  await retireRolledCronSessionMcpRuntime({
-    job: input.job,
-    cronSession,
-  });
-  const hasSessionAuthProfileOverride = Boolean(
-    cronSession.sessionEntry.authProfileOverride?.trim(),
-  );
-  const authProfileId =
-    !hasSessionAuthProfileOverride &&
-    !hasConfiguredAuthProfiles(cfgWithAgentDefaults) &&
-    !hasAnyAuthProfileStoreSource(agentDir)
-      ? undefined
-      : await (
-          await loadCronAuthProfileRuntime()
-        ).resolveSessionAuthProfileOverride({
-          cfg: cfgWithAgentDefaults,
-          provider,
-          acceptedProviderIds: listOpenAIAuthProfileProvidersForAgentRuntime({
-            provider,
-            harnessRuntime: resolveAgentHarnessPolicy({
-              provider,
-              modelId: model,
-              config: cfgWithAgentDefaults,
-              agentId,
-              sessionKey: agentSessionKey,
-            }).runtime,
-            config: cfgWithAgentDefaults,
-          }),
-          agentDir,
-          sessionEntry: cronSession.sessionEntry,
-          sessionStore: cronSession.store,
-          sessionKey: agentSessionKey,
-          storePath: cronSession.storePath,
-          isNewSession: cronSession.isNewSession && input.job.sessionTarget !== "isolated",
-        });
-  const liveSelection: CronLiveSelection = {
-    provider,
-    model,
-    authProfileId,
-    authProfileIdSource: authProfileId
-      ? cronSession.sessionEntry.authProfileOverrideSource
-      : undefined,
-  };
-
-  return {
-    ok: true,
-    context: {
-      input,
-      cfgWithAgentDefaults,
-      agentId,
-      agentCfg,
-      agentDir,
-      agentSessionKey,
-      runSessionId,
-      currentRunSessionId,
-      runSessionKey,
-      workspaceDir,
-      commandBody,
-      cronSession,
-      persistSessionEntry,
-      withRunSession,
-      agentPayload,
-      deliveryPlan,
-      resolvedDelivery,
-      deliveryRequested,
-      sourceDelivery,
-      suppressExecNotifyOnExit: deliveryPlan.mode === "none",
-      senderIsOwner: !isExternalHook,
-      skillsSnapshot,
-      liveSelection,
-      useSubagentFallbacks,
-      thinkLevel,
-      timeoutMs,
-      runTimeoutOverrideMs,
-    },
-  };
-}
-
-async function finalizeCronRun(params: {
-  prepared: PreparedCronRunContext;
-  execution: CronExecutionResult;
-  abortReason: () => string;
-  isAborted: () => boolean;
-}): Promise<RunCronAgentTurnResult> {
-  const { prepared, execution } = params;
-  const finalRunResult = execution.runResult;
-  const payloads = finalRunResult.payloads ?? [];
-  let telemetry: CronRunTelemetry | undefined;
-
-  if (finalRunResult.meta?.systemPromptReport) {
-    prepared.cronSession.sessionEntry.systemPromptReport = finalRunResult.meta.systemPromptReport;
-  }
-  adoptCronRunSessionMetadata({
-    entry: prepared.cronSession.sessionEntry,
-    sessionKey: prepared.agentSessionKey,
-    runMeta: finalRunResult.meta?.agentMeta,
-  });
-  const usage = finalRunResult.meta?.agentMeta?.usage;
-  const promptTokens = finalRunResult.meta?.agentMeta?.promptTokens;
-  const modelUsed =
-    finalRunResult.meta?.agentMeta?.model ??
-    execution.fallbackModel ??
-    execution.liveSelection.model;
-  const providerUsed =
-    finalRunResult.meta?.agentMeta?.provider ??
-    execution.fallbackProvider ??
-    execution.liveSelection.provider;
-  const contextTokens =
-    resolvePositiveContextTokens(prepared.agentCfg?.contextTokens) ??
-    (await loadCronContextRuntime()).lookupContextTokens(modelUsed, {
-      allowAsyncLoad: false,
-    }) ??
-    resolvePositiveContextTokens(prepared.cronSession.sessionEntry.contextTokens) ??
-    DEFAULT_CONTEXT_TOKENS;
-
-  setSessionRuntimeModel(prepared.cronSession.sessionEntry, {
-    provider: providerUsed,
-    model: modelUsed,
-  });
-  prepared.cronSession.sessionEntry.contextTokens = contextTokens;
-  if (isCliProvider(providerUsed, prepared.cfgWithAgentDefaults)) {
-    const cliSessionId = finalRunResult.meta?.agentMeta?.sessionId?.trim();
-    if (cliSessionId) {
-      const { setCliSessionId } = await loadCliRunnerRuntime();
-      setCliSessionId(prepared.cronSession.sessionEntry, providerUsed, cliSessionId);
-    }
-  }
-  if (hasNonzeroUsage(usage)) {
-    const { estimateUsageCost, resolveModelCostConfig } = await loadUsageFormatRuntime();
-    const input = usage.input ?? 0;
-    const output = usage.output ?? 0;
-    const totalTokens = deriveSessionTotalTokens({
-      usage,
-      contextTokens,
-      promptTokens,
-    });
-    const runEstimatedCostUsd = resolveNonNegativeNumber(
-      estimateUsageCost({
-        usage,
-        cost: resolveModelCostConfig({
-          provider: providerUsed,
-          model: modelUsed,
-          config: prepared.cfgWithAgentDefaults,
-        }),
-      }),
-    );
-    prepared.cronSession.sessionEntry.inputTokens = input;
-    prepared.cronSession.sessionEntry.outputTokens = output;
-    const telemetryUsage: NonNullable<CronRunTelemetry["usage"]> = {
-      input_tokens: input,
-      output_tokens: output,
-    };
-    if (typeof totalTokens === "number" && Number.isFinite(totalTokens) && totalTokens > 0) {
-      prepared.cronSession.sessionEntry.totalTokens = totalTokens;
-      prepared.cronSession.sessionEntry.totalTokensFresh = true;
-      telemetryUsage.total_tokens = totalTokens;
-    } else {
-      prepared.cronSession.sessionEntry.totalTokens = undefined;
-      prepared.cronSession.sessionEntry.totalTokensFresh = false;
-    }
-    prepared.cronSession.sessionEntry.cacheRead = usage.cacheRead ?? 0;
-    prepared.cronSession.sessionEntry.cacheWrite = usage.cacheWrite ?? 0;
-    // Snapshot cost like tokens (runEstimatedCostUsd is already computed from
-    // cumulative run usage, so assign directly instead of accumulating).
-    // Fixes #69347: cost was inflated 1x-72x by accumulating on every persist.
-    if (runEstimatedCostUsd !== undefined) {
-      prepared.cronSession.sessionEntry.estimatedCostUsd = runEstimatedCostUsd;
-    }
-    telemetry = {
-      model: modelUsed,
-      provider: providerUsed,
-      usage: telemetryUsage,
-    };
-  } else {
-    telemetry = { model: modelUsed, provider: providerUsed };
-  }
-  await prepared.persistSessionEntry();
-
-  if (params.isAborted()) {
-    return prepared.withRunSession({
-      status: "error",
-      error: params.abortReason(),
-      diagnostics: mergeCronRunDiagnostics(
-        createCronRunDiagnosticsFromAgentResult(finalRunResult, { finalStatus: "error" }),
-        createCronRunDiagnosticsFromError("cron-setup", params.abortReason()),
-      ),
-      ...telemetry,
-    });
-  }
-  let {
-    summary,
-    outputText,
-    synthesizedText,
-    deliveryPayloads,
-    deliveryPayloadHasStructuredContent,
-    hasFatalErrorPayload,
-    embeddedRunError,
-    pendingPresentationWarningError,
-  } = resolveCronPayloadOutcome({
-    payloads,
-    runLevelError: finalRunResult.meta?.error,
-    failureSignal: finalRunResult.meta?.failureSignal,
-    finalAssistantVisibleText: finalRunResult.meta?.finalAssistantVisibleText,
-    preferFinalAssistantVisibleText: (
-      await resolveCronChannelOutputPolicy(prepared.resolvedDelivery.channel)
-    ).preferFinalAssistantVisibleText,
-  });
-  const agentDiagnostics = createCronRunDiagnosticsFromAgentResult(finalRunResult, {
-    finalStatus: hasFatalErrorPayload ? "error" : "ok",
-  });
-  const resolveRunOutcome = (result?: {
-    delivered?: boolean;
-    deliveryAttempted?: boolean;
-    delivery?: CronDeliveryTrace;
-  }) =>
-    prepared.withRunSession({
-      status: hasFatalErrorPayload ? "error" : "ok",
-      ...(hasFatalErrorPayload
-        ? { error: embeddedRunError ?? "cron isolated run returned an error payload" }
-        : {}),
-      summary,
-      outputText,
-      delivered: result?.delivered,
-      deliveryAttempted: result?.deliveryAttempted,
-      delivery: result?.delivery,
-      diagnostics: hasFatalErrorPayload
-        ? mergeCronRunDiagnostics(
-            agentDiagnostics,
-            createCronRunDiagnosticsFromError(
-              "agent-run",
-              embeddedRunError ?? "cron isolated run returned an error payload",
-            ),
-          )
-        : agentDiagnostics,
-      ...telemetry,
-    });
-  const failPendingPresentationWarningUnlessDelivered = (delivered?: boolean) => {
-    if (pendingPresentationWarningError && delivered !== true) {
-      hasFatalErrorPayload = true;
-      embeddedRunError = pendingPresentationWarningError;
-    }
-  };
-
-  const skipHeartbeatDelivery =
-    prepared.deliveryRequested &&
-    !hasFatalErrorPayload &&
-    isHeartbeatOnlyResponse(deliveryPayloads, resolveHeartbeatAckMaxChars(prepared.agentCfg));
-  const { dispatchCronDelivery, resolveCronDeliveryBestEffort } = await loadCronDeliveryRuntime();
-  const sourceDeliveryOutcome = resolveSourceDeliveryOutcome(prepared.sourceDelivery, {
-    didSendViaMessageTool: finalRunResult.didSendViaMessagingTool,
-    messageToolSentTargets: finalRunResult.messagingToolSentTargets,
-  });
-  const deliveryResult = await dispatchCronDelivery({
-    cfg: prepared.input.cfg,
-    cfgWithAgentDefaults: prepared.cfgWithAgentDefaults,
-    deps: prepared.input.deps,
-    job: prepared.input.job,
-    agentId: prepared.agentId,
-    agentSessionKey: prepared.agentSessionKey,
-    runSessionKey: prepared.runSessionKey,
-    sessionId: prepared.currentRunSessionId(),
-    runStartedAt: execution.runStartedAt,
-    runEndedAt: execution.runEndedAt,
-    timeoutMs: prepared.timeoutMs,
-    resolvedDelivery: prepared.resolvedDelivery,
-    deliveryRequested: prepared.deliveryRequested,
-    skipHeartbeatDelivery,
-    sourceDeliveryOutcome,
-    deliveryBestEffort: resolveCronDeliveryBestEffort(prepared.input.job),
-    deliveryPayloadHasStructuredContent,
-    deliveryPayloads,
-    synthesizedText,
-    ttsAuto: prepared.cronSession.sessionEntry.ttsAuto,
-    summary,
-    outputText,
-    telemetry,
-    abortSignal: prepared.input.abortSignal ?? prepared.input.signal,
-    isAborted: params.isAborted,
-    abortReason: params.abortReason,
-    withRunSession: prepared.withRunSession,
-  });
-  const deliveryTrace = buildCronDeliveryTrace({
-    deliveryPlan: prepared.deliveryPlan,
-    resolvedDelivery: prepared.resolvedDelivery,
-    sourceDeliveryOutcome,
-    fallbackUsed:
-      prepared.deliveryRequested &&
-      deliveryResult.deliveryAttempted &&
-      !sourceDeliveryOutcome.satisfiesSourceDelivery,
-    delivered: deliveryResult.delivered,
-  });
-  if (deliveryResult.result) {
-    const resultWithDeliveryMeta: RunCronAgentTurnResult = {
-      ...deliveryResult.result,
-      deliveryAttempted:
-        deliveryResult.result.deliveryAttempted ?? deliveryResult.deliveryAttempted,
-      delivery: deliveryTrace,
-      diagnostics: mergeCronRunDiagnostics(
-        agentDiagnostics,
-        deliveryResult.result.diagnostics,
-        deliveryResult.result.status === "error" && deliveryResult.result.error
-          ? createCronRunDiagnosticsFromError("delivery", deliveryResult.result.error)
-          : undefined,
-      ),
-    };
-    failPendingPresentationWarningUnlessDelivered(
-      resultWithDeliveryMeta.delivered ?? deliveryResult.delivered,
-    );
-    if (!hasFatalErrorPayload || deliveryResult.result.status !== "ok") {
-      return resultWithDeliveryMeta;
-    }
-    return resolveRunOutcome({
-      delivered: deliveryResult.result.delivered,
-      deliveryAttempted: resultWithDeliveryMeta.deliveryAttempted,
-      delivery: deliveryTrace,
-    });
-  }
-  summary = deliveryResult.summary;
-  outputText = deliveryResult.outputText;
-  failPendingPresentationWarningUnlessDelivered(deliveryResult.delivered);
-  return resolveRunOutcome({
-    delivered: deliveryResult.delivered,
-    deliveryAttempted: deliveryResult.deliveryAttempted,
-    delivery: deliveryTrace,
-  });
-}
-
-export async function runCronIsolatedAgentTurn(params: {
-  cfg: OpenClawConfig;
-  deps: CliDeps;
-  job: CronJob;
-  message: string;
-  abortSignal?: AbortSignal;
-  signal?: AbortSignal;
-  onExecutionStarted?: (info?: CronAgentExecutionStarted) => void;
-  onExecutionPhase?: (info: CronAgentExecutionPhaseUpdate) => void;
-  sessionKey: string;
-  agentId?: string;
-  lane?: string;
-}): Promise<RunCronAgentTurnResult> {
-  const abortSignal = params.abortSignal ?? params.signal;
-  const isAborted = () => abortSignal?.aborted === true;
-  const abortReason = () => {
-    const reason = abortSignal?.reason;
-    return typeof reason === "string" && reason.trim()
-      ? reason.trim()
-      : "cron: job execution timed out";
-  };
-  const isFastTestEnv = process.env.OPENCLAW_TEST_FAST === "1";
-  const prepared = await prepareCronRunContext({ input: params, isFastTestEnv });
-  if (!prepared.ok) {
-    return prepared.result;
-  }
-  const notifyExecutionStarted = () =>
-    params.onExecutionStarted?.({
-      jobId: params.job.id,
-      agentId: prepared.context.agentId,
-      sessionId: prepared.context.currentRunSessionId(),
-      sessionKey: prepared.context.runSessionKey,
-      phase: "runner_entered",
-      provider: prepared.context.liveSelection.provider,
-      model: prepared.context.liveSelection.model,
-    });
-  const notifyExecutionPhase = (
-    info: Pick<CronAgentExecutionPhaseUpdate, "phase"> &
-      Partial<Omit<CronAgentExecutionPhaseUpdate, "jobId" | "phase">>,
-  ) => {
-    params.onExecutionPhase?.({
-      jobId: params.job.id,
-      agentId: prepared.context.agentId,
-      sessionId: prepared.context.currentRunSessionId(),
-      sessionKey: prepared.context.runSessionKey,
-      provider: prepared.context.liveSelection.provider,
-      model: prepared.context.liveSelection.model,
-      ...info,
-    });
-  };
-
-  try {
-    const { executeCronRun } = await loadCronExecutorRuntime();
-    const execution = await executeCronRun({
-      cfg: params.cfg,
-      cfgWithAgentDefaults: prepared.context.cfgWithAgentDefaults,
-      job: params.job,
-      agentId: prepared.context.agentId,
-      agentDir: prepared.context.agentDir,
-      agentSessionKey: prepared.context.agentSessionKey,
-      runSessionKey: prepared.context.runSessionKey,
-      workspaceDir: prepared.context.workspaceDir,
-      lane: params.lane,
-      resolvedDelivery: {
-        channel: prepared.context.resolvedDelivery.channel,
-        to: prepared.context.resolvedDelivery.to,
-        accountId: prepared.context.resolvedDelivery.accountId,
-        threadId: prepared.context.resolvedDelivery.threadId,
+  ownsSessionRuntime: boolean;
+  runContextOwnerToken?: string;
+}): Promise<void> {
+  releaseAgentRunContext(params.runId, params.runContextOwnerToken);
+  if (params.ownsSessionRuntime) {
+    await retireSessionMcpRuntime({
+      sessionId: params.sessionId,
+      reason: "isolated-cron-dispose",
+      onError: (error, sid) => {
+        logWarn(
+          `[cron] Failed to retire MCP runtime during isolated cron dispose ${sid}: ${String(error)}`,
+        );
       },
-      sourceDelivery: prepared.context.sourceDelivery,
-      skillsSnapshot: prepared.context.skillsSnapshot,
-      agentPayload: prepared.context.agentPayload,
-      useSubagentFallbacks: prepared.context.useSubagentFallbacks,
-      agentVerboseDefault: prepared.context.agentCfg?.verboseDefault,
-      liveSelection: prepared.context.liveSelection,
-      cronSession: prepared.context.cronSession,
-      commandBody: prepared.context.commandBody,
-      persistSessionEntry: prepared.context.persistSessionEntry,
-      abortSignal,
-      onExecutionStarted: notifyExecutionStarted,
-      onExecutionPhase: notifyExecutionPhase,
-      abortReason,
-      isAborted,
-      thinkLevel: prepared.context.thinkLevel,
-      timeoutMs: prepared.context.timeoutMs,
-      runTimeoutOverrideMs: prepared.context.runTimeoutOverrideMs,
-      suppressExecNotifyOnExit: prepared.context.suppressExecNotifyOnExit,
-      senderIsOwner: prepared.context.senderIsOwner,
+    }).catch(() => {});
+  }
+  params.cronSession.store = {};
+}
+
+/** Runs one isolated cron agent turn, including setup, execution, delivery, and persistence. */
+export async function runCronIsolatedAgentTurn(
+  params: RunCronAgentTurnParams,
+): Promise<RunCronAgentTurnResult> {
+  return await runWithDiagnosticTraceContext(createDiagnosticTraceContextFromActiveScope(), () =>
+    runCronIsolatedAgentTurnInTrace(params),
+  );
+}
+
+async function runCronIsolatedAgentTurnInTrace(
+  params: RunCronAgentTurnParams,
+): Promise<RunCronAgentTurnResult> {
+  params.assertCurrent?.();
+  const ownerTransferError = resolveCronOwnerTransferRecoveryError(params.job);
+  if (ownerTransferError) {
+    return { status: "error", error: ownerTransferError };
+  }
+  const admittedLifecycleGeneration = getAgentEventLifecycleGeneration();
+  const upstreamAbortSignal = params.abortSignal ?? params.signal;
+  const lifecycleAbortController = new AbortController();
+  const abortSignal = upstreamAbortSignal
+    ? AbortSignal.any([upstreamAbortSignal, lifecycleAbortController.signal])
+    : lifecycleAbortController.signal;
+  const isAborted = () => abortSignal?.aborted ?? false;
+  const abortReason = () =>
+    resolveCronAbortReasonText(abortSignal?.reason) ?? "cron: job execution timed out";
+  const isFastTestEnv = isFastTestRuntimeEnv();
+  let preparation: Awaited<ReturnType<typeof prepareCronRunContext>>;
+  try {
+    preparation = await prepareCronRunContext({
+      input: { ...params, abortSignal },
+      isFastTestEnv,
+      // The session controller names the cause (operator Stop, delete, reset, restart), as it
+      // does for its own effects; restart drains always pass the restart error.
+      onLifecycleInterrupt: (reason) =>
+        lifecycleAbortController.abort(
+          reason instanceof Error
+            ? reason
+            : createAgentRunDirectAbortError(readAgentRunAbortCause(reason)),
+        ),
+      runPrepared: runPreparedCronTurn,
     });
-    if (isAborted()) {
-      return prepared.context.withRunSession({
+  } catch (err) {
+    if (err instanceof CronOperatorSourceError) {
+      return {
+        status: "error",
+        error: err.message,
+        errorClassification: { kind: "permanent" },
+        executionStarted: false,
+        admissionDisposition: "rejected",
+      };
+    }
+    if (
+      isOperatorAuthorityUnavailable(err) ||
+      (err instanceof GatewayDispatchUnavailableError && err.retryable)
+    ) {
+      return {
+        status: "error",
+        error: normalizeCronRunErrorText(err),
+        executionStarted: false,
+        errorClassification: { kind: "reason", reason: "server_error" },
+      };
+    }
+    if (err instanceof CronSessionLifecycleClaimError) {
+      return {
+        status: "error",
+        error: err.message,
+        errorClassification: { kind: "session-conflict" },
+        executionStarted: false,
+        admissionDisposition: err.admissionDisposition,
+      };
+    }
+    // Stopped while queued or preparing: a cancellation. A restart keeps its own recovery.
+    if (
+      lifecycleAbortController.signal.aborted &&
+      !isAgentRunRestartAbortReason(lifecycleAbortController.signal.reason)
+    ) {
+      return {
         status: "error",
         error: abortReason(),
-        diagnostics: createCronRunDiagnosticsFromError("cron-setup", abortReason()),
-      });
+        errorClassification: { kind: "aborted" },
+        executionStarted: false,
+      };
     }
-    return await finalizeCronRun({
-      prepared: prepared.context,
-      execution,
-      abortReason,
-      isAborted,
-    });
-  } catch (err) {
-    const isCronLaneTimeout = isAborted() || isCronNestedLaneTaskTimeoutError(err);
-    const error = isCronLaneTimeout ? abortReason() : String(err);
-    return prepared.context.withRunSession({
-      status: "error",
-      error,
-      diagnostics: createCronRunDiagnosticsFromError(
-        isCronLaneTimeout ? "cron-setup" : "agent-run",
-        isCronLaneTimeout ? error : err,
-      ),
-    });
+    throw err;
+  }
+  if (!preparation.ok) {
+    return { ...preparation.result, admissionDisposition: "rejected" };
+  }
+  if (preparation.completed) {
+    return preparation.completed;
+  }
+  throw new Error("Cron controller invocation completed without a run result");
+
+  async function runPreparedCronTurn(
+    context: PreparedCronRunContext,
+  ): Promise<RunCronAgentTurnResult> {
+    const preparedRuntimeLease = context.preparedModelRuntimeLease;
+    const prepared = { context };
+    await using _ = {
+      [Symbol.asyncDispose]: async () => {
+        await prepared.context.workspaceLease?.release();
+      },
+    };
+    const snapshotBorrow = createPreparedModelRuntimeSnapshotBorrow(preparedRuntimeLease.snapshot);
+    // Accounting, delivery, and teardown use the same metadata as inference. Keep
+    // the lease open until cleanup finishes, then fence detached borrowed work.
+    try {
+      const runTurn: typeof withPreparedModelRuntimePluginGenerationScope = (
+        generation,
+        run,
+        borrow,
+      ) =>
+        preparedRuntimeLease.run(() =>
+          withPreparedModelRuntimePluginGenerationScope(generation, run, borrow),
+        );
+      return await runTurn(
+        preparedRuntimeLease.pluginGeneration,
+        () =>
+          withPluginRuntimeGenerationScope(preparedRuntimeLease.snapshot, async () => {
+            // One invocation owns retries and fallbacks; persistent transcripts outlive that identity.
+            const runId = randomUUID();
+            const initialSessionId = prepared.context.cronSession.sessionEntry.sessionId;
+            const ownsSessionRuntime = params.job.sessionTarget === "isolated";
+            let runContextOwnerToken: string | undefined;
+            let runLifecycleGeneration = admittedLifecycleGeneration;
+            let executionStarted = false;
+            const assertInvocationCurrent = () => {
+              params.assertCurrent?.();
+              abortSignal.throwIfAborted();
+              assertAgentRunLifecycleGenerationCurrent(admittedLifecycleGeneration);
+              if (!prepared.context.sessionPreparationEffect.isActive()) {
+                throw new Error("Automation run owner is closed");
+              }
+            };
+            const resolveUnstartedTerminalMetadata = () =>
+              executionStarted ? undefined : { executionStarted: false, providerStarted: false };
+            let admissionDeferredReason: "busy" | "active-hours" | undefined;
+            const ownReplyOperation = getCurrentSessionControllerOwner();
+            const resolveRecoveryClassification = (includePendingTools = false) =>
+              resolveCronRecoveryClassification(ownReplyOperation, { includePendingTools });
+            const resolveStartDeferral = (): "busy" | "active-hours" | undefined => {
+              const cfg = selectLiveRuntimeConfig(params.cfg);
+              if (
+                !isCronWithinActiveHours(
+                  params.job.activeHours,
+                  Date.now(),
+                  cfg.agents?.defaults?.userTimezone,
+                )
+              ) {
+                return "active-hours";
+              }
+              return params.job.idleOnly &&
+                !isCronExecutionIdle(
+                  cfg,
+                  params.job,
+                  prepared.context.agentId,
+                  prepared.context.runSessionKey,
+                  ownReplyOperation,
+                )
+                ? "busy"
+                : undefined;
+            };
+            const awaitStartPolicy = async (onAdmitted?: () => void) => {
+              assertInvocationCurrent();
+              let deferral = resolveStartDeferral();
+              while (deferral === "busy" && params.waitForIdle) {
+                await params.waitForIdle(
+                  prepared.context.runSessionKey,
+                  abortSignal,
+                  ownReplyOperation,
+                );
+                assertInvocationCurrent();
+                deferral = resolveStartDeferral();
+              }
+              if (!deferral) {
+                onAdmitted?.();
+              }
+              return deferral;
+            };
+            const deferredResult = (reason: "busy" | "active-hours") =>
+              prepared.context.withRunSession({
+                status: "skipped",
+                executionStarted: false,
+                admissionDeferred: true,
+                admissionDeferredReason: reason,
+                summary:
+                  "Automation admission deferred by its current window or foreground activity",
+              });
+            const notifyExecutionStarted = async (info?: {
+              lifecycleGeneration?: string;
+              isFallback?: boolean;
+              provider?: string;
+              model?: string;
+            }) => {
+              assertInvocationCurrent();
+              const markStarted = () => {
+                executionStarted = true;
+                if (info?.lifecycleGeneration) {
+                  runLifecycleGeneration = info.lifecycleGeneration;
+                }
+                params.onExecutionStarted?.({
+                  jobId: params.job.id,
+                  agentId: prepared.context.agentId,
+                  sessionId: prepared.context.currentRunSessionId(),
+                  sessionKey: prepared.context.runSessionKey,
+                  runId,
+                  ...(info?.isFallback === true ? { isFallback: true } : {}),
+                  phase: "runner_entered",
+                  provider: info?.provider ?? prepared.context.liveSelection.provider,
+                  model: info?.model ?? prepared.context.liveSelection.model,
+                });
+              };
+              // A fallback is already part of a started occurrence and cannot be deferred for replay.
+              if (executionStarted) {
+                markStarted();
+                return;
+              }
+              const deferral = await awaitStartPolicy(markStarted);
+              if (deferral) {
+                admissionDeferredReason = deferral;
+                const error = new Error(
+                  "Automation admission deferred by its current window or foreground activity",
+                );
+                lifecycleAbortController.abort(error);
+                throw error;
+              }
+            };
+            const notifyExecutionPhase = (
+              info: Pick<CronAgentExecutionPhaseUpdate, "phase"> &
+                Partial<Omit<CronAgentExecutionPhaseUpdate, "jobId" | "phase">>,
+            ) => {
+              params.onExecutionPhase?.({
+                jobId: params.job.id,
+                agentId: prepared.context.agentId,
+                sessionId: prepared.context.currentRunSessionId(),
+                sessionKey: prepared.context.runSessionKey,
+                provider: prepared.context.liveSelection.provider,
+                model: prepared.context.liveSelection.model,
+                ...info,
+              });
+            };
+
+            const turnStartedAtMs = Date.now();
+            const diagnosticsEnabled = isDiagnosticsEnabled(params.cfg);
+            const messageLifecycle = (() => {
+              try {
+                const lifecycle = createDiagnosticMessageLifecycle({
+                  enabled: diagnosticsEnabled,
+                  sessionId: prepared.context.runSessionId,
+                  sessionKey: prepared.context.runSessionKey,
+                  agentId: prepared.context.agentId,
+                  channel: "cron",
+                  source: "cron-isolated",
+                  startedAtMs: turnStartedAtMs,
+                  trackSessionState: true,
+                });
+                lifecycle.markProcessing();
+                if (diagnosticsEnabled) {
+                  logMessageDispatchStarted({
+                    sessionId: prepared.context.runSessionId,
+                    sessionKey: prepared.context.runSessionKey,
+                    channel: "cron",
+                    source: "cron-isolated",
+                  });
+                }
+                return lifecycle;
+              } catch (error) {
+                prepared.context.sessionPreparationEffect.release();
+                throw error;
+              }
+            })();
+
+            let outcome: "completed" | "error" = "completed";
+            let outcomeError: string | undefined;
+            let finalModelResponse: string | undefined;
+            let cronRunSessionCleanupHandled = false;
+            let completedPromptRuns: readonly CronCompletedPromptRun[] = [];
+            let promptAdmission:
+              | Parameters<CronRunExecutionParams["onPromptAdmission"]>[0]
+              | undefined;
+            let usage: RunCronAgentTurnResult["usage"];
+            let usageSettlement: Promise<void> | undefined;
+            const settleUsage = async (contextTokens?: number) => {
+              usageSettlement ??= (async () => {
+                usage = applyCronRunUsage(prepared.context, completedPromptRuns);
+                await recordCronRunUsage({
+                  prepared: prepared.context,
+                  runs: completedPromptRuns,
+                  contextTokens,
+                });
+                await prepared.context.persistSessionEntry();
+                await prepared.context.runContinuationSession?.seal({ basePersisted: true });
+              })();
+              await usageSettlement;
+              return usage;
+            };
+            // The execution owner spans model fallback retries. Individual
+            // attempts must not retire the shared run before that execution settles.
+            let terminalOutcome: AgentRunTerminalOutcome | undefined;
+            const lifecycle = createAgentLifecycleTerminalBackstop({
+              runId,
+              sessionKey: prepared.context.runSessionKey,
+              startedAt: turnStartedAtMs,
+              getLifecycleGeneration: () => runLifecycleGeneration,
+              resolveTerminationFields: (error) =>
+                resolveAgentRunErrorLifecycleFields(error, abortSignal),
+            });
+            try {
+              const deferral = await awaitStartPolicy();
+              if (deferral) {
+                return deferredResult(deferral);
+              }
+              assertAgentRunLifecycleGenerationCurrent(runLifecycleGeneration);
+              runContextOwnerToken = claimAgentRunContext(
+                runId,
+                {
+                  sessionKey: prepared.context.runSessionKey,
+                  sessionId: initialSessionId,
+                  agentId: prepared.context.agentId,
+                  lifecycleGeneration: runLifecycleGeneration,
+                  cronRunsByJobId: new Map([
+                    [
+                      params.job.id,
+                      {
+                        nextCheckEnabled:
+                          params.job.pacing !== undefined ||
+                          isCronOneShotContinuationJob(params.job),
+                        assertCurrent: assertInvocationCurrent,
+                      },
+                    ],
+                  ]),
+                },
+                {
+                  trackOwner: true,
+                  ownsContext: true,
+                },
+              );
+              const { executeCronRun } = await cronExecutorRuntimeLoader.load();
+              const executeAdmittedCronRun = () =>
+                executeCronRun({
+                  ...prepared.context,
+                  occurrence: params.occurrence,
+                  runId,
+                  cfg: params.cfg,
+                  job: params.job,
+                  trigger: params.trigger,
+                  deliveryAttemptFence: params.deliveryAttemptFence,
+                  lane: params.lane,
+                  agentVerboseDefault: prepared.context.agentCfg?.verboseDefault,
+                  persistRunContinuationSession: prepared.context.runContinuationSession?.sync,
+                  recordScheduledMemoryParent:
+                    prepared.context.runContinuationSession?.recordScheduledMemoryParent,
+                  abortSignal,
+                  lifecycle: {
+                    ...lifecycle,
+                    capture: (phase, resultOrError, extraData) =>
+                      lifecycle.capture(phase, resultOrError, {
+                        ...extraData,
+                        ...resolveUnstartedTerminalMetadata(),
+                      }),
+                  },
+                  onPromptAdmission: (admission) => {
+                    promptAdmission?.close();
+                    promptAdmission = admission;
+                  },
+                  onExecutionStarted: notifyExecutionStarted,
+                  onExecutionPhase: notifyExecutionPhase,
+                  onLaneWait: params.onLaneWait,
+                  onPromptCompleted: (runs) => {
+                    completedPromptRuns = runs;
+                  },
+                  abortReason,
+                  isAborted,
+                  immutableThinkLevel: prepared.context.thinkingSelection.immutableThinkLevel,
+                  thinkingCatalog: prepared.context.thinkingSelection.catalog,
+                  loadThinkingCatalog: prepared.context.thinkingSelection.loadThinkingCatalog,
+                  executionIdentity: params.executionIdentity,
+                  admissionSource: params.admissionSource,
+                });
+              const execution = await prepared.context.sessionPreparationEffect.run(() =>
+                withAgentRunLifecycleGeneration(runLifecycleGeneration, executeAdmittedCronRun),
+              );
+              if (ownReplyOperation) {
+                // No retry can start another backend now. Finalization may await child results.
+                finishReplyOperationBackend(ownReplyOperation);
+              }
+              // Publish the execution fact captured before bookkeeping; cron persistence
+              // and delivery retain their separate workflow outcome.
+              terminalOutcome = resolveCronAgentTerminalOutcome({
+                phase: "end",
+                data: execution.runResult.meta,
+                operation: ownReplyOperation,
+                signal: abortSignal,
+              });
+              lifecycle.emit("end", execution.runResult, resolveUnstartedTerminalMetadata());
+              finalModelResponse = resolveDiagnosticModelContentCapturePolicy(params.cfg)
+                .outputMessages
+                ? resolveDiagnosticModelResponse(execution.runResult)
+                : undefined;
+              await promptAdmission?.finish();
+              const automationRun = getAgentRunContext(runId)?.cronRunsByJobId?.get(params.job.id);
+              const automationResult = automationRun?.result;
+              if (automationRun) {
+                automationRun.closed = true;
+              }
+              const finalized = await finalizeCronRun({
+                runId,
+                automationResult,
+                prepared: prepared.context,
+                execution,
+                recoveryClassification: resolveRecoveryClassification(),
+                recoveryError: resolveRecoveryClassification(true),
+                abortReason,
+                isAborted,
+                settleUsage,
+                markCronRunSessionCleanupHandled: () => {
+                  cronRunSessionCleanupHandled = true;
+                },
+                // Self-deleting sessions must release before their own lifecycle mutation.
+                // Other runs retain admission through delivery and release in finally.
+                beforeSessionDelete: prepared.context.sessionPreparationEffect.release,
+              });
+              if (finalized.status === "error") {
+                outcome = "error";
+                outcomeError = finalized.error;
+                finalized.errorClassification =
+                  resolveCronAgentErrorClassification(terminalOutcome);
+                finalized.interruptedByRestart =
+                  resolveAgentRunErrorLifecycleFields(undefined, abortSignal).stopReason ===
+                  "restart";
+                // A session-controller interrupt (Stop, delete, reset, restart) is a
+                // cancellation whatever terminal the runner reports; only restart retries.
+                if (finalized.interruptedByRestart || lifecycleAbortController.signal.aborted) {
+                  finalized.errorClassification = { kind: "aborted" };
+                  finalized.agentTerminal = undefined;
+                }
+              }
+              const delayMs = consumeCronNextCheckProposal(runId, params.job.id);
+              return finalized.status !== "ok" || delayMs === undefined
+                ? finalized
+                : { ...finalized, nextCheck: { delayMs } };
+            } catch (err) {
+              terminalOutcome ??= resolveCronAgentTerminalOutcome({
+                phase: "error",
+                error: err,
+                data: isCommandLaneTaskTimeoutError(err) ? { stopReason: "timeout" } : undefined,
+                operation: ownReplyOperation,
+                signal: abortSignal,
+              });
+              lifecycle.emit("error", err, resolveUnstartedTerminalMetadata());
+              const interruptedByRestart =
+                resolveAgentRunErrorLifecycleFields(err, abortSignal).stopReason === "restart";
+              await promptAdmission?.finish();
+              consumeCronNextCheckProposal(runId, params.job.id);
+              if (admissionDeferredReason && !executionStarted) {
+                return deferredResult(admissionDeferredReason);
+              }
+              const isCronLaneTimeout =
+                isAborted() || isCommandLaneTaskTimeoutError(err, CommandLane.CronNested);
+              // A watchdog-cancelled run throws a generic abort. Surface the precise
+              // recovery cause (e.g. blocked_tool_call) on the persisted error so the run
+              // history (result.error -> job.state.lastError) and the chat/webhook alert
+              // (params.error) record it instead of a cause-free literal. Restart
+              // precedence is preserved, and a rate-limited stop keeps its own recovery
+              // text instead of the mechanical watchdog reason.
+              const recoveryClassification = resolveRecoveryClassification();
+              const error =
+                recoveryClassification?.trim() && !interruptedByRestart
+                  ? resolveRecoveryClassification(true)
+                  : isCronLaneTimeout
+                    ? abortReason()
+                    : normalizeCronRunErrorText(err);
+              // Preserve the provider's closed reason before user-facing text replaces the error object.
+              const errorReason = findErrorProperty(err, (candidate) =>
+                isFailoverError(candidate) ? candidate.reason : undefined,
+              );
+              const configurationRefusal = resolveCronConfigurationRefusal(
+                isCronLaneTimeout ? undefined : err,
+              );
+              outcome = "error";
+              outcomeError = error;
+              const admissionDisposition =
+                err instanceof CronSessionLifecycleClaimError
+                  ? err.admissionDisposition
+                  : !executionStarted
+                    ? "rejected"
+                    : undefined;
+              if (completedPromptRuns.length > 0) {
+                try {
+                  await settleUsage();
+                } catch (usageError) {
+                  if (usageError !== err) {
+                    logWarn(
+                      `[cron:${params.job.id}] Failed to settle completed prompt usage: ${String(usageError)}`,
+                    );
+                  }
+                }
+              }
+              return prepared.context.withRunSession({
+                status: "error",
+                error,
+                // Project the controller-owned watchdog classification into this thrown
+                // outcome so a watchdog-cancelled CLI run (which throws instead of
+                // reaching finalizeCronRun) still records blocked_tool_call in the run
+                // history and chat alert. Restart precedence is preserved: when the
+                // failure was an interrupted restart, errorClassification already wins
+                // and we omit the stall detail.
+                failureNotificationDetail: interruptedByRestart
+                  ? undefined
+                  : (configurationRefusal?.failureNotificationDetail ??
+                    resolveCronRecoveryFailureDetail(recoveryClassification)),
+                agentTerminal:
+                  !isCronLaneTimeout &&
+                  !interruptedByRestart &&
+                  executionStarted &&
+                  !admissionDisposition
+                    ? readAgentTerminalSnapshot(err)
+                    : undefined,
+                interruptedByRestart,
+                rateLimitResetAt: resolveCronRateLimitResetAt(err),
+                errorClassification:
+                  err instanceof CronOperatorSourceError
+                    ? { kind: "permanent" }
+                    : err instanceof CronSessionLifecycleClaimError
+                      ? { kind: "session-conflict" }
+                      : interruptedByRestart || lifecycleAbortController.signal.aborted
+                        ? { kind: "aborted" }
+                        : resolveCronAgentErrorClassification(
+                            terminalOutcome,
+                            errorReason,
+                            configurationRefusal?.errorClassification,
+                          ),
+                executionStarted,
+                usage,
+                ...(admissionDisposition ? { admissionDisposition } : {}),
+                // Carry the already-resolved run model into the error/timeout row so
+                // Task-run history keeps provider/model attribution instead of looking like
+                // an un-attributed cron timeout. finalizeCronRun does the same via
+                // telemetry on the aborted path; this catch never reaches it.
+                provider: prepared.context.liveSelection.provider,
+                model: prepared.context.liveSelection.model,
+                diagnostics: mergeCronRunDiagnostics(
+                  prepared.context.preflightDiagnostics,
+                  createCronRunDiagnosticsFromError(
+                    isCronLaneTimeout ? "cron-setup" : "agent-run",
+                    isCronLaneTimeout ? error : err,
+                  ),
+                ),
+              });
+            } finally {
+              // Terminal persistence must settle before the continuation rejects late events.
+              await promptAdmission?.finish();
+              try {
+                await prepared.context.runContinuationSession?.seal();
+              } catch (sealError) {
+                logWarn(
+                  `[cron:${params.job.id}] Failed to seal run continuation during cleanup: ${String(sealError)}`,
+                );
+              }
+              // Final lifecycle events use the adopted run session when the agent persisted one.
+              const finalSessionRef = {
+                sessionId: prepared.context.currentRunSessionId(),
+                sessionKey: prepared.context.runSessionKey,
+              };
+              try {
+                if (diagnosticsEnabled) {
+                  logMessageDispatchCompleted({
+                    ...finalSessionRef,
+                    channel: "cron",
+                    source: "cron-isolated",
+                    durationMs: Date.now() - turnStartedAtMs,
+                    outcome,
+                    error: outcomeError,
+                  });
+                }
+                messageLifecycle.markIdle(undefined, finalSessionRef);
+                messageLifecycle.markProcessed(outcome, {
+                  ...finalSessionRef,
+                  error: outcomeError,
+                  userPrompt: prepared.context.commandBody || undefined,
+                  finalResponse: finalModelResponse,
+                });
+              } finally {
+                try {
+                  if (!cronRunSessionCleanupHandled) {
+                    await cleanupCronRunSessionAfterRun({
+                      job: params.job,
+                      agentSessionKey: prepared.context.agentSessionKey,
+                      sessionId: prepared.context.currentRunSessionId(),
+                      lifecycleRevision: prepared.context.cronSession.lifecycleRevision,
+                      sessionUpdatedAt: prepared.context.cronSession.sessionEntry.updatedAt,
+                      beforeDelete: prepared.context.sessionPreparationEffect.release,
+                      reason: "cron-delete-after-run-finally",
+                    });
+                  }
+                } finally {
+                  // Release admission before exact-run alias deletion starts its own lifecycle mutation.
+                  try {
+                    try {
+                      await disposeCronRunContext({
+                        runId,
+                        sessionId: initialSessionId,
+                        cronSession: prepared.context.cronSession,
+                        ownsSessionRuntime,
+                        runContextOwnerToken,
+                      });
+                    } finally {
+                      prepared.context.sessionPreparationEffect.release();
+                    }
+                  } finally {
+                    // Only run-scoped browser identities end here; persistent targets keep tracked tabs.
+                    if (prepared.context.runSessionKey !== prepared.context.agentSessionKey) {
+                      await cleanupBrowserSessionsForLifecycleEnd({
+                        cfg: prepared.context.cfgWithAgentDefaults,
+                        sessionKeys: [prepared.context.runSessionKey],
+                        onWarn: (message) => logWarn(`[cron:${params.job.id}] ${message}`),
+                      });
+                    }
+                  }
+                }
+              }
+            }
+          }),
+        snapshotBorrow.read,
+      );
+    } finally {
+      snapshotBorrow.close();
+    }
   }
 }

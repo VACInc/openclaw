@@ -1,132 +1,111 @@
 import type { Node as TreeSitterNode } from "web-tree-sitter";
-import type { InterpreterInlineEvalHit } from "../command-analysis/inline-eval.js";
 import {
   detectCarriedShellBuiltinArgv,
   detectCarrierInlineEvalArgv as detectSharedCarrierInlineEvalArgv,
   detectCommandCarrierArgv,
   detectInlineEvalArgv,
   detectShellWrapperThroughCarrierArgv,
-  SOURCE_EXECUTABLES,
 } from "../command-analysis/risks.js";
+import { SOURCE_EXECUTABLES } from "../command-carriers.js";
 import { normalizeExecutableToken } from "../exec-wrapper-resolution.js";
 import {
   extractShellWrapperCommand,
   extractShellWrapperInlineCommand,
   isShellWrapperExecutable,
-  POSIX_SHELL_WRAPPERS,
+  POSIX_PARSEABLE_SHELL_WRAPPERS,
   resolveShellWrapperTransportArgv,
 } from "../shell-wrapper-resolution.js";
-import { parseBashForCommandExplanation } from "./tree-sitter-runtime.js";
+import {
+  decodeShellText,
+  hasEscapedLineContinuation,
+  hasUnescapedDynamicPattern,
+} from "./shell-text.js";
+import {
+  resolveCommandOperators,
+  type CommandOperatorSource,
+  type RecordedCommandStep,
+} from "./topology.js";
+import {
+  getBashParserForCommandExplanation,
+  type BashCommandParser,
+} from "./tree-sitter-runtime.js";
 import type {
   CommandContext,
   CommandExplanation,
   CommandRisk,
   CommandShape,
-  CommandStep,
   SourceSpan,
 } from "./types.js";
 
 type MutableExplanation = {
   shapes: Set<CommandShape>;
-  commands: CommandStep[];
+  commands: RecordedCommandStep[];
+  operatorSources: CommandOperatorSource[];
   risks: CommandRisk[];
   hasParseError: boolean;
-};
-
-type DynamicArgument = {
-  index: number;
-  text: string;
-  value: string;
-  span: SourceSpan;
+  remainingNodes: number;
 };
 
 type CommandArgument = {
-  index: number;
   text: string;
   value: string;
   span: SourceSpan;
-  decodedSourceOffsets: number[];
+  node: TreeSitterNode;
 };
 
 type CommandArgv = {
   argv: string[];
   arguments: CommandArgument[];
-  dynamicArguments: DynamicArgument[];
+  dynamicArguments: CommandArgument[];
 };
 
 type WalkState = {
+  parse: BashCommandParser;
   wrapperPayloadDepth: number;
   spanBase: SpanBase;
+  parentCommandId?: string;
+};
+
+type WalkFrame = {
+  node: TreeSitterNode;
+  context: CommandContext;
+  state: WalkState;
 };
 
 const MAX_WRAPPER_PAYLOAD_DEPTH = 2;
+// Wrapper payload reparses share this budget, so one explanation has one fixed work bound.
+const MAX_COMMAND_EXPLANATION_NODES = 50_000;
 
-const PARSEABLE_SHELL_WRAPPERS = new Set<string>(POSIX_SHELL_WRAPPERS);
+export class CommandExplanationWorkLimitError extends Error {}
 
+// Span bases map nested wrapper payload offsets back to source command offsets.
 type SpanBase = {
-  startIndex: number;
-  startPosition: SourceSpan["startPosition"];
   mapOffset?: (offset: number) => { index: number; position: SourceSpan["startPosition"] };
 };
 
-const ROOT_SPAN_BASE: SpanBase = {
-  startIndex: 0,
-  startPosition: { row: 0, column: 0 },
-};
-
-function children(node: TreeSitterNode): TreeSitterNode[] {
-  return Array.from({ length: node.childCount }, (_, index) => node.child(index)).filter(
-    (child): child is TreeSitterNode => child !== null,
-  );
-}
-
-function namedChildren(node: TreeSitterNode): TreeSitterNode[] {
-  return Array.from({ length: node.namedChildCount }, (_, index) => node.namedChild(index)).filter(
-    (child): child is TreeSitterNode => child !== null,
-  );
-}
+const ROOT_SPAN_BASE: SpanBase = {};
 
 function hasDirectChildType(node: TreeSitterNode, type: string): boolean {
-  return children(node).some((child) => child.type === type);
-}
-
-function translatePosition(
-  position: SourceSpan["startPosition"],
-  base: SourceSpan["startPosition"],
-): SourceSpan["startPosition"] {
-  return {
-    row: base.row + position.row,
-    column: position.row === 0 ? base.column + position.column : position.column,
-  };
+  return node.children.some((child) => child.type === type);
 }
 
 function translateSpan(span: SourceSpan, base: SpanBase): SourceSpan {
-  if (base.mapOffset) {
-    const start = base.mapOffset(span.startIndex);
-    const end = base.mapOffset(span.endIndex);
-    return {
-      startIndex: start.index,
-      endIndex: end.index,
-      startPosition: start.position,
-      endPosition: end.position,
-    };
+  if (!base.mapOffset) {
+    return span;
   }
+  const start = base.mapOffset(span.startIndex);
+  const end = base.mapOffset(span.endIndex);
   return {
-    startIndex: base.startIndex + span.startIndex,
-    endIndex: base.startIndex + span.endIndex,
-    startPosition: translatePosition(span.startPosition, base.startPosition),
-    endPosition: translatePosition(span.endPosition, base.startPosition),
+    startIndex: start.index,
+    endIndex: end.index,
+    startPosition: start.position,
+    endPosition: end.position,
   };
 }
 
 function spanFromNode(node: TreeSitterNode, base: SpanBase = ROOT_SPAN_BASE): SourceSpan {
-  const span = {
-    startIndex: node.startIndex,
-    endIndex: node.endIndex,
-    startPosition: { row: node.startPosition.row, column: node.startPosition.column },
-    endPosition: { row: node.endPosition.row, column: node.endPosition.column },
-  };
-  return translateSpan(span, base);
+  const { startIndex, endIndex, startPosition, endPosition } = node;
+  return translateSpan({ startIndex, endIndex, startPosition, endPosition }, base);
 }
 
 function advancePosition(
@@ -137,15 +116,10 @@ function advancePosition(
   let column = position.column;
   for (let index = 0; index < text.length; index += 1) {
     const ch = text[index];
-    if (ch === "\r") {
-      if (text[index + 1] === "\n") {
+    if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && text[index + 1] === "\n") {
         index += 1;
       }
-      row += 1;
-      column = 0;
-      continue;
-    }
-    if (ch === "\n") {
       row += 1;
       column = 0;
       continue;
@@ -155,163 +129,23 @@ function advancePosition(
   return { row, column };
 }
 
-function utf8ByteLengthForCodePoint(codePoint: number): number {
-  if (codePoint <= 0x7f) {
-    return 1;
-  }
-  if (codePoint <= 0x7ff) {
-    return 2;
-  }
-  if (codePoint <= 0xffff) {
-    return 3;
-  }
-  return 4;
-}
-
-function utf8ByteLength(text: string): number {
-  let length = 0;
-  for (let index = 0; index < text.length; index += 1) {
-    const codePoint = text.codePointAt(index);
-    if (codePoint === undefined) {
-      continue;
-    }
-    length += utf8ByteLengthForCodePoint(codePoint);
-    if (codePoint > 0xffff) {
-      index += 1;
-    }
-  }
-  return length;
-}
-
-function utf8ByteOffsetToStringIndex(text: string, byteOffset: number): number {
-  if (byteOffset <= 0) {
-    return 0;
-  }
-  let currentByteOffset = 0;
-  for (let index = 0; index < text.length; index += 1) {
-    const codePoint = text.codePointAt(index);
-    if (codePoint === undefined) {
-      return text.length;
-    }
-    const codePointLength = utf8ByteLengthForCodePoint(codePoint);
-    if (currentByteOffset + codePointLength > byteOffset) {
-      return index;
-    }
-    currentByteOffset += codePointLength;
-    if (currentByteOffset === byteOffset) {
-      return codePoint > 0xffff ? index + 2 : index + 1;
-    }
-    if (codePoint > 0xffff) {
-      index += 1;
-    }
-  }
-  return text.length;
-}
-
-function parserOffsetToStringIndex(
-  source: string,
-  rootNode: TreeSitterNode,
-): (offset: number) => number {
-  const utf8Length = utf8ByteLength(source);
-  if (utf8Length !== source.length && rootNode.endIndex === utf8Length) {
-    return (offset) => utf8ByteOffsetToStringIndex(source, offset);
-  }
-  return (offset) => offset;
-}
-
-function spanBaseForParserSource(
-  source: string,
-  rootNode: TreeSitterNode,
-  base: SpanBase,
-): SpanBase {
-  const offsetToStringIndex = parserOffsetToStringIndex(source, rootNode);
-  return {
-    startIndex: base.startIndex,
-    startPosition: base.startPosition,
-    mapOffset(offset) {
-      const sourceIndex = offsetToStringIndex(offset);
-      if (base.mapOffset) {
-        return base.mapOffset(sourceIndex);
-      }
-      return {
-        index: base.startIndex + sourceIndex,
-        position: advancePosition(base.startPosition, source.slice(0, sourceIndex)),
-      };
-    },
-  };
-}
-
-function valuePrefixLength(node: TreeSitterNode): number {
-  if (node.type === "string" || node.type === "raw_string") {
-    return 1;
-  }
-  if (node.type === "ansi_c_string") {
-    return 2;
-  }
-  return 0;
-}
-
-type DecodedShellText = {
-  value: string;
-  sourceOffsets: number[];
-};
-
-function appendDecodedText(
-  decoded: DecodedShellText,
-  value: string,
-  sourceEndOffset: number,
-): void {
-  decoded.value += value;
-  for (let index = 0; index < value.length; index += 1) {
-    decoded.sourceOffsets.push(sourceEndOffset);
-  }
-}
-
-function identityDecodedShellText(text: string, sourceOffset = 0): DecodedShellText {
-  return {
-    value: text,
-    sourceOffsets: Array.from({ length: text.length + 1 }, (_, index) => sourceOffset + index),
-  };
-}
-
 function decodedSourceOffsetsForNode(node: TreeSitterNode, value: string): number[] {
-  let decoded: DecodedShellText;
-  switch (node.type) {
-    case "raw_string":
-      decoded = identityDecodedShellText(node.text.slice(1, -1), 1);
-      break;
-    case "string":
-      decoded = decodeDoubleQuotedTextWithOffsets(node.text);
-      break;
-    case "ansi_c_string":
-      decoded = decodeAnsiCStringWithOffsets(node.text);
-      break;
-    default:
-      decoded = decodeUnquotedShellTextWithOffsets(node.text);
-      break;
+  const prefixLength =
+    node.type === "string" || node.type === "raw_string"
+      ? 1
+      : node.type === "ansi_c_string"
+        ? 2
+        : 0;
+  if (node.type !== "raw_string") {
+    const sourceOffsets: number[] = [];
+    const quoting =
+      node.type === "string" ? "double" : node.type === "ansi_c_string" ? "ansi-c" : "unquoted";
+    const decoded = decodeShellText(node.text, quoting, sourceOffsets);
+    if (decoded === value && sourceOffsets.length === value.length + 1) {
+      return sourceOffsets;
+    }
   }
-  if (decoded.value === value && decoded.sourceOffsets.length === value.length + 1) {
-    return decoded.sourceOffsets;
-  }
-  const prefixLength = valuePrefixLength(node);
   return Array.from({ length: value.length + 1 }, (_, index) => prefixLength + index);
-}
-
-function argumentFromNode(
-  index: number,
-  node: TreeSitterNode,
-  value: ShellWordValue,
-  base: SpanBase,
-): CommandArgument {
-  const span = spanFromNode(node, base);
-  const decodedSourceOffsets = decodedSourceOffsetsForNode(node, value.value);
-  return {
-    index,
-    text: node.text,
-    value: value.value,
-    span,
-    decodedSourceOffsets,
-  };
 }
 
 type ShellWordValue = { kind: "literal"; value: string } | { kind: "dynamic"; value: string };
@@ -338,200 +172,17 @@ const COMMAND_ARGUMENT_NODE_TYPES = new Set([
   "word",
 ]);
 
-function hasEscapedLineContinuation(text: string): boolean {
-  return /\\(?:\r\n|[\r\n])/.test(text);
-}
-
-function hasExecutableLineContinuation(text: string): boolean {
-  return /^[^\s]*\\(?:\r\n|[\r\n])/.test(text);
-}
-
-function hasUnescapedDynamicPattern(text: string): boolean {
-  for (let index = 0; index < text.length; index += 1) {
-    const ch = text[index];
-    if (ch === "\\") {
-      index += 1;
-      continue;
-    }
-    if (ch === "*" || ch === "?") {
+function hasDynamicWordPart(root: TreeSitterNode): boolean {
+  const pending = [root];
+  for (let node = pending.pop(); node; node = pending.pop()) {
+    if (DYNAMIC_WORD_NODE_TYPES.has(node.type)) {
       return true;
     }
-    if (ch === "[" && text.indexOf("]", index + 1) > index + 1) {
-      return true;
-    }
-    if (ch === "{" && text.indexOf("}", index + 1) > index + 1) {
-      return true;
+    for (const child of node.namedChildren) {
+      pending.push(child);
     }
   }
   return false;
-}
-
-function decodeUnquotedShellTextWithOffsets(text: string): DecodedShellText {
-  const decoded: DecodedShellText = { value: "", sourceOffsets: [0] };
-  for (let index = 0; index < text.length; index += 1) {
-    const ch = text[index];
-    const next = text[index + 1];
-    if (ch === "\\" && next !== undefined) {
-      if (next === "\r" && text[index + 2] === "\n") {
-        decoded.sourceOffsets[decoded.value.length] = index + 3;
-        index += 2;
-        continue;
-      }
-      if (next === "\n" || next === "\r") {
-        decoded.sourceOffsets[decoded.value.length] = index + 2;
-        index += 1;
-        continue;
-      }
-      appendDecodedText(decoded, next, index + 2);
-      index += 1;
-      continue;
-    }
-    appendDecodedText(decoded, ch, index + 1);
-  }
-  return decoded;
-}
-
-function decodeUnquotedShellText(text: string): string {
-  return decodeUnquotedShellTextWithOffsets(text).value;
-}
-
-function decodeDoubleQuotedTextWithOffsets(text: string): DecodedShellText {
-  const hasQuotes = text.startsWith('"') && text.endsWith('"');
-  const bodyStart = hasQuotes ? 1 : 0;
-  const body = hasQuotes ? text.slice(1, -1) : text;
-  const decoded: DecodedShellText = { value: "", sourceOffsets: [bodyStart] };
-  for (let index = 0; index < body.length; index += 1) {
-    const ch = body[index];
-    const next = body[index + 1];
-    const sourceOffset = bodyStart + index;
-    if (ch === "\\" && next !== undefined) {
-      if (next === "\r" && body[index + 2] === "\n") {
-        decoded.sourceOffsets[decoded.value.length] = sourceOffset + 3;
-        index += 2;
-        continue;
-      }
-      if (["\\", '"', "$", "`", "\n", "\r"].includes(next)) {
-        if (next !== "\n" && next !== "\r") {
-          appendDecodedText(decoded, next, sourceOffset + 2);
-        } else {
-          decoded.sourceOffsets[decoded.value.length] = sourceOffset + 2;
-        }
-        index += 1;
-        continue;
-      }
-    }
-    appendDecodedText(decoded, ch, sourceOffset + 1);
-  }
-  return decoded;
-}
-
-function decodeDoubleQuotedText(text: string): string {
-  return decodeDoubleQuotedTextWithOffsets(text).value;
-}
-
-const ANSI_C_SIMPLE_ESCAPES: Record<string, string> = {
-  "'": "'",
-  '"': '"',
-  "?": "?",
-  "\\": "\\",
-  a: "\u0007",
-  b: "\b",
-  e: "\u001B",
-  E: "\u001B",
-  f: "\f",
-  n: "\n",
-  r: "\r",
-  t: "\t",
-  v: "\v",
-};
-
-function decodeAnsiCStringWithOffsets(text: string): DecodedShellText {
-  const hasQuotes = text.startsWith("$'") && text.endsWith("'");
-  const bodyStart = hasQuotes ? 2 : 0;
-  const body = hasQuotes ? text.slice(2, -1) : text;
-  const decoded: DecodedShellText = { value: "", sourceOffsets: [bodyStart] };
-  for (let index = 0; index < body.length; index += 1) {
-    const ch = body[index];
-    const sourceOffset = bodyStart + index;
-    if (ch !== "\\") {
-      appendDecodedText(decoded, ch, sourceOffset + 1);
-      continue;
-    }
-
-    const next = body[index + 1];
-    if (next === undefined) {
-      appendDecodedText(decoded, "\\", sourceOffset + 1);
-      continue;
-    }
-
-    const simple = ANSI_C_SIMPLE_ESCAPES[next];
-    if (simple !== undefined) {
-      appendDecodedText(decoded, simple, sourceOffset + 2);
-      index += 1;
-      continue;
-    }
-
-    if (next === "x") {
-      const hex = body.slice(index + 2).match(/^[0-9A-Fa-f]{1,2}/)?.[0] ?? "";
-      if (hex) {
-        appendDecodedText(
-          decoded,
-          String.fromCodePoint(Number.parseInt(hex, 16)),
-          sourceOffset + 2 + hex.length,
-        );
-        index += 1 + hex.length;
-        continue;
-      }
-    }
-
-    if (next === "u" || next === "U") {
-      const maxLength = next === "u" ? 4 : 8;
-      const hex =
-        body.slice(index + 2).match(new RegExp(`^[0-9A-Fa-f]{1,${maxLength}}`))?.[0] ?? "";
-      if (hex) {
-        const codePoint = Number.parseInt(hex, 16);
-        try {
-          appendDecodedText(
-            decoded,
-            String.fromCodePoint(codePoint),
-            sourceOffset + 2 + hex.length,
-          );
-        } catch {
-          appendDecodedText(decoded, `\\${next}${hex}`, sourceOffset + 2 + hex.length);
-        }
-        index += 1 + hex.length;
-        continue;
-      }
-    }
-
-    if (/^[0-7]$/.test(next)) {
-      const octal = body.slice(index + 1).match(/^[0-7]{1,3}/)?.[0] ?? "";
-      if (octal) {
-        appendDecodedText(
-          decoded,
-          String.fromCodePoint(Number.parseInt(octal, 8)),
-          sourceOffset + 1 + octal.length,
-        );
-        index += octal.length;
-        continue;
-      }
-    }
-
-    appendDecodedText(decoded, next, sourceOffset + 2);
-    index += 1;
-  }
-  return decoded;
-}
-
-function decodeAnsiCString(text: string): string {
-  return decodeAnsiCStringWithOffsets(text).value;
-}
-
-function hasDynamicWordPart(node: TreeSitterNode): boolean {
-  return (
-    DYNAMIC_WORD_NODE_TYPES.has(node.type) ||
-    namedChildren(node).some((child) => hasDynamicWordPart(child))
-  );
 }
 
 function shellWordValue(node: TreeSitterNode): ShellWordValue {
@@ -541,186 +192,138 @@ function shellWordValue(node: TreeSitterNode): ShellWordValue {
   if (
     node.type !== "command_name" &&
     node.type !== "concatenation" &&
-    namedChildren(node).some((child) => hasDynamicWordPart(child))
+    node.namedChildren.some((child) => hasDynamicWordPart(child))
   ) {
     return {
       kind: "dynamic",
-      value: node.type === "string" ? decodeDoubleQuotedText(node.text) : node.text,
+      value: node.type === "string" ? decodeShellText(node.text, "double") : node.text,
     };
   }
 
   switch (node.type) {
-    case "command_name": {
-      const parts = namedChildren(node);
-      if (parts.length === 0) {
-        return hasUnescapedDynamicPattern(node.text)
-          ? { kind: "dynamic", value: decodeUnquotedShellText(node.text) }
-          : { kind: "literal", value: decodeUnquotedShellText(node.text) };
+    case "command_name":
+    case "concatenation": {
+      const parts = node.namedChildren;
+      if (
+        node.type === "command_name" ? parts.length === 0 : hasUnescapedDynamicPattern(node.text)
+      ) {
+        return {
+          kind: hasUnescapedDynamicPattern(node.text) ? "dynamic" : "literal",
+          value: decodeShellText(node.text),
+        };
       }
       let value = "";
+      let dynamic = false;
       for (const part of parts) {
         const partValue = shellWordValue(part);
         value += partValue.value;
         if (partValue.kind !== "literal") {
-          return { kind: "dynamic", value };
+          dynamic = true;
+          if (node.type === "command_name") {
+            break;
+          }
         }
       }
-      return { kind: "literal", value };
+      return { kind: dynamic ? "dynamic" : "literal", value };
     }
     case "word":
-      return hasUnescapedDynamicPattern(node.text)
-        ? { kind: "dynamic", value: decodeUnquotedShellText(node.text) }
-        : { kind: "literal", value: decodeUnquotedShellText(node.text) };
+      return {
+        kind: hasUnescapedDynamicPattern(node.text) ? "dynamic" : "literal",
+        value: decodeShellText(node.text),
+      };
     case "raw_string":
       return { kind: "literal", value: node.text.slice(1, -1) };
     case "string":
-      return { kind: "literal", value: decodeDoubleQuotedText(node.text) };
+      return { kind: "literal", value: decodeShellText(node.text, "double") };
     case "ansi_c_string":
-      return { kind: "literal", value: decodeAnsiCString(node.text) };
-    case "concatenation": {
-      if (hasUnescapedDynamicPattern(node.text)) {
-        return { kind: "dynamic", value: decodeUnquotedShellText(node.text) };
-      }
-      let value = "";
-      let dynamic = false;
-      for (const child of namedChildren(node)) {
-        const childValue = shellWordValue(child);
-        value += childValue.value;
-        if (childValue.kind !== "literal") {
-          dynamic = true;
-        }
-      }
-      return dynamic ? { kind: "dynamic", value } : { kind: "literal", value };
-    }
+      return { kind: "literal", value: decodeShellText(node.text, "ansi-c") };
     default:
-      return namedChildren(node).some((child) => shellWordValue(child).kind === "dynamic")
-        ? { kind: "dynamic", value: decodeUnquotedShellText(node.text) }
-        : { kind: "literal", value: decodeUnquotedShellText(node.text) };
+      return {
+        kind: node.namedChildren.some((child) => shellWordValue(child).kind === "dynamic")
+          ? "dynamic"
+          : "literal",
+        value: decodeShellText(node.text),
+      };
   }
 }
 
-function commandNameNode(node: TreeSitterNode): TreeSitterNode | null {
-  return (
-    node.childForFieldName("name") ??
-    namedChildren(node).find((child) => child.type === "command_name") ??
-    null
-  );
+function appendCommandArgument(node: TreeSitterNode, parsed: CommandArgv, state: WalkState): void {
+  const value = shellWordValue(node);
+  const argument: CommandArgument = {
+    text: node.text,
+    value: value.value,
+    span: spanFromNode(node, state.spanBase),
+    node,
+  };
+  parsed.arguments.push(argument);
+  if (value.kind === "dynamic") {
+    parsed.dynamicArguments.push(argument);
+  }
+  parsed.argv.push(value.value);
 }
 
 function argvFromCommand(
   node: TreeSitterNode,
-  nameNode: TreeSitterNode,
+  nameNode: TreeSitterNode | null,
   state: WalkState,
 ): CommandArgv | null {
-  if (hasEscapedLineContinuation(nameNode.text) || hasExecutableLineContinuation(node.text)) {
-    return null;
-  }
-  const executable = shellWordValue(nameNode);
-  if (executable.kind !== "literal") {
-    return null;
-  }
-
-  const skipped = new Set<TreeSitterNode>([nameNode, ...namedChildren(nameNode)]);
-  const argv = [executable.value];
-  const argumentsList: CommandArgument[] = [];
-  const dynamicArguments: DynamicArgument[] = [];
-  for (const child of namedChildren(node)) {
+  let executable: string;
+  if (node.type === "command") {
     if (
-      skipped.has(child) ||
-      child.type === "command_name" ||
-      child.type === "variable_assignment" ||
-      !COMMAND_ARGUMENT_NODE_TYPES.has(child.type)
+      !nameNode ||
+      hasEscapedLineContinuation(nameNode.text) ||
+      /^[^\s]*\\(?:\r\n|[\r\n])/.test(node.text)
     ) {
-      continue;
+      return null;
     }
-    const value = shellWordValue(child);
-    const argument = argumentFromNode(argv.length, child, value, state.spanBase);
-    argumentsList.push(argument);
-    if (value.kind === "dynamic") {
-      dynamicArguments.push({
-        index: argument.index,
-        text: argument.text,
-        value: argument.value,
-        span: argument.span,
-      });
+    const value = shellWordValue(nameNode);
+    if (value.kind !== "literal") {
+      return null;
     }
-    argv.push(value.value);
+    executable = value.value;
+  } else if (node.type === "declaration_command") {
+    executable = node.text.trimStart().match(/^\S+/)?.[0] ?? "";
+  } else {
+    const trimmed = node.text.trimStart();
+    executable = trimmed.startsWith("[[") ? "[[" : trimmed.startsWith("[") ? "[" : "";
   }
-  return { argv, arguments: argumentsList, dynamicArguments };
-}
-
-function firstShellToken(text: string): string {
-  return text.trimStart().match(/^\S+/)?.[0] ?? "";
-}
-
-function argvFromDeclarationCommand(node: TreeSitterNode, state: WalkState): CommandArgv | null {
-  const executable = firstShellToken(node.text);
-  if (!executable) {
+  if (node.type !== "command" && !executable) {
     return null;
   }
-  const argv = [executable];
-  const argumentsList: CommandArgument[] = [];
-  const dynamicArguments: DynamicArgument[] = [];
-  for (const child of namedChildren(node)) {
-    if (!COMMAND_ARGUMENT_NODE_TYPES.has(child.type) && child.type !== "variable_assignment") {
-      continue;
+  const parsed: CommandArgv = { argv: [executable], arguments: [], dynamicArguments: [] };
+  const children =
+    node.type === "command" ? node.childrenForFieldName("argument") : node.namedChildren;
+  for (const child of children) {
+    if (node.type === "test_command") {
+      appendTestCommandArguments(child, parsed, state);
+    } else if (
+      COMMAND_ARGUMENT_NODE_TYPES.has(child.type) ||
+      (node.type === "declaration_command" && child.type === "variable_assignment")
+    ) {
+      appendCommandArgument(child, parsed, state);
     }
-    const value = shellWordValue(child);
-    const argument = argumentFromNode(argv.length, child, value, state.spanBase);
-    argumentsList.push(argument);
-    if (value.kind === "dynamic") {
-      dynamicArguments.push({
-        index: argument.index,
-        text: argument.text,
-        value: argument.value,
-        span: argument.span,
-      });
-    }
-    argv.push(value.value);
   }
-  return { argv, arguments: argumentsList, dynamicArguments };
+  return parsed;
 }
 
 function appendTestCommandArguments(
-  node: TreeSitterNode,
-  argv: string[],
-  argumentsList: CommandArgument[],
-  dynamicArguments: DynamicArgument[],
+  root: TreeSitterNode,
+  parsed: CommandArgv,
   state: WalkState,
 ): void {
-  if (node.type === "test_operator" || COMMAND_ARGUMENT_NODE_TYPES.has(node.type)) {
-    const value = shellWordValue(node);
-    const argument = argumentFromNode(argv.length, node, value, state.spanBase);
-    argumentsList.push(argument);
-    if (value.kind === "dynamic") {
-      dynamicArguments.push({
-        index: argument.index,
-        text: argument.text,
-        value: argument.value,
-        span: argument.span,
-      });
+  const pending = [root];
+  for (let node = pending.pop(); node; node = pending.pop()) {
+    if (node.type === "test_operator" || COMMAND_ARGUMENT_NODE_TYPES.has(node.type)) {
+      appendCommandArgument(node, parsed, state);
+      continue;
     }
-    argv.push(value.value);
-    return;
+    for (let index = node.namedChildren.length - 1; index >= 0; index -= 1) {
+      const child = node.namedChildren[index];
+      if (child) {
+        pending.push(child);
+      }
+    }
   }
-  for (const child of namedChildren(node)) {
-    appendTestCommandArguments(child, argv, argumentsList, dynamicArguments, state);
-  }
-}
-
-function argvFromTestCommand(node: TreeSitterNode, state: WalkState): CommandArgv | null {
-  const trimmed = node.text.trimStart();
-  const executable = trimmed.startsWith("[[") ? "[[" : trimmed.startsWith("[") ? "[" : "";
-  if (!executable) {
-    return null;
-  }
-  const argv = [executable];
-  const argumentsList: CommandArgument[] = [];
-  const dynamicArguments: DynamicArgument[] = [];
-  for (const child of namedChildren(node)) {
-    appendTestCommandArguments(child, argv, argumentsList, dynamicArguments, state);
-  }
-  return { argv, arguments: argumentsList, dynamicArguments };
 }
 
 function isCommandLikeNode(node: TreeSitterNode): boolean {
@@ -729,18 +332,37 @@ function isCommandLikeNode(node: TreeSitterNode): boolean {
   );
 }
 
+// A standalone assignment adds no command step, but bash evaluates `$((name))`, `${name:expr}`,
+// `${arr[expr]}`, `${!name}`, `${name@P}` and `name[expr]=` recursively, and an array subscript
+// reached that way runs command substitutions. Command preludes and declaration arguments are
+// already covered by the prelude and dynamic-argument checks.
+function isDynamicStandaloneAssignment(node: TreeSitterNode): boolean {
+  if (node.type !== "variable_assignment") {
+    return false;
+  }
+  const parentType = node.parent?.type;
+  if (parentType === "command" || parentType === "declaration_command") {
+    return false;
+  }
+  // The parser flattens keyed compound entries, whose semantics depend on prior array state.
+  const value = node.childForFieldName("value");
+  return (
+    node.childForFieldName("name")?.type === "subscript" ||
+    (value?.type === "array" &&
+      value.namedChildren.some((entry) => /^\s*\[[\s\S]*\]\+?=/u.test(entry.text))) ||
+    node.descendantsOfType(["arithmetic_expansion", "expansion"]).length > 0
+  );
+}
+
 function recordShape(node: TreeSitterNode, output: MutableExplanation): void {
   if (
     (node.type === "program" || node.type === "list") &&
-    (hasDirectChildType(node, ";") || namedChildren(node).filter(isCommandLikeNode).length > 1)
+    (hasDirectChildType(node, ";") || node.namedChildren.filter(isCommandLikeNode).length > 1)
   ) {
     output.shapes.add("sequence");
   }
   if (hasDirectChildType(node, "&")) {
     output.shapes.add("background");
-  }
-  if (node.type === "pipeline") {
-    output.shapes.add("pipeline");
   }
   if (node.type === "list") {
     if (hasDirectChildType(node, "&&")) {
@@ -750,31 +372,34 @@ function recordShape(node: TreeSitterNode, output: MutableExplanation): void {
       output.shapes.add("or");
     }
   }
-  if (node.type === "if_statement") {
-    output.shapes.add("if");
-  }
-  if (node.type === "for_statement") {
-    output.shapes.add("for");
-  }
-  if (node.type === "while_statement") {
-    output.shapes.add("while");
-  }
-  if (node.type === "case_statement") {
-    output.shapes.add("case");
-  }
-  if (node.type === "subshell") {
-    output.shapes.add("subshell");
-  }
-  if (node.type === "compound_statement") {
-    output.shapes.add("group");
+  const shape = STATEMENT_SHAPES.get(node.type);
+  if (shape) {
+    output.shapes.add(shape);
   }
 }
+
+const STATEMENT_SHAPES = new Map<string, CommandShape>([
+  ["pipeline", "pipeline"],
+  ["if_statement", "if"],
+  ["for_statement", "for"],
+  ["while_statement", "while"],
+  ["case_statement", "case"],
+  ["subshell", "subshell"],
+  ["compound_statement", "group"],
+]);
 
 function shellCommandFlag(
   argv: string[],
   startIndex: number,
 ): { flag: string; index: number } | null {
   const shell = normalizeExecutableToken(argv[startIndex - 1] ?? argv[0] ?? "");
+  const isPosix = shell !== "cmd" && shell !== "powershell" && shell !== "pwsh";
+  const flags =
+    shell === "cmd"
+      ? ["/c", "/k"]
+      : isPosix
+        ? ["-c", "--command"]
+        : ["-c", "-command", "--command", "-encodedcommand", "-enc", "-e", "-f", "-file"];
   for (let index = startIndex; index < argv.length; index += 1) {
     const token = argv[index]?.trim();
     if (!token) {
@@ -784,31 +409,10 @@ function shellCommandFlag(
       break;
     }
     const lower = token.toLowerCase();
-    if (shell === "cmd") {
-      if (lower === "/c" || lower === "/k") {
-        return { flag: token, index };
-      }
-      continue;
-    }
-    if (shell === "powershell" || shell === "pwsh") {
-      if (
-        lower === "-c" ||
-        lower === "-command" ||
-        lower === "--command" ||
-        lower === "-encodedcommand" ||
-        lower === "-enc" ||
-        lower === "-e" ||
-        lower === "-f" ||
-        lower === "-file"
-      ) {
-        return { flag: token, index };
-      }
-      continue;
-    }
-    if (lower === "-c" || lower === "--command") {
-      return { flag: token, index };
-    }
-    if (token.startsWith("-") && !token.startsWith("--") && lower.slice(1).includes("c")) {
+    if (
+      flags.includes(lower) ||
+      (isPosix && token.startsWith("-") && !token.startsWith("--") && lower.slice(1).includes("c"))
+    ) {
       return { flag: token, index };
     }
   }
@@ -817,15 +421,11 @@ function shellCommandFlag(
 
 function canParseShellWrapperPayload(transportArgv: string[], commandFlag: string | null): boolean {
   const shellExecutable = normalizeExecutableToken(transportArgv[0] ?? "");
-  if (!PARSEABLE_SHELL_WRAPPERS.has(shellExecutable)) {
+  if (!POSIX_PARSEABLE_SHELL_WRAPPERS.has(shellExecutable)) {
     return false;
   }
   const lowerFlag = commandFlag?.toLowerCase() ?? "";
   return lowerFlag === "-c" || lowerFlag === "--command" || /^-[^-]*c[^-]*$/i.test(lowerFlag);
-}
-
-function isDynamicPayload(payload: string, dynamicArguments: DynamicArgument[]): boolean {
-  return dynamicArguments.some((argument) => argument.value === payload);
 }
 
 function payloadBaseFromArgument(argument: CommandArgument, payload: string): SpanBase | null {
@@ -833,16 +433,15 @@ function payloadBaseFromArgument(argument: CommandArgument, payload: string): Sp
   if (payloadOffset < 0) {
     return null;
   }
-  const rawPayloadOffset = argument.decodedSourceOffsets[payloadOffset];
+  // Trees remain alive for the synchronous walk; only wrapper payloads need offset maps.
+  const sourceOffsets = decodedSourceOffsetsForNode(argument.node, argument.value);
+  const rawPayloadOffset = sourceOffsets[payloadOffset];
   if (rawPayloadOffset === undefined) {
     return null;
   }
-  const prefix = argument.text.slice(0, rawPayloadOffset);
   return {
-    startIndex: argument.span.startIndex + rawPayloadOffset,
-    startPosition: advancePosition(argument.span.startPosition, prefix),
     mapOffset(offset) {
-      const rawOffset = argument.decodedSourceOffsets[payloadOffset + offset];
+      const rawOffset = sourceOffsets[payloadOffset + offset];
       const mappedRawOffset = rawOffset ?? rawPayloadOffset + offset;
       return {
         index: argument.span.startIndex + mappedRawOffset,
@@ -872,98 +471,62 @@ function payloadBaseFromArguments(
   return null;
 }
 
-function shellWrapperPayloadForParsing(
-  argv: string[],
-  argumentsList: CommandArgument[],
-  dynamicArguments: DynamicArgument[],
-): { command: string; spanBase: SpanBase } | null {
-  const shellWrapper = extractShellWrapperCommand(argv);
-  const payload = shellWrapper.command ?? extractShellWrapperInlineCommand(argv);
-  if (!shellWrapper.isWrapper || !payload || isDynamicPayload(payload, dynamicArguments)) {
-    return null;
-  }
-  const spanBase = payloadBaseFromArguments(payload, argumentsList);
-  if (!spanBase) {
-    return null;
-  }
-  const transportArgv = resolveShellWrapperTransportArgv(argv) ?? argv;
-  const commandFlag = shellCommandFlag(transportArgv, 1) ?? shellCommandFlag(argv, 1);
-  if (!canParseShellWrapperPayload(transportArgv, commandFlag?.flag ?? null)) {
-    return null;
-  }
-  return { command: payload, spanBase };
-}
-
-type InlineEvalHit = InterpreterInlineEvalHit;
-function recordInlineEvalRisk(
-  inlineEval: InlineEvalHit,
-  text: string,
+function recordCommandRisks(
+  parsed: CommandArgv,
   span: SourceSpan,
   output: MutableExplanation,
-): void {
-  output.risks.push({
-    kind: "inline-eval",
-    command: inlineEval.normalizedExecutable,
-    flag: inlineEval.flag,
-    text,
-    span,
-  });
-}
-
-function recordDynamicArgumentRisks(
-  command: string,
-  dynamicArguments: DynamicArgument[],
-  output: MutableExplanation,
-): void {
+): { command: string; spanBase: SpanBase } | null {
+  const { argv, dynamicArguments } = parsed;
+  const executable = argv[0];
+  if (!executable) {
+    return null;
+  }
+  const normalizedExecutable = normalizeExecutableToken(executable);
   for (const argument of dynamicArguments) {
     output.risks.push({
       kind: "dynamic-argument",
-      command,
-      argumentIndex: argument.index,
+      command: normalizedExecutable,
       text: argument.text,
       span: argument.span,
     });
   }
-}
-
-function recordCommandRisks(
-  argv: string[],
-  dynamicArguments: DynamicArgument[],
-  text: string,
-  span: SourceSpan,
-  output: MutableExplanation,
-): void {
-  const executable = argv[0];
-  if (!executable) {
-    return;
-  }
-  const normalizedExecutable = normalizeExecutableToken(executable);
-  recordDynamicArgumentRisks(normalizedExecutable, dynamicArguments, output);
   const inlineEval = detectInlineEvalArgv(argv) ?? detectSharedCarrierInlineEvalArgv(argv);
   if (inlineEval) {
-    recordInlineEvalRisk(inlineEval, text, span, output);
+    output.risks.push({
+      kind: "inline-eval",
+      command: inlineEval.normalizedExecutable,
+      flag: inlineEval.flag,
+      span,
+    });
   }
 
   const shellWrapper = extractShellWrapperCommand(argv);
   const shellWrapperPayload = shellWrapper.command ?? extractShellWrapperInlineCommand(argv);
+  let wrapperPayload: { command: string; spanBase: SpanBase } | null = null;
   if (shellWrapper.isWrapper && shellWrapperPayload) {
     const transportArgv = resolveShellWrapperTransportArgv(argv) ?? argv;
     const shellExecutable = transportArgv[0] ?? executable;
     const commandFlag = shellCommandFlag(transportArgv, 1) ?? shellCommandFlag(argv, 1);
+    if (
+      !dynamicArguments.some((argument) => argument.value === shellWrapperPayload) &&
+      canParseShellWrapperPayload(transportArgv, commandFlag?.flag ?? null)
+    ) {
+      const spanBase = payloadBaseFromArguments(shellWrapperPayload, parsed.arguments);
+      if (spanBase) {
+        wrapperPayload = { command: shellWrapperPayload, spanBase };
+      }
+    }
     if (isShellWrapperExecutable(executable)) {
       output.risks.push({
         kind: "shell-wrapper",
         executable: shellExecutable,
         flag: commandFlag?.flag ?? "-c",
         payload: shellWrapperPayload,
-        text,
         span,
       });
     } else {
       output.risks.push({
         kind: "shell-wrapper-through-carrier",
-        command: normalizedExecutable,
-        text,
         span,
       });
     }
@@ -974,18 +537,17 @@ function recordCommandRisks(
       kind: "command-carrier",
       command: carrier.command,
       flag: carrier.flag,
-      text,
       span,
     });
   }
   if (normalizedExecutable === "eval") {
-    output.risks.push({ kind: "eval", text, span });
+    output.risks.push({ kind: "eval", span });
   }
   if (SOURCE_EXECUTABLES.has(normalizedExecutable)) {
-    output.risks.push({ kind: "source", command: normalizedExecutable, text, span });
+    output.risks.push({ kind: "source", command: normalizedExecutable, span });
   }
   if (normalizedExecutable === "alias") {
-    output.risks.push({ kind: "alias", text, span });
+    output.risks.push({ kind: "alias", span });
   }
   const carrierShellWrapper = !shellWrapper.isWrapper
     ? detectShellWrapperThroughCarrierArgv(argv, shellCommandFlag)
@@ -993,37 +555,37 @@ function recordCommandRisks(
   if (carrierShellWrapper) {
     output.risks.push({
       kind: "shell-wrapper-through-carrier",
-      command: carrierShellWrapper,
-      text,
       span,
     });
   }
 
   const carriedShellBuiltin = detectCarriedShellBuiltinArgv(argv);
   if (carriedShellBuiltin?.kind === "eval") {
-    output.risks.push({ kind: "eval", text, span });
+    output.risks.push({ kind: "eval", span });
   } else if (carriedShellBuiltin?.kind === "source") {
     output.risks.push({
       kind: "source",
       command: carriedShellBuiltin.command,
-      text,
       span,
     });
   }
+  return wrapperPayload;
 }
 
-async function walk(
+function visitNode(
   node: TreeSitterNode,
   output: MutableExplanation,
   context: CommandContext,
   state: WalkState,
-): Promise<void> {
+): CommandContext {
   recordShape(node, output);
 
   const span = spanFromNode(node, state.spanBase);
   let childContext = context;
   if (node.type === "program" && hasEscapedLineContinuation(node.text)) {
-    output.risks.push({ kind: "line-continuation", text: node.text, span });
+    output.risks.push({ kind: "line-continuation", span });
+  } else if (node.type === "word" && /(?:\r\n|[\r\n])\\/.test(node.text)) {
+    output.risks.push({ kind: "line-continuation", span });
   }
 
   if (node.type === "function_definition") {
@@ -1031,48 +593,39 @@ async function walk(
     output.risks.push({
       kind: "function-definition",
       name: nameNode?.text ?? "",
-      text: node.text,
       span,
     });
     childContext = "function-definition";
   } else if (node.type === "command_substitution") {
-    output.risks.push({ kind: "command-substitution", text: node.text, span });
+    output.risks.push({ kind: "command-substitution", span });
     childContext = "command-substitution";
   } else if (node.type === "process_substitution") {
-    output.risks.push({ kind: "process-substitution", text: node.text, span });
+    output.risks.push({ kind: "process-substitution", span });
     childContext = "process-substitution";
   } else if (node.type === "heredoc_redirect") {
-    output.risks.push({ kind: "heredoc", text: node.text, span });
+    output.risks.push({ kind: "heredoc", span });
   } else if (node.type === "herestring_redirect") {
-    output.risks.push({ kind: "here-string", text: node.text, span });
+    output.risks.push({ kind: "here-string", span });
   } else if (node.type === "file_redirect") {
-    output.risks.push({ kind: "redirect", text: node.text, span });
+    output.risks.push({ kind: "redirect", span });
   } else if (node.type === "ERROR") {
-    output.risks.push({ kind: "syntax-error", text: node.text, span });
+    output.risks.push({ kind: "syntax-error", span });
+  } else if (isDynamicStandaloneAssignment(node)) {
+    output.risks.push({ kind: "dynamic-assignment", span });
   }
 
-  if (
-    node.type === "command" ||
-    node.type === "declaration_command" ||
-    node.type === "test_command"
-  ) {
-    const nameNode = node.type === "command" ? commandNameNode(node) : null;
-    const parsed =
-      node.type === "command"
-        ? nameNode
-          ? argvFromCommand(node, nameNode, state)
-          : null
-        : node.type === "declaration_command"
-          ? argvFromDeclarationCommand(node, state)
-          : argvFromTestCommand(node, state);
+  if (isCommandLikeNode(node)) {
+    const nameNode = node.type === "command" ? node.childForFieldName("name") : null;
+    const parsed = argvFromCommand(node, nameNode, state);
     if (node.type === "command" && nameNode && !parsed) {
       output.risks.push({
         kind: "dynamic-executable",
-        text: nameNode.text,
         span: spanFromNode(nameNode, state.spanBase),
       });
     } else if (parsed) {
-      const step: CommandStep = {
+      const commandId = `command-${output.commands.length}`;
+      const step: RecordedCommandStep = {
+        id: commandId,
         context,
         executable: parsed.argv[0] ?? "",
         argv: parsed.argv,
@@ -1083,33 +636,39 @@ async function walk(
             ? spanFromNode(nameNode, state.spanBase)
             : (parsed.arguments[0]?.span ?? span),
       };
+      if (nameNode) {
+        step.argvSpans = [
+          step.executableSpan,
+          ...parsed.arguments.map((argument) => argument.span),
+        ];
+      }
+      if (state.parentCommandId) {
+        step.parentCommandId = state.parentCommandId;
+      }
       if (step.executable) {
         output.commands.push(step);
-        recordCommandRisks(parsed.argv, parsed.dynamicArguments, node.text, span, output);
-        const wrapperPayload = shellWrapperPayloadForParsing(
-          parsed.argv,
-          parsed.arguments,
-          parsed.dynamicArguments,
-        );
+        const wrapperPayload = recordCommandRisks(parsed, span, output);
         if (wrapperPayload && state.wrapperPayloadDepth < MAX_WRAPPER_PAYLOAD_DEPTH) {
-          const wrapperTree = await parseBashForCommandExplanation(wrapperPayload.command);
-          const wrapperSpanBase = spanBaseForParserSource(
-            wrapperPayload.command,
-            wrapperTree.rootNode,
-            wrapperPayload.spanBase,
-          );
+          const wrapperTree = state.parse(wrapperPayload.command);
+          const wrapperSpanBase = wrapperPayload.spanBase;
           try {
+            output.operatorSources.push({
+              context: "wrapper-payload",
+              parentCommandId: commandId,
+              source: wrapperPayload.command,
+            });
             if (wrapperTree.rootNode.hasError) {
               output.hasParseError = true;
               output.risks.push({
                 kind: "syntax-error",
-                text: wrapperPayload.command,
                 span: spanFromNode(wrapperTree.rootNode, wrapperSpanBase),
               });
             }
-            await walk(wrapperTree.rootNode, output, "wrapper-payload", {
+            walk(wrapperTree.rootNode, output, "wrapper-payload", {
+              parse: state.parse,
               wrapperPayloadDepth: state.wrapperPayloadDepth + 1,
               spanBase: wrapperSpanBase,
+              parentCommandId: commandId,
             });
           } finally {
             wrapperTree.delete();
@@ -1118,32 +677,62 @@ async function walk(
       }
     }
   }
-  for (const child of namedChildren(node)) {
-    await walk(child, output, childContext, state);
+  return childContext;
+}
+
+function walk(
+  root: TreeSitterNode,
+  output: MutableExplanation,
+  rootContext: CommandContext,
+  rootState: WalkState,
+): void {
+  if (root.descendantCount > output.remainingNodes) {
+    throw new CommandExplanationWorkLimitError(
+      "Shell command syntax is too complex to explain safely",
+    );
+  }
+  output.remainingNodes -= root.descendantCount;
+
+  // Shell syntax is model-controlled, so keep depth-first traversal off the call stack.
+  const pending: WalkFrame[] = [{ node: root, context: rootContext, state: rootState }];
+  for (let frame = pending.pop(); frame; frame = pending.pop()) {
+    const { node, context, state } = frame;
+    const childContext = visitNode(node, output, context, state);
+    for (let index = node.namedChildren.length - 1; index >= 0; index -= 1) {
+      const child = node.namedChildren[index];
+      if (child) {
+        pending.push({ node: child, context: childContext, state });
+      }
+    }
   }
 }
 
 export async function explainShellCommand(source: string): Promise<CommandExplanation> {
-  const tree = await parseBashForCommandExplanation(source);
+  // Finish and delete each tree without yielding: overlapping walks grow the WASM high-water mark.
+  const parse = await getBashParserForCommandExplanation();
+  const tree = parse(source);
   try {
-    const spanBase = spanBaseForParserSource(source, tree.rootNode, ROOT_SPAN_BASE);
     const output: MutableExplanation = {
       shapes: new Set(),
       commands: [],
+      operatorSources: [],
       risks: [],
       hasParseError: tree.rootNode.hasError,
+      remainingNodes: MAX_COMMAND_EXPLANATION_NODES,
     };
-    await walk(tree.rootNode, output, "top-level", {
+    walk(tree.rootNode, output, "top-level", {
+      parse,
       wrapperPayloadDepth: 0,
-      spanBase,
+      spanBase: ROOT_SPAN_BASE,
     });
     const topLevelCommands = output.commands.filter((command) => command.context === "top-level");
+    const operators = resolveCommandOperators(source, output.commands, output.operatorSources);
     return {
       ok: !output.hasParseError,
-      source,
       shapes: [...output.shapes],
       topLevelCommands,
       nestedCommands: output.commands.filter((command) => command.context !== "top-level"),
+      operators,
       risks: output.risks,
     };
   } finally {

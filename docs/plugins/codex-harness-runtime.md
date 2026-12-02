@@ -4,242 +4,247 @@ title: "Codex harness runtime"
 read_when:
   - You need the Codex harness runtime support contract
   - You are debugging native Codex tools, hooks, compaction, or feedback upload
-  - You are changing plugin behavior across PI and Codex harness turns
+  - You are changing plugin behavior across OpenClaw and Codex harness turns
 ---
 
-This page documents the runtime contract for Codex harness turns. For setup and
-routing, start with [Codex harness](/plugins/codex-harness). For config fields,
-see [Codex harness reference](/plugins/codex-harness-reference).
+Runtime contract for Codex harness turns. For setup and routing, see
+[Codex harness](/plugins/codex-harness). For config fields, see
+[Codex harness reference](/plugins/codex-harness-reference).
 
 ## Overview
 
-Codex mode is not PI with a different model call underneath. Codex owns more of
-the native model loop, and OpenClaw adapts its plugin, tool, session, and
-diagnostic surfaces around that boundary.
+Codex owns the native model loop, native thread resume, native tool
+continuation, and native compaction. OpenClaw owns channel routing, session
+files, visible message delivery, OpenClaw dynamic tools, approvals, media
+delivery, and a transcript mirror around that boundary.
 
-OpenClaw still owns channel routing, session files, visible message delivery,
-OpenClaw dynamic tools, approvals, media delivery, and a transcript mirror.
-Codex owns the canonical native thread, native model loop, native tool
-continuation, and native compaction unless the active OpenClaw context engine
-declares that it owns compaction.
+Successful `/btw` side questions report aggregate usage to reply usage hooks and,
+when diagnostics are enabled, `model.usage` events. Totals include cache reads,
+cache writes, and every completed model call in the side thread's native tool
+loop; replayed response IDs are counted once. The visible reply still contains
+only the last answer, and the main session's usage and context snapshot stay unchanged.
+
+Read-only session forks reuse the parent's prepared thread and turn settings.
+On managed inference routes, they replay the last model request's exact
+instructions, tool schemas, and input prefix, followed by the completed parent
+response and the side question. Further fork continuations retain their tool-denial
+outcomes. If the reconstructed history no longer matches the recorded prefix,
+native history takes precedence without guaranteed prompt-cache reuse.
+These request snapshots stay in process memory after parent settlement, within
+a shared 32 MiB least-recently-used budget. An evicted or oversized snapshot,
+or a WebSocket continuation that references prior server-side context, falls
+back to native thread reconstruction without guaranteed prompt-cache reuse.
+When the prepared request remains in the snapshot budget, native reconstruction retains
+the parent's exact instructions and tool schemas, including the code-mode catalog. Tool choice
+remains `none` and native hosted search stays disabled.
+The separately retained OpenClaw instruction text is limited to 256 KiB per
+thread and 256 threads per route. Thread retirement or client shutdown removes
+the retained context. None of these snapshots extends the parent's authority:
+each fork uses the current side request's authorization and cancellation lifetime.
+Native tools are denied through the required PreToolUse relay. Hosted web search
+is disabled in Codex, and replayed requests use `tool_choice: "none"` so retaining
+the parent's exact tool schemas cannot enable hosted execution.
+
+For native connected apps, Codex also owns the final per-thread app and tool
+policy. OpenClaw caches a runtime-and-workspace-scoped `plugin/installed`
+snapshot, reads exact configured plugin details, provisionally admits only
+explicitly allowed, ownership-proven apps, and creates a deny-by-default
+native thread. One `app/installed` request verifies the actual thread ID
+without forcing an inventory refresh. Missing, disabled, or non-callable apps
+produce one warning; the conversation continues with the remaining tools.
+Codex still enforces app and tool permissions for the actual thread.
+
+This check finishes before OpenClaw injects history, starts a turn, or commits a
+thread binding. If the snapshot request fails, persistent provisional threads
+are deleted and ephemeral threads are unsubscribed. OpenClaw retires the app-server connection when safe
+cleanup cannot be confirmed. Supervised branches also clean up their temporary
+check and preserve recovery state if cleanup fails.
+
+Account-wide app access cannot override an explicitly disabled configured
+workspace plugin. OpenClaw uses its installed snapshot and reads only that
+exact plugin's details to identify and deny its apps; it never scans unrelated
+marketplaces or activates the plugin.
 
 Prompt routing follows the selected runtime, not just the provider string. A
-native Codex turn receives Codex app-server developer instructions, while an
-explicit PI compatibility route keeps the normal OpenClaw/PI system prompt even
-when it uses Codex-flavored OpenAI auth or transport.
+native Codex turn gets Codex app-server developer instructions; an explicit
+OpenClaw compatibility route keeps the normal OpenClaw system prompt even when
+it uses Codex-flavored OpenAI auth or transport.
 
-Native Codex keeps Codex-owned base/model/personality instructions and
-project-doc behavior according to the active Codex thread config. Lightweight
-OpenClaw runs still preserve their existing project-doc suppression. OpenClaw
-developer instructions are limited to OpenClaw runtime concerns such as
-source-channel delivery, OpenClaw dynamic tools, ACP delegation, and adapter
-context. OpenClaw skill catalogs and non-AGENTS
-workspace bootstrap files are projected as turn input reference context for
-native Codex instead of being promoted into Codex developer instructions.
+OpenClaw starts and resumes native Codex threads with Codex's built-in
+personality disabled (`personality: "none"`) so workspace personality files
+and OpenClaw agent identity stay authoritative. Native Codex keeps Codex-owned
+base/model instructions and project-doc loading otherwise. An ordinary
+policy-restricted turn has no native filesystem environment, so OpenClaw carries
+the bounded workspace `AGENTS.md` snapshot as thread-level developer
+instructions instead. Lightweight, ring-zero, message-only, and tool-disabled
+internal turns suppress project-doc loading and that fallback carrier.
 
-## Thread bindings and model changes
+OpenClaw developer instructions cover OpenClaw runtime concerns: source-channel
+delivery, OpenClaw dynamic tools, ACP delegation, adapter context, and the
+active agent workspace profile files. Skill catalogs, shared persona files,
+memory-provider instructions, and tool-routed `MEMORY.md` guidance are carried in
+thread developer instructions on every connection, so they stay in the cached
+prompt prefix and native children can inherit them. Ordinary managed sessions also carry
+[capability-aware collaboration guidance](/plugins/codex-harness-runtime/permissions)
+there instead of the native catalogue's Default-mode block. With an OpenClaw-managed
+direct stdio app-server, including a Desktop executable selected for Computer Use,
+a private inference relay appends only parent-only context to each model request's
+instructions: a selected personal `users/<profile-id>/USER.md` overlay, cron policy,
+plugin-injected system context, and per-turn conversation context. Native base
+instructions remain unchanged; this context is not written to native conversation
+history or inherited by native subagents. Connections without that relay omit the
+personal overlay. See [workspace bootstrap files](/plugins/codex-harness-reference/workspace-bootstrap-files)
+for refresh and inheritance semantics. Plugin `before_prompt_build`
+system context is prepared for each turn; changing recall results does not reload
+the managed thread or block follow-up messages while a background command runs.
+It follows the parent-only context and shares the relay's 256 KiB context limit.
+Plugin `systemPrompt` replacements remain thread policy. Active `BOOTSTRAP.md` and, when memory tools are unavailable,
+bounded `MEMORY.md` content travel as plain turn input references. They are
+introduced on a new native thread, after a cold resume or native compaction,
+and when their rendered content changes. Consecutive warm turns omit unchanged
+references once the complete block has been submitted. References dropped or
+truncated by prompt fitting are introduced again on a later turn. Process-local
+tracking resets when the Gateway restarts.
 
-When an OpenClaw session is attached to an existing Codex thread, the next turn
-sends the currently selected OpenAI model, approval policy, sandbox, and service
-tier to app-server again. Switching from `openai/gpt-5.5` to
-`openai/gpt-5.2` keeps the thread binding but asks Codex to continue with the
-newly selected model.
+The memory plugin receives the complete available tool set, including deferred
+plugin tools, when preparing its instructions. That policy does not depend on
+legacy memory tool names or workspace-file routing.
 
-## Visible replies and heartbeats
+Custom commands, Desktop proxy attachments, external Unix/WebSocket app-server
+connections, non-OpenAI native providers, custom upstream endpoints, unsupported
+native accounts, locked upstreams, and native `features.respect_system_proxy` profiles use the thread developer carrier. Managed relay requests use the Gateway's HTTP(S) proxy
+and TLS configuration instead of changing native networking settings. OpenClaw leaves the native network and account configuration unchanged. Existing history, including any older embedded
+persona or explicitly shared task text, is preserved; this is not a retroactive
+history scrub. See [Workspace bootstrap files](/plugins/codex-harness-reference#workspace-bootstrap-files).
 
-When a source chat turn runs through the Codex harness, visible replies default
-to the OpenClaw `message` tool if the deployment has not explicitly configured
-`messages.visibleReplies`. The agent can still finish its Codex turn privately;
-it only posts to the channel when it calls `message(action="send")`. Set
-`messages.visibleReplies: "automatic"` to keep direct-chat final replies on the
-legacy automatic delivery path.
+Trajectory `context.compiled`, the system-prompt report (`/context`),
+`llm_input`, and context-engine history budgets count OpenClaw's base instructions and
+thread instructions. Reports use the base the thread lifecycle placed, including the one a supervised thread
+renders for its probed native model; history budgets run
+before startup and use an estimate. After a managed parent turn registers its inference
+context, they also include that exact registered text. Codex's own additions,
+such as an operator `model_instructions_file`, are not counted. This diagnostic
+projection is not the complete native/provider prompt and is never sent back
+into native thread requests. Existing trajectories are not backfilled.
 
-Codex heartbeat turns also get `heartbeat_respond` in the searchable OpenClaw
-tool catalog by default, so the agent can record whether the wake should stay
-quiet or notify without encoding that control flow in final text.
+Delivery mode and the current message target requirement arrive as compact
+application context before each user turn. They explicitly supersede earlier
+delivery guidance while preserving permission and temporal context. With the
+same available tools, switching between automatic replies and message-tool-only
+replies keeps the static instructions and message tool definition unchanged.
+If the message tool is unavailable on a message-tool-only turn, final text stays
+private to the invoking workflow; it is not delivered to the source conversation.
 
-Heartbeat-specific initiative guidance is sent as a Codex collaboration-mode
-developer instruction on the heartbeat turn itself. Ordinary chat turns restore
-Codex Default mode instead of carrying heartbeat philosophy in their normal
-runtime prompt.
+When `openclaw_direct.sessions_yield` is available, those instructions also
+tell a native Codex parent to end the current turn when a child's result should
+arrive in a later turn. Native `wait_agent` remains for an intentional same-turn
+wait when the immediate next step is blocked on the child; completion polling
+loops are not a substitute.
 
-## Hook boundaries
+Most OpenClaw dynamic tools use the searchable `openclaw` namespace. Tools
+marked `catalogMode: "direct-only"` use `openclaw_direct`, which Codex keeps
+directly model-visible as `DirectModelOnly` instead of exposing it to nested
+Code Mode execution.
 
-The Codex harness has three hook layers:
+Background dynamic-tool launches count as potential side effects, including
+launches from tools that normally perform read-only work. Turn recovery preserves
+that evidence so it does not repeat an already accepted background task.
 
-| Layer                                 | Owner                    | Purpose                                                             |
-| ------------------------------------- | ------------------------ | ------------------------------------------------------------------- |
-| OpenClaw plugin hooks                 | OpenClaw                 | Product/plugin compatibility across PI and Codex harnesses.         |
-| Codex app-server extension middleware | OpenClaw bundled plugins | Per-turn adapter behavior around OpenClaw dynamic tools.            |
-| Codex native hooks                    | Codex                    | Low-level Codex lifecycle and native tool policy from Codex config. |
+Tool-schema repairs preserve literal property and definition names, including
+`__proto__`. The schema advertised to Codex and the schema used to validate
+OpenClaw tool calls retain the same required fields and constraints.
 
-OpenClaw does not use project or global Codex `hooks.json` files to route
-OpenClaw plugin behavior. For the supported native tool and permission bridge,
-OpenClaw injects per-thread Codex config for `PreToolUse`, `PostToolUse`,
-`PermissionRequest`, and `Stop`.
-
-When Codex app-server approvals are enabled, meaning `approvalPolicy` is not
-`"never"`, the default injected native hook config omits `PermissionRequest` so
-Codex's app-server reviewer and OpenClaw's approval bridge handle real
-escalations after review. Operators can explicitly add `permission_request` to
-`nativeHookRelay.events` when they need the compatibility relay.
-
-Other Codex hooks such as `SessionStart` and `UserPromptSubmit` remain
-Codex-level controls. They are not exposed as OpenClaw plugin hooks in the v1
-contract.
-
-For OpenClaw dynamic tools, OpenClaw executes the tool after Codex asks for the
-call, so OpenClaw fires the plugin and middleware behavior it owns in the
-harness adapter. For Codex-native tools, Codex owns the canonical tool record.
-OpenClaw can mirror selected events, but it cannot rewrite the native Codex
-thread unless Codex exposes that operation through app-server or native hook
-callbacks.
-
-Codex app-server item notifications also provide async `after_tool_call`
-observations for native tool completions that are not already covered by the
-native `PostToolUse` relay. These observations are for telemetry and plugin
-compatibility only; they cannot block, delay, or mutate the native tool call.
-
-Compaction and LLM lifecycle projections come from Codex app-server
-notifications and OpenClaw adapter state, not native Codex hook commands.
-OpenClaw's `before_compaction`, `after_compaction`, `llm_input`, and
-`llm_output` events are adapter-level observations, not byte-for-byte captures
-of Codex's internal request or compaction payloads.
-
-Codex native `hook/started` and `hook/completed` app-server notifications are
-projected as `codex_app_server.hook` agent events for trajectory and debugging.
-They do not invoke OpenClaw plugin hooks.
-
-## V1 support contract
-
-Supported in Codex runtime v1:
-
-| Surface                                       | Support                                                                          | Why                                                                                                                                                                                                                                                                                                                                                                 |
-| --------------------------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| OpenAI model loop through Codex               | Supported                                                                        | Codex app-server owns the OpenAI turn, native thread resume, and native tool continuation.                                                                                                                                                                                                                                                                          |
-| OpenClaw channel routing and delivery         | Supported                                                                        | Telegram, Discord, Slack, WhatsApp, iMessage, and other channels stay outside the model runtime.                                                                                                                                                                                                                                                                    |
-| OpenClaw dynamic tools                        | Supported                                                                        | Codex asks OpenClaw to execute these tools, so OpenClaw stays in the execution path.                                                                                                                                                                                                                                                                                |
-| Prompt and context plugins                    | Supported                                                                        | OpenClaw projects OpenClaw-specific prompt/context into the Codex turn while leaving Codex-owned base, model, personality, and configured project-doc prompts in the native Codex lane. Native Codex developer instructions accept only command guidance explicitly scoped to `codex_app_server`; legacy global command hints remain for non-Codex prompt surfaces. |
-| Context engine lifecycle                      | Supported                                                                        | Assemble, ingest, after-turn maintenance, and context-engine compaction coordination run for Codex turns.                                                                                                                                                                                                                                                           |
-| Dynamic tool hooks                            | Supported                                                                        | `before_tool_call`, `after_tool_call`, and tool-result middleware run around OpenClaw-owned dynamic tools.                                                                                                                                                                                                                                                          |
-| Lifecycle hooks                               | Supported as adapter observations                                                | `llm_input`, `llm_output`, `agent_end`, `before_compaction`, and `after_compaction` fire with honest Codex-mode payloads.                                                                                                                                                                                                                                           |
-| Final-answer revision gate                    | Supported through native hook relay                                              | Codex `Stop` is relayed to `before_agent_finalize`; `revise` asks Codex for one more model pass before finalization.                                                                                                                                                                                                                                                |
-| Native shell, patch, and MCP block or observe | Supported through native hook relay                                              | Codex `PreToolUse` and `PostToolUse` are relayed for committed native tool surfaces, including MCP payloads on Codex app-server `0.125.0` or newer. Blocking is supported; argument rewriting is not.                                                                                                                                                               |
-| Native permission policy                      | Supported through Codex app-server approvals and compatibility native hook relay | Codex app-server approval requests route through OpenClaw after Codex review. The `PermissionRequest` native hook relay is opt-in for native approval modes because Codex emits it before guardian review.                                                                                                                                                          |
-| App-server trajectory capture                 | Supported                                                                        | OpenClaw records the request it sent to app-server and the app-server notifications it receives.                                                                                                                                                                                                                                                                    |
-
-Not supported in Codex runtime v1:
-
-| Surface                                             | V1 boundary                                                                                                                                     | Future path                                                                               |
-| --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| Native tool argument mutation                       | Codex native pre-tool hooks can block, but OpenClaw does not rewrite Codex-native tool arguments.                                               | Requires Codex hook/schema support for replacement tool input.                            |
-| Editable Codex-native transcript history            | Codex owns canonical native thread history. OpenClaw owns a mirror and can project future context, but should not mutate unsupported internals. | Add explicit Codex app-server APIs if native thread surgery is needed.                    |
-| `tool_result_persist` for Codex-native tool records | That hook transforms OpenClaw-owned transcript writes, not Codex-native tool records.                                                           | Could mirror transformed records, but canonical rewrite needs Codex support.              |
-| Rich native compaction metadata                     | OpenClaw observes compaction start and completion, but does not receive a stable kept/dropped list, token delta, or summary payload.            | Needs richer Codex compaction events.                                                     |
-| Compaction intervention                             | Current OpenClaw compaction hooks are notification-level in Codex mode.                                                                         | Add Codex pre/post compaction hooks if plugins need to veto or rewrite native compaction. |
-| Byte-for-byte model API request capture             | OpenClaw can capture app-server requests and notifications, but Codex core builds the final OpenAI API request internally.                      | Needs a Codex model-request tracing event or debug API.                                   |
-
-## Native permissions and MCP elicitations
-
-For `PermissionRequest`, OpenClaw only returns explicit allow or deny decisions
-when policy decides. A no-decision result is not an allow. Codex treats it as no
-hook decision and falls through to its own guardian or user approval path.
-
-Codex app-server approval modes omit this native hook by default. This behavior
-applies when `permission_request` is explicitly included in
-`nativeHookRelay.events` or a compatibility runtime installs it.
-
-When an operator chooses `allow-always` for a Codex native permission request,
-OpenClaw remembers that exact provider/session/tool input/cwd fingerprint for a
-bounded session window. The remembered decision is intentionally exact-match
-only: a changed command, arguments, tool payload, or cwd creates a fresh
-approval.
-
-Codex MCP tool approval elicitations are routed through OpenClaw's plugin
-approval flow when Codex marks `_meta.codex_approval_kind` as
-`"mcp_tool_call"`. Codex `request_user_input` prompts are sent back to the
-originating chat, and the next queued follow-up message answers that native
-server request instead of being steered as extra context. Other MCP elicitation
-requests fail closed.
-
-## Queue steering
-
-Active-run queue steering maps onto Codex app-server `turn/steer`. With the
-default `messages.queue.mode: "steer"`, OpenClaw batches steer-mode chat
-messages for the configured quiet window and sends them as one `turn/steer`
-request in arrival order.
-
-Codex review and manual compaction turns can reject same-turn steering. In that
-case, OpenClaw waits for the active run to finish before starting the prompt.
-Use `/queue followup` or `/queue collect` when messages should queue by default
-instead of steering. See [Steering queue](/concepts/queue-steering).
-
-## Codex feedback upload
-
-When `/diagnostics [note]` is approved for a session using the native Codex
-harness, OpenClaw also calls Codex app-server `feedback/upload` for relevant
-Codex threads. The upload asks app-server to include logs for each listed thread
-and spawned Codex subthreads when available.
-
-The upload goes through Codex's normal feedback path to OpenAI servers. If Codex
-feedback is disabled in that app-server, the command returns the app-server
-error. The completed diagnostics reply lists the channels, OpenClaw session ids,
-Codex thread ids, and local `codex resume <thread-id>` commands for the threads
-that were sent.
-
-If you deny or ignore the approval, OpenClaw does not print those Codex ids and
-does not send Codex feedback. The upload does not replace the local Gateway
-diagnostics export. See [Diagnostics export](/gateway/diagnostics) for the
-approval, privacy, local bundle, and group-chat behavior.
-
-Use `/codex diagnostics [note]` only when you specifically want the Codex
-feedback upload for the currently attached thread without the full Gateway
-diagnostics bundle.
-
-## Compaction and transcript mirror
-
-When the selected model uses the Codex harness, native thread compaction is
-delegated to Codex app-server unless an active context engine declares
-`ownsCompaction: true`. Owning context engines compact first and cause OpenClaw
-to abandon the old Codex backend thread so the next turn can rehydrate a fresh
-thread from engine-managed context. OpenClaw keeps a transcript mirror for
-channel history, search, `/new`, `/reset`, and future model or harness
-switching.
-
-When a context engine requests Codex thread-bootstrap projection, OpenClaw
-projects tool-call names and ids, input shapes, and redacted tool-result content
-into the fresh Codex thread. It does not copy raw tool-call argument values into
-that projection.
-
-The mirror includes the user prompt, final assistant text, and lightweight Codex
-reasoning or plan records when the app-server emits them. Today, OpenClaw only
-records native compaction start and completion signals. It does not yet expose a
-human-readable compaction summary or an auditable list of which entries Codex
-kept after compaction.
-
-Because Codex owns the canonical native thread, `tool_result_persist` does not
-currently rewrite Codex-native tool result records. It only applies when
-OpenClaw is writing an OpenClaw-owned session transcript tool result.
+For a [managed GitHub identity](/gateway/config-tools#tools.github), `gateway_exec` uses OpenClaw's private local process-launch credential binding. Native Codex shell instead receives only the non-secret `GH_CONFIG_DIR` and token-clearing overlay; a missing or tokenless profile can still let GitHub CLI fall back to the OS keyring. Status and Gateway-owned publication guarantees do not cover that native shell path. Use `gateway_exec` when launch-bound managed GitHub credentials are required.
 
 ## Media and delivery
 
 OpenClaw continues to own media delivery and media provider selection. Image,
 video, music, PDF, TTS, and media understanding use matching provider/model
-settings such as `agents.defaults.imageGenerationModel`, `videoGenerationModel`,
-`pdfModel`, and `messages.tts`.
+settings such as `agents.defaults.mediaModels.image`,
+`agents.defaults.mediaModels.video`, `pdfModel`, and `tts`.
 
 Text, images, video, music, TTS, approvals, and messaging-tool output continue
-through the normal OpenClaw delivery path. Media generation does not require PI.
-When Codex emits a native image-generation item with a `savedPath`, OpenClaw
-forwards that exact file through the normal reply-media path even if the Codex
-turn has no assistant text.
+through the normal OpenClaw delivery path; media generation does not require
+the legacy runtime. When Codex emits a native image-generation item with a
+`savedPath`, OpenClaw forwards that exact file through the normal reply-media
+path even if the Codex turn has no assistant text.
+
+Sending an attachment suppresses only the matching generated image on the same
+destination; other generated images remain available. Internal UI source replies
+keep their delivered attachment without adding a second generated copy. Partial
+delivery receipts do not suppress images whose delivery was not confirmed.
+
+## Where each section moved
+
+Every section of the single-page version now lives on this page or on one of the
+nine child pages below. The anchors from the single-page version still resolve here.
+
+### Codex process recovery
+
+[Codex process recovery](/plugins/codex-harness-runtime/recovery) — Orphaned Codex app-server process detection and cleanup after a hard Gateway stop.
+
+- <a id="recovery-after-a-hard-gateway-stop"></a>[Recovery after a hard Gateway stop](/plugins/codex-harness-runtime/recovery#recovery-after-a-hard-gateway-stop)
+
+### Codex thread bindings and supervision
+
+[Codex thread bindings and supervision](/plugins/codex-harness-runtime/threads) — How OpenClaw binds native Codex threads, changes models, and continues supervised sessions.
+
+- <a id="thread-bindings-and-model-changes"></a>[Thread bindings and model changes](/plugins/codex-harness-runtime/threads#thread-bindings-and-model-changes)
+- <a id="supervision-and-safe-continuation"></a>[Supervision and safe continuation](/plugins/codex-harness-runtime/threads#supervision-and-safe-continuation)
+
+### Codex replies and final answers
+
+[Codex replies and final answers](/plugins/codex-harness-runtime/replies) — Visible reply delivery, heartbeat turns, and bounded final-answer recovery.
+
+- <a id="visible-replies-and-heartbeats"></a>[Visible replies and scheduled turns](/plugins/codex-harness-runtime/replies#visible-replies-and-heartbeats)
+- <a id="final-answers-after-settled-tool-work"></a>[Final answers after settled tool work](/plugins/codex-harness-runtime/replies#final-answers-after-settled-tool-work)
+
+### Codex hook boundaries
+
+[Codex hook boundaries](/plugins/codex-harness-runtime/hooks) — Which hook layer owns each Codex turn event, and what the native hook relay can do.
+
+- <a id="hook-boundaries"></a>[Hook boundaries](/plugins/codex-harness-runtime/hooks#hook-boundaries)
+
+### Codex sandbox process streaming
+
+[Codex sandbox process streaming](/plugins/codex-harness-runtime/sandbox-streaming) — Experimental native sandbox execution streaming and node-backed remote exec.
+
+- <a id="experimental-sandbox-process-streaming"></a>[Experimental sandbox process streaming](/plugins/codex-harness-runtime/sandbox-streaming#experimental-sandbox-process-streaming)
+
+### Codex runtime v1 support contract
+
+[Codex runtime v1 support contract](/plugins/codex-harness-runtime/v1-support-contract) — What is and is not supported in Codex runtime v1, with the reason for each boundary.
+
+- <a id="v1-support-contract"></a>[V1 support contract](/plugins/codex-harness-runtime/v1-support-contract#v1-support-contract)
+
+### Codex native permissions and elicitations
+
+[Codex native permissions and elicitations](/plugins/codex-harness-runtime/permissions) — Native permission decisions, remembered approvals, and MCP elicitation limits.
+
+- <a id="native-permissions-and-mcp-elicitations"></a>[Native permissions and MCP elicitations](/plugins/codex-harness-runtime/permissions#native-permissions-and-mcp-elicitations)
+
+### Codex queue steering and feedback upload
+
+[Codex queue steering and feedback upload](/plugins/codex-harness-runtime/queue-and-feedback) — Active-run queue steering on Codex turns and the Codex feedback upload path.
+
+- <a id="queue-steering"></a>[Queue steering](/plugins/codex-harness-runtime/queue-and-feedback#queue-steering)
+- <a id="codex-feedback-upload"></a>[Codex feedback upload](/plugins/codex-harness-runtime/queue-and-feedback#codex-feedback-upload)
+
+### Codex compaction and transcript mirror
+
+[Codex compaction and transcript mirror](/plugins/codex-harness-runtime/compaction) — Native Codex compaction, the OpenClaw transcript mirror, and continuity projection.
+
+- <a id="compaction-and-transcript-mirror"></a>[Compaction and transcript mirror](/plugins/codex-harness-runtime/compaction#compaction-and-transcript-mirror)
 
 ## Related
 
 - [Codex harness](/plugins/codex-harness)
 - [Codex harness reference](/plugins/codex-harness-reference)
+- [Codex supervision](/plugins/codex-supervision)
 - [Native Codex plugins](/plugins/codex-native-plugins)
 - [Plugin hooks](/plugins/hooks)
 - [Agent harness plugins](/plugins/sdk-agent-harness)
+- [Agent runtimes](/concepts/agent-runtimes)
 - [Diagnostics export](/gateway/diagnostics)
 - [Trajectory export](/tools/trajectory)
+- [ACP agents](/tools/acp-agents) — how ACP agents are configured and bound

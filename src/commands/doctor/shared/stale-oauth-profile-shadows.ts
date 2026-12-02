@@ -1,24 +1,29 @@
+// Doctor cleanup for per-agent OAuth profiles shadowing fresher main-agent credentials.
 import fs from "node:fs/promises";
 import path from "node:path";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { resolveAgentDir, listAgentEntries } from "../../../agents/agent-scope.js";
+import { hasUsableOAuthCredential } from "../../../agents/auth-profiles/credential-state.js";
 import {
-  resolveAgentDir,
-  resolveDefaultAgentDir,
-  listAgentEntries,
-} from "../../../agents/agent-scope.js";
-import { AUTH_STORE_LOCK_OPTIONS } from "../../../agents/auth-profiles/constants.js";
+  isLegacyOAuthRef,
+  LEGACY_OAUTH_REF_PROVIDER,
+} from "../../../agents/auth-profiles/legacy-oauth-ref.js";
 import {
   areOAuthCredentialsEquivalent,
-  hasUsableOAuthCredential,
   isSafeToAdoptMainStoreOAuthIdentity,
 } from "../../../agents/auth-profiles/oauth-shared.js";
-import { resolveAuthStorePath } from "../../../agents/auth-profiles/paths.js";
-import { loadPersistedAuthProfileStore } from "../../../agents/auth-profiles/persisted.js";
-import { saveAuthProfileStore } from "../../../agents/auth-profiles/store.js";
+import {
+  loadPersistedAuthProfileStore,
+  loadPersistedSharedAuthProfileStore,
+} from "../../../agents/auth-profiles/persisted.js";
+import { resolveSharedMainAuthAgentDir } from "../../../agents/auth-profiles/shared-main-dir.js";
+import { updateAuthProfileStoreWithLock } from "../../../agents/auth-profiles/store-runtime.js";
 import type { AuthProfileStore, OAuthCredential } from "../../../agents/auth-profiles/types.js";
 import { resolveStateDir } from "../../../config/paths.js";
 import type { OpenClawConfig } from "../../../config/types.openclaw.js";
-import { withFileLock } from "../../../infra/file-lock.js";
+import { hasErrnoCode } from "../../../infra/errno.js";
 import { shortenHomePath } from "../../../utils.js";
+import { resolveLegacyAuthProfilesPath as resolveAuthStorePath } from "../../doctor-auth-legacy-paths.js";
 
 type StaleOAuthProfileShadow = {
   agentDir: string;
@@ -26,81 +31,63 @@ type StaleOAuthProfileShadow = {
   profileId: string;
 };
 
-const LEGACY_OAUTH_REF_SOURCE = "openclaw-credentials";
-const LEGACY_OAUTH_REF_PROVIDER = "openai-codex";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
-}
-
-function isLegacyOAuthRef(value: unknown): boolean {
-  return (
-    isRecord(value) &&
-    value.source === LEGACY_OAUTH_REF_SOURCE &&
-    value.provider === LEGACY_OAUTH_REF_PROVIDER &&
-    typeof value.id === "string" &&
-    /^[a-f0-9]{32}$/.test(value.id)
-  );
-}
-
 async function loadRawAuthProfileStore(authPath: string): Promise<Record<string, unknown> | null> {
   try {
     const raw = JSON.parse(await fs.readFile(authPath, "utf8")) as unknown;
-    return isRecord(raw) ? raw : null;
-  } catch {
-    return null;
+    if (!isRecord(raw)) {
+      throw new Error("Expected an auth profile store object");
+    }
+    return raw;
+  } catch (error) {
+    if (hasErrnoCode(error, "ENOENT")) {
+      return null;
+    }
+    throw new Error(
+      `Cannot read legacy auth profile store ${shortenHomePath(authPath)}; skipped OAuth shadow cleanup. Inspect or restore the file and rerun doctor.`,
+      { cause: error },
+    );
   }
 }
 
 function hasLegacyOAuthSidecarRef(raw: Record<string, unknown> | null, profileId: string): boolean {
-  if (!raw || !isRecord(raw.profiles)) {
-    return false;
-  }
-  const profile = raw.profiles[profileId];
-  if (!isRecord(profile)) {
-    return false;
-  }
-  // Removal-only guard for #79006 sidecar OAuth profiles. Do not add OS-level
-  // keychain integrations; doctor must migrate these profiles, not delete them.
+  const profile = raw && isRecord(raw.profiles) ? raw.profiles[profileId] : undefined;
+  // Sidecar-backed profiles need legacy migration, never shadow cleanup.
   return (
+    isRecord(profile) &&
     profile.type === "oauth" &&
     profile.provider === LEGACY_OAUTH_REF_PROVIDER &&
     isLegacyOAuthRef(profile.oauthRef)
   );
 }
 
-async function pathExists(targetPath: string): Promise<boolean> {
-  try {
-    await fs.lstat(targetPath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function collectStateAgentDirs(env: NodeJS.ProcessEnv): Promise<string[]> {
-  const agentsRoot = path.join(resolveStateDir(env), "agents");
-  const entries = await fs.readdir(agentsRoot, { withFileTypes: true }).catch(() => []);
-  return entries
-    .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
-    .map((entry) => path.join(agentsRoot, entry.name, "agent"));
-}
-
 async function collectCandidateAgentDirs(
   cfg: OpenClawConfig,
   env: NodeJS.ProcessEnv,
-): Promise<string[]> {
+): Promise<{ dirs: string[]; warnings: string[] }> {
   const dirs = new Set<string>();
+  const warnings: string[] = [];
   for (const entry of listAgentEntries(cfg)) {
     const id = entry.id?.trim();
     if (id) {
       dirs.add(path.resolve(resolveAgentDir(cfg, id, env)));
     }
   }
-  for (const agentDir of await collectStateAgentDirs(env)) {
-    dirs.add(path.resolve(agentDir));
+  const agentsRoot = path.join(resolveStateDir(env), "agents");
+  try {
+    const entries = await fs.readdir(agentsRoot, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isDirectory() || entry.isSymbolicLink()) {
+        dirs.add(path.resolve(agentsRoot, entry.name, "agent"));
+      }
+    }
+  } catch (error) {
+    if (!hasErrnoCode(error, "ENOENT")) {
+      warnings.push(
+        `Cannot list agent directories under ${shortenHomePath(agentsRoot)}; additional directory discovery was skipped. Inspect permissions and rerun doctor.`,
+      );
+    }
   }
-  return [...dirs].toSorted((left, right) => left.localeCompare(right));
+  return { dirs: [...dirs].toSorted((left, right) => left.localeCompare(right)), warnings };
 }
 
 function shouldRemoveLocalOAuthShadow(params: {
@@ -109,7 +96,7 @@ function shouldRemoveLocalOAuthShadow(params: {
   now: number;
 }): boolean {
   const { local, main, now } = params;
-  if (!main || main.type !== "oauth" || local.provider !== main.provider) {
+  if (!main || isLegacyOAuthRef(local.oauthRef) || local.provider !== main.provider) {
     return false;
   }
   if (!isSafeToAdoptMainStoreOAuthIdentity(local, main)) {
@@ -118,10 +105,10 @@ function shouldRemoveLocalOAuthShadow(params: {
   if (areOAuthCredentialsEquivalent(local, main)) {
     return true;
   }
-  if (!hasUsableOAuthCredential(main, now)) {
+  if (!hasUsableOAuthCredential(main, { now })) {
     return false;
   }
-  if (!hasUsableOAuthCredential(local, now)) {
+  if (!hasUsableOAuthCredential(local, { now })) {
     return true;
   }
   const localExpires = Number.isFinite(local.expires) ? local.expires : 0;
@@ -129,35 +116,43 @@ function shouldRemoveLocalOAuthShadow(params: {
   return mainExpires >= localExpires;
 }
 
+/** Find local OAuth profiles that safely inherit fresher main-agent credentials instead. */
 export async function scanStaleOAuthProfileShadows(params: {
   cfg: OpenClawConfig;
   env?: NodeJS.ProcessEnv;
   now?: number;
-}): Promise<StaleOAuthProfileShadow[]> {
+}): Promise<{ hits: StaleOAuthProfileShadow[]; warnings: string[] }> {
   const env = params.env ?? process.env;
   const now = params.now ?? Date.now();
-  const mainAgentDir = resolveDefaultAgentDir({}, env);
-  const mainAuthPath = path.resolve(resolveAuthStorePath(mainAgentDir));
-  const mainStore = loadPersistedAuthProfileStore(mainAgentDir);
+  const mainAuthPath = path.resolve(resolveAuthStorePath(resolveSharedMainAuthAgentDir(env)));
+  const mainStore = loadPersistedSharedAuthProfileStore(env);
   if (!mainStore) {
-    return [];
+    return { hits: [], warnings: [] };
   }
   const hits: StaleOAuthProfileShadow[] = [];
-  for (const agentDir of await collectCandidateAgentDirs(params.cfg, env)) {
+  const warnings: string[] = [];
+  const { dirs: candidateDirs, warnings: dirWarnings } = await collectCandidateAgentDirs(
+    params.cfg,
+    env,
+  );
+  warnings.push(...dirWarnings);
+  for (const agentDir of candidateDirs) {
     const authPath = path.resolve(resolveAuthStorePath(agentDir));
-    if (authPath === mainAuthPath || !(await pathExists(authPath))) {
+    if (authPath === mainAuthPath) {
       continue;
     }
-    const rawLocalStore = await loadRawAuthProfileStore(authPath);
+    const rawLocalStore = await loadRawAuthProfileStore(authPath).catch((error: unknown) => {
+      warnings.push(String(error));
+    });
+    if (rawLocalStore === undefined) {
+      continue;
+    }
     const localStore = loadPersistedAuthProfileStore(agentDir);
     if (!localStore) {
       continue;
     }
     for (const [profileId, local] of Object.entries(localStore.profiles)) {
-      if (local.type !== "oauth") {
-        continue;
-      }
-      if (hasLegacyOAuthSidecarRef(rawLocalStore, profileId)) {
+      if (local.type !== "oauth" || hasLegacyOAuthSidecarRef(rawLocalStore, profileId)) {
         continue;
       }
       const main = mainStore.profiles[profileId];
@@ -172,7 +167,7 @@ export async function scanStaleOAuthProfileShadows(params: {
       }
     }
   }
-  return hits;
+  return { hits, warnings };
 }
 
 function removeStaleProfilesFromStore(params: {
@@ -180,10 +175,9 @@ function removeStaleProfilesFromStore(params: {
   mainStore: AuthProfileStore;
   profileIds: Set<string>;
   now: number;
-}): { store: AuthProfileStore; removedProfileIds: string[] } {
+}): string[] {
   const removedProfileIds: string[] = [];
-  const profiles = { ...params.store.profiles };
-  const usageStats = params.store.usageStats ? { ...params.store.usageStats } : undefined;
+  const { profiles, usageStats, lastGood } = params.store;
   for (const profileId of params.profileIds) {
     const local = profiles[profileId];
     const main = params.mainStore.profiles[profileId];
@@ -198,70 +192,25 @@ function removeStaleProfilesFromStore(params: {
       continue;
     }
     delete profiles[profileId];
-    if (usageStats) {
-      delete usageStats[profileId];
+    delete usageStats?.[profileId];
+    if (lastGood) {
+      for (const [provider, lastGoodProfileId] of Object.entries(lastGood)) {
+        if (lastGoodProfileId === profileId) {
+          delete lastGood[provider];
+        }
+      }
     }
     removedProfileIds.push(profileId);
   }
-  return {
-    store: {
-      ...params.store,
-      profiles,
-      ...(usageStats && Object.keys(usageStats).length > 0
-        ? { usageStats }
-        : { usageStats: undefined }),
-    },
-    removedProfileIds,
-  };
+  if (removedProfileIds.length > 0) {
+    params.store.usageStats =
+      usageStats && Object.keys(usageStats).length > 0 ? usageStats : undefined;
+    params.store.lastGood = lastGood && Object.keys(lastGood).length > 0 ? lastGood : undefined;
+  }
+  return removedProfileIds;
 }
 
-function formatProfileList(profileIds: string[]): string {
-  return profileIds.length === 1 ? profileIds[0] : `${profileIds.length} profiles`;
-}
-
-async function repairStaleOAuthProfilesForAgent(params: {
-  agentDir: string;
-  mainStore: AuthProfileStore;
-  profileIds: Set<string>;
-  now: number;
-}): Promise<
-  { status: "changed"; removedProfileIds: string[] } | { status: "missing" | "unchanged" }
-> {
-  return await withFileLock(
-    resolveAuthStorePath(params.agentDir),
-    AUTH_STORE_LOCK_OPTIONS,
-    async () => {
-      const store = loadPersistedAuthProfileStore(params.agentDir);
-      if (!store) {
-        return { status: "missing" };
-      }
-      const rawStore = await loadRawAuthProfileStore(resolveAuthStorePath(params.agentDir));
-      const profileIds = new Set(
-        [...params.profileIds].filter(
-          (profileId) => !hasLegacyOAuthSidecarRef(rawStore, profileId),
-        ),
-      );
-      if (profileIds.size === 0) {
-        return { status: "unchanged" };
-      }
-      const result = removeStaleProfilesFromStore({
-        store,
-        mainStore: params.mainStore,
-        profileIds,
-        now: params.now,
-      });
-      if (result.removedProfileIds.length === 0) {
-        return { status: "unchanged" };
-      }
-      saveAuthProfileStore(result.store, params.agentDir);
-      return {
-        status: "changed",
-        removedProfileIds: result.removedProfileIds,
-      };
-    },
-  );
-}
-
+/** Format warnings for stale per-agent OAuth profile shadows. */
 export function collectStaleOAuthProfileShadowWarnings(params: {
   hits: StaleOAuthProfileShadow[];
   doctorFixCommand: string;
@@ -272,40 +221,50 @@ export function collectStaleOAuthProfileShadowWarnings(params: {
   );
 }
 
+/** Remove stale per-agent OAuth profile shadows after rechecking each locked store. */
 export async function repairStaleOAuthProfileShadows(params: {
   cfg: OpenClawConfig;
   env?: NodeJS.ProcessEnv;
-  now?: number;
 }): Promise<{ changes: string[]; warnings: string[] }> {
   const env = params.env ?? process.env;
-  const now = params.now ?? Date.now();
-  const hits = await scanStaleOAuthProfileShadows({ ...params, env, now });
+  const now = Date.now();
+  const { hits, warnings } = await scanStaleOAuthProfileShadows({ ...params, env, now });
   const changes: string[] = [];
-  const warnings: string[] = [];
-  const byAgentDir = new Map<string, StaleOAuthProfileShadow[]>();
+  const byAgentDir = new Map<string, Set<string>>();
   for (const hit of hits) {
-    const existing = byAgentDir.get(hit.agentDir) ?? [];
-    existing.push(hit);
-    byAgentDir.set(hit.agentDir, existing);
+    const profileIds = byAgentDir.get(hit.agentDir) ?? new Set<string>();
+    profileIds.add(hit.profileId);
+    byAgentDir.set(hit.agentDir, profileIds);
   }
-  for (const [agentDir, agentHits] of byAgentDir) {
-    const mainStore = loadPersistedAuthProfileStore(resolveDefaultAgentDir({}, env));
+  for (const [agentDir, profileIds] of byAgentDir) {
+    const mainStore = loadPersistedSharedAuthProfileStore(env);
     if (!mainStore) {
       continue;
     }
-    const profileIds = new Set(agentHits.map((hit) => hit.profileId));
     try {
-      const repair = await repairStaleOAuthProfilesForAgent({
+      const rawStore = await loadRawAuthProfileStore(resolveAuthStorePath(agentDir));
+      const removableIds = new Set(
+        [...profileIds].filter((profileId) => !hasLegacyOAuthSidecarRef(rawStore, profileId)),
+      );
+      if (removableIds.size === 0 || !loadPersistedAuthProfileStore(agentDir)) {
+        continue;
+      }
+      let removedProfileIds: string[] = [];
+      await updateAuthProfileStoreWithLock({
         agentDir,
-        mainStore,
-        profileIds,
-        now,
+        updater: (store) => {
+          removedProfileIds = removeStaleProfilesFromStore({
+            store,
+            mainStore,
+            profileIds: removableIds,
+            now,
+          });
+          return removedProfileIds.length > 0;
+        },
       });
-      if (repair.status === "changed") {
+      if (removedProfileIds.length > 0) {
         changes.push(
-          `Removed stale OAuth auth profile shadow ${formatProfileList(
-            repair.removedProfileIds.toSorted(),
-          )} from ${shortenHomePath(resolveAuthStorePath(agentDir))}; this agent now inherits main auth.`,
+          `Removed stale OAuth auth profile shadow ${removedProfileIds.length === 1 ? removedProfileIds[0] : `${removedProfileIds.length} profiles`} from ${shortenHomePath(resolveAuthStorePath(agentDir))}; this agent now inherits main auth.`,
         );
       }
     } catch (error) {
@@ -318,9 +277,3 @@ export async function repairStaleOAuthProfileShadows(params: {
   }
   return { changes, warnings };
 }
-
-export const __testing = {
-  removeStaleProfilesFromStore,
-  repairStaleOAuthProfilesForAgent,
-  shouldRemoveLocalOAuthShadow,
-};

@@ -1,21 +1,29 @@
-import { describeAccountSnapshot } from "openclaw/plugin-sdk/account-helpers";
-import { formatNormalizedAllowFromEntries } from "openclaw/plugin-sdk/allow-from";
-import {
-  adaptScopedAccountAccessor,
-  createScopedChannelConfigAdapter,
-} from "openclaw/plugin-sdk/channel-config-helpers";
-import type { ChannelMessageActionName } from "openclaw/plugin-sdk/channel-contract";
+import { DEFAULT_ACCOUNT_ID } from "openclaw/plugin-sdk/account-id";
+import { CHANNEL_APPROVAL_NATIVE_RUNTIME_CONTEXT_CAPABILITY } from "openclaw/plugin-sdk/approval-handler-adapter-runtime";
+import type { ChannelStatusIssue } from "openclaw/plugin-sdk/channel-contract";
 import { createChatChannelPlugin } from "openclaw/plugin-sdk/channel-core";
+import {
+  createAccountStatusSink,
+  runPassiveAccountLifecycle,
+} from "openclaw/plugin-sdk/channel-outbound";
+import { registerChannelRuntimeContext } from "openclaw/plugin-sdk/channel-runtime-context";
 import { buildPassiveProbedChannelStatusSummary } from "openclaw/plugin-sdk/extension-shared";
+import { channelBlockedPatch } from "openclaw/plugin-sdk/gateway-runtime";
 import { createLazyRuntimeNamedExport } from "openclaw/plugin-sdk/lazy-runtime";
 import {
   createComputedAccountStatusAdapter,
   createDefaultChannelRuntimeState,
 } from "openclaw/plugin-sdk/status-helpers";
-import { extractToolSend } from "openclaw/plugin-sdk/tool-send";
-import { googleChatApprovalAuth } from "./approval-auth.js";
+import { buildChannelConfigSchema, GoogleChatConfigSchema } from "../config-api.js";
+import type { ResolvedGoogleChatAccount } from "./accounts.js";
+import { resolveGoogleChatDirectTarget } from "./approval-auth.js";
 import {
-  formatAllowFromEntry,
+  googleChatApprovalCapability,
+  isGoogleChatNativeApprovalClientEnabled,
+  shouldSuppressLocalGoogleChatExecApprovalPrompt,
+} from "./approval-native.js";
+import { googlechatSetupPlugin, GOOGLECHAT_CHANNEL_ID } from "./channel-base.js";
+import {
   googlechatDirectoryAdapter,
   googlechatGroupsAdapter,
   googlechatMessageAdapter,
@@ -25,139 +33,32 @@ import {
   googlechatThreadingAdapter,
 } from "./channel.adapters.js";
 import {
-  buildChannelConfigSchema,
-  DEFAULT_ACCOUNT_ID,
-  GoogleChatConfigSchema,
-  isGoogleChatSpaceTarget,
-  isGoogleChatUserTarget,
-  listGoogleChatAccountIds,
-  normalizeGoogleChatTarget,
-  type GoogleChatConfigAccessorAccount,
-  resolveGoogleChatConfigAccessorAccount,
-  resolveDefaultGoogleChatAccountId,
-  resolveGoogleChatAccount,
-  type ChannelMessageActionAdapter,
-  type ChannelStatusIssue,
-  type ResolvedGoogleChatAccount,
-} from "./channel.deps.runtime.js";
-import {
   legacyConfigRules as GOOGLECHAT_LEGACY_CONFIG_RULES,
   normalizeCompatibilityConfig as normalizeGoogleChatCompatibilityConfig,
 } from "./doctor-contract.js";
 import { collectGoogleChatMutableAllowlistWarnings } from "./doctor.js";
-import { startGoogleChatGatewayAccount } from "./gateway.js";
+import { googlechatMessageActions } from "./message-tool-api.js";
 import { collectRuntimeConfigAssignments, secretTargetRegistryEntries } from "./secret-contract.js";
-import { googlechatSetupAdapter } from "./setup-core.js";
-import { googlechatSetupWizard } from "./setup-surface.js";
+import {
+  isGoogleChatSpaceTarget,
+  isGoogleChatUserTarget,
+  normalizeGoogleChatTarget,
+  resolveGoogleChatOutboundSessionRoute,
+} from "./targets.js";
 
 const loadGoogleChatChannelRuntime = createLazyRuntimeNamedExport(
   () => import("./channel.runtime.js"),
   "googleChatChannelRuntime",
 );
 
-const meta = {
-  id: "googlechat",
-  label: "Google Chat",
-  selectionLabel: "Google Chat (Chat API)",
-  docsPath: "/channels/googlechat",
-  docsLabel: "googlechat",
-  blurb: "Google Workspace Chat app with HTTP webhook.",
-  aliases: ["gchat", "google-chat"],
-  order: 55,
-  detailLabel: "Google Chat",
-  systemImage: "message.badge",
-  markdownCapable: true,
-};
-
-const googleChatConfigAdapter = createScopedChannelConfigAdapter<
-  ResolvedGoogleChatAccount,
-  GoogleChatConfigAccessorAccount
->({
-  sectionKey: "googlechat",
-  listAccountIds: listGoogleChatAccountIds,
-  resolveAccount: adaptScopedAccountAccessor(resolveGoogleChatAccount),
-  resolveAccessorAccount: resolveGoogleChatConfigAccessorAccount,
-  defaultAccountId: resolveDefaultGoogleChatAccountId,
-  clearBaseFields: [
-    "serviceAccount",
-    "serviceAccountFile",
-    "audienceType",
-    "audience",
-    "webhookPath",
-    "webhookUrl",
-    "botUser",
-    "name",
-  ],
-  resolveAllowFrom: (account) => account.config.dm?.allowFrom,
-  formatAllowFrom: (allowFrom) =>
-    formatNormalizedAllowFromEntries({
-      allowFrom,
-      normalizeEntry: formatAllowFromEntry,
-    }),
-  resolveDefaultTo: (account) => account.config.defaultTo,
-});
-
-const googlechatActions: ChannelMessageActionAdapter = {
-  describeMessageTool: ({ cfg, accountId }) => {
-    const accounts = accountId
-      ? [resolveGoogleChatAccount({ cfg, accountId })].filter(
-          (account) => account.enabled && account.credentialSource !== "none",
-        )
-      : listGoogleChatAccountIds(cfg)
-          .map((id) => resolveGoogleChatAccount({ cfg, accountId: id }))
-          .filter((account) => account.enabled && account.credentialSource !== "none");
-    if (accounts.length === 0) {
-      return null;
-    }
-    const actions = new Set<ChannelMessageActionName>(["send", "upload-file"]);
-    if (accounts.some((account) => account.config.actions?.reactions !== false)) {
-      actions.add("react");
-      actions.add("reactions");
-    }
-    return { actions: Array.from(actions) };
-  },
-  extractToolSend: ({ args }) => extractToolSend(args, "sendMessage"),
-  handleAction: async (ctx) => {
-    const { googlechatMessageActions } = await import("./actions.js");
-    if (!googlechatMessageActions.handleAction) {
-      throw new Error("Google Chat actions are not available.");
-    }
-    return await googlechatMessageActions.handleAction(ctx);
-  },
-};
+const UNRESOLVED_WEBHOOK_URL_ERROR =
+  "Invalid webhookUrl: expected an absolute URL such as https://chat.example.com/googlechat. No inbound webhook route was registered.";
 
 export const googlechatPlugin = createChatChannelPlugin({
   base: {
-    id: "googlechat",
-    meta: { ...meta },
-    setup: googlechatSetupAdapter,
-    setupWizard: googlechatSetupWizard,
-    capabilities: {
-      chatTypes: ["direct", "group", "thread"],
-      reactions: true,
-      threads: true,
-      media: true,
-      nativeCommands: false,
-      blockStreaming: true,
-    },
-    streaming: {
-      blockStreamingCoalesceDefaults: { minChars: 1500, idleMs: 1000 },
-    },
-    reload: { configPrefixes: ["channels.googlechat"] },
+    ...googlechatSetupPlugin,
     configSchema: buildChannelConfigSchema(GoogleChatConfigSchema),
-    config: {
-      ...googleChatConfigAdapter,
-      isConfigured: (account) => account.credentialSource !== "none",
-      describeAccount: (account) =>
-        describeAccountSnapshot({
-          account,
-          configured: account.credentialSource !== "none",
-          extra: {
-            credentialSource: account.credentialSource,
-          },
-        }),
-    },
-    approvalCapability: googleChatApprovalAuth,
+    approvalCapability: googleChatApprovalCapability,
     secrets: {
       secretTargetRegistryEntries,
       collectRuntimeConfigAssignments,
@@ -165,7 +66,20 @@ export const googlechatPlugin = createChatChannelPlugin({
     groups: googlechatGroupsAdapter,
     messaging: {
       targetPrefixes: ["googlechat", "google-chat", "gchat"],
+      targetIdComparison: "case-sensitive",
       normalizeTarget: normalizeGoogleChatTarget,
+      resolveDirectTarget: resolveGoogleChatDirectTarget,
+      inferTargetChatType: ({ to }) => {
+        const target = normalizeGoogleChatTarget(to);
+        if (!target) {
+          return undefined;
+        }
+        if (isGoogleChatUserTarget(target)) {
+          return "direct";
+        }
+        return isGoogleChatSpaceTarget(target) ? "group" : undefined;
+      },
+      resolveOutboundSessionRoute: resolveGoogleChatOutboundSessionRoute,
       targetResolver: {
         looksLikeId: (raw, normalized) => {
           const value = normalized ?? raw.trim();
@@ -178,7 +92,7 @@ export const googlechatPlugin = createChatChannelPlugin({
     message: googlechatMessageAdapter,
     resolver: {
       resolveTargets: async ({ inputs, kind }) => {
-        const resolved = inputs.map((input) => {
+        return inputs.map((input) => {
           const normalized = normalizeGoogleChatTarget(input);
           if (!normalized) {
             return { input, resolved: false, note: "empty target" };
@@ -195,12 +109,11 @@ export const googlechatPlugin = createChatChannelPlugin({
             note: "use spaces/{space} or users/{user}",
           };
         });
-        return resolved;
       },
     },
-    actions: googlechatActions,
+    actions: googlechatMessageActions,
     doctor: {
-      dmAllowFromMode: "nestedOnly",
+      dmAllowFromMode: "topOnly",
       groupModel: "route",
       groupAllowFromFallbackToAllowFrom: false,
       warnOnEmptyGroupSenderAllowlist: false,
@@ -212,32 +125,27 @@ export const googlechatPlugin = createChatChannelPlugin({
       defaultRuntime: createDefaultChannelRuntimeState(DEFAULT_ACCOUNT_ID),
       collectStatusIssues: (accounts): ChannelStatusIssue[] =>
         accounts.flatMap((entry) => {
-          const accountId = entry.accountId ?? DEFAULT_ACCOUNT_ID;
-          const enabled = entry.enabled !== false;
-          const configured = entry.configured === true;
-          if (!enabled || !configured) {
+          if (entry.enabled === false || entry.configured !== true) {
             return [];
           }
-          const issues: ChannelStatusIssue[] = [];
-          if (!entry.audience) {
-            issues.push({
-              channel: "googlechat",
-              accountId,
-              kind: "config",
-              message: "Google Chat audience is missing (set channels.googlechat.audience).",
-              fix: "Set channels.googlechat.audienceType and channels.googlechat.audience.",
-            });
-          }
-          if (!entry.audienceType) {
-            issues.push({
-              channel: "googlechat",
-              accountId,
-              kind: "config",
-              message: "Google Chat audienceType is missing (app-url or project-number).",
-              fix: "Set channels.googlechat.audienceType and channels.googlechat.audience.",
-            });
-          }
-          return issues;
+          return [
+            !entry.audience &&
+              "Google Chat audience is missing (set channels.googlechat.audience).",
+            !entry.audienceType &&
+              "Google Chat audienceType is missing (app-url or project-number).",
+          ].flatMap((message): ChannelStatusIssue[] =>
+            message
+              ? [
+                  {
+                    channel: GOOGLECHAT_CHANNEL_ID,
+                    accountId: entry.accountId ?? DEFAULT_ACCOUNT_ID,
+                    kind: "config",
+                    message,
+                    fix: "Set channels.googlechat.audienceType and channels.googlechat.audience.",
+                  },
+                ]
+              : [],
+          );
         }),
       buildChannelSummary: ({ snapshot }) =>
         buildPassiveProbedChannelStatusSummary(snapshot, {
@@ -256,16 +164,79 @@ export const googlechatPlugin = createChatChannelPlugin({
         configured: account.credentialSource !== "none",
         extra: {
           credentialSource: account.credentialSource,
+          tokenStatus: account.tokenStatus,
           audienceType: account.config.audienceType,
           audience: account.config.audience,
           webhookPath: account.config.webhookPath,
           webhookUrl: account.config.webhookUrl,
-          dmPolicy: account.config.dm?.policy ?? "pairing",
+          dmPolicy: account.config.dmPolicy ?? "pairing",
         },
       }),
     }),
     gateway: {
-      startAccount: startGoogleChatGatewayAccount,
+      startAccount: async (ctx) => {
+        const account = ctx.account;
+        const statusSink = createAccountStatusSink({
+          accountId: account.accountId,
+          setStatus: ctx.setStatus,
+        });
+        ctx.log?.info?.(`[${account.accountId}] starting Google Chat webhook`);
+        const { resolveGoogleChatWebhookPath, startGoogleChatMonitor } =
+          await loadGoogleChatChannelRuntime();
+        // An unparseable webhookUrl resolves to no path, and the monitor bails before it
+        // creates ingress or registers the HTTP route. Reporting the default path instead
+        // would advertise a route nothing binds, and this channel never sets `connected`,
+        // so health evaluation would read "healthy" for the lifetime of the process.
+        // The status store patch-merges, so the blocked branch clears `webhookPath`
+        // explicitly: a restart with broken config must not keep the previous run's path.
+        const webhookPath = resolveGoogleChatWebhookPath(account.config);
+        statusSink({
+          running: true,
+          lastStartAt: Date.now(),
+          ...(webhookPath
+            ? { webhookPath, lifecycle: "starting" as const }
+            : channelBlockedPatch(UNRESOLVED_WEBHOOK_URL_ERROR, {
+                webhookPath: undefined,
+              })),
+          audienceType: account.config.audienceType,
+          audience: account.config.audience,
+        });
+        if (
+          isGoogleChatNativeApprovalClientEnabled({
+            cfg: ctx.cfg,
+            accountId: account.accountId,
+          })
+        ) {
+          registerChannelRuntimeContext({
+            channelRuntime: ctx.channelRuntime,
+            channelId: "googlechat",
+            accountId: account.accountId,
+            capability: CHANNEL_APPROVAL_NATIVE_RUNTIME_CONTEXT_CAPABILITY,
+            context: { account },
+            abortSignal: ctx.abortSignal,
+          });
+        }
+        try {
+          await runPassiveAccountLifecycle({
+            abortSignal: ctx.abortSignal,
+            start: async () =>
+              await startGoogleChatMonitor({
+                account,
+                config: ctx.cfg,
+                runtime: ctx.runtime,
+                abortSignal: ctx.abortSignal,
+                webhookPath: account.config.webhookPath,
+                webhookUrl: account.config.webhookUrl,
+                statusSink,
+              }),
+            stop: async (unregister) => {
+              await unregister?.();
+            },
+          });
+        } finally {
+          statusSink({ running: false, lastStopAt: Date.now() });
+        }
+      },
     },
   },
   pairing: {
@@ -273,5 +244,11 @@ export const googlechatPlugin = createChatChannelPlugin({
   },
   security: googlechatSecurityAdapter,
   threading: googlechatThreadingAdapter,
-  outbound: googlechatOutboundAdapter,
+  outbound: {
+    ...googlechatOutboundAdapter,
+    base: {
+      ...googlechatOutboundAdapter.base,
+      shouldSuppressLocalPayloadPrompt: shouldSuppressLocalGoogleChatExecApprovalPrompt,
+    },
+  },
 });

@@ -1,21 +1,62 @@
-import { describe, expect, it } from "vitest";
-import { formatAuthDoctorHint } from "./auth-profiles/doctor.js";
-import type { AuthProfileStore } from "./auth-profiles/types.js";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { ProviderPlugin } from "../plugins/types.js";
 
-const EMPTY_STORE: AuthProfileStore = {
-  version: 1,
-  profiles: {},
-};
+const { buildAuthDoctorHint, withProviderRuntimePlugin } = vi.hoisted(() => ({
+  buildAuthDoctorHint: vi.fn(),
+  withProviderRuntimePlugin: vi.fn(),
+}));
+
+// mock-isolation: Exercise hint selection without discovering the host's installed providers.
+vi.mock("../plugins/provider-hook-runtime.js", () => ({
+  withProviderRuntimePlugin,
+}));
+
+import { formatAuthDoctorHint } from "./auth-profiles/doctor.js";
 
 describe("formatAuthDoctorHint", () => {
-  it("guides removed qwen portal users to model studio onboarding", async () => {
+  beforeEach(() => {
+    buildAuthDoctorHint.mockReset().mockResolvedValue(undefined);
+    withProviderRuntimePlugin
+      .mockReset()
+      .mockImplementation(
+        async <T>(_params: unknown, run: (provider: ProviderPlugin) => Promise<T>) =>
+          run({ id: "demo", label: "Demo", auth: [], buildAuthDoctorHint }),
+      );
+  });
+
+  it("guides legacy qwen portal oauth profiles to re-authenticate", async () => {
     const hint = await formatAuthDoctorHint({
-      store: EMPTY_STORE,
+      store: {
+        version: 1,
+        profiles: {
+          "qwen-portal-auth": {
+            type: "oauth",
+            provider: "qwen-portal",
+            access: "old-access",
+            refresh: "old-refresh",
+            expires: 0,
+          },
+        },
+      },
       provider: "qwen-portal",
+      profileId: "qwen-portal-auth",
     });
 
     expect(hint).toBe(
-      "Qwen OAuth via portal.qwen.ai has been deprecated. Please migrate to Qwen Cloud Coding Plan. Run: openclaw onboard --auth-choice qwen-api-key (or qwen-api-key-cn for the China endpoint). Legacy modelstudio auth-choice ids still work.",
+      "Legacy Qwen Portal OAuth profiles are not refreshable. Re-authenticate with a current Qwen API key: openclaw onboard --auth-choice qwen-api-key.",
     );
+    expect(withProviderRuntimePlugin).not.toHaveBeenCalled();
+  });
+
+  it("delegates other provider hints to the provider plugin", async () => {
+    buildAuthDoctorHint.mockResolvedValueOnce("Provider-owned repair");
+
+    await expect(
+      formatAuthDoctorHint({
+        store: { version: 1, profiles: {} },
+        provider: "demo",
+      }),
+    ).resolves.toBe("Provider-owned repair");
+    expect(buildAuthDoctorHint).toHaveBeenCalledOnce();
   });
 });

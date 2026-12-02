@@ -1,163 +1,58 @@
-import "../infra/fs-safe-defaults.js";
-import { createHash } from "node:crypto";
+import fs from "node:fs/promises";
 import path from "node:path";
-import { withTempDir } from "../infra/install-source-utils.js";
-import { replaceDirectoryAtomic } from "../infra/replace-file.js";
+import { redactSensitiveUrlLikeString } from "@openclaw/net-policy/redact-sensitive-url";
+import { sanitizeForLog } from "../../packages/terminal-core/src/ansi.js";
+import { pathExists } from "../infra/fs-safe.js";
+import { acquireGitSource } from "../infra/git-source.js";
+import {
+  resolveInstallWorkTimeoutMs,
+  resolveTimedInstallModeOptions,
+} from "../infra/install-mode-options.js";
+import {
+  installPackageDir,
+  requestDeferredPackageDirInstall,
+  resolvePackageDirInstallTransaction,
+} from "../infra/install-package-dir.js";
+import { withInstallWorkspace } from "../infra/install-source-utils.js";
+import { resolveNpmCommand } from "../infra/npm-command.js";
 import {
   createSafeNpmInstallArgs,
   createSafeNpmInstallEnv,
 } from "../infra/safe-package-install.js";
 import { runCommandWithTimeout } from "../process/exec.js";
-import { redactSensitiveUrlLikeString } from "../shared/net/redact-sensitive-url.js";
-import { normalizeOptionalString } from "../shared/string-coerce.js";
-import { sanitizeForLog } from "../terminal/ansi.js";
 import { resolveUserPath } from "../utils.js";
-import { resolveDefaultPluginGitDir } from "./install-paths.js";
-import type { InstallSafetyOverrides } from "./install-security-scan.js";
+import { isImmutableGitCommitRef, parseGitPluginSpec } from "./git-source-spec.js";
+import { resolveDefaultPluginGitDir, resolvePluginGitRepoDir } from "./install-paths.js";
+import {
+  preflightPluginGitInstallPolicy,
+  type InstallSafetyOverrides,
+} from "./install-security-scan.js";
+import {
+  ensureInstallTargetAvailableForMode,
+  loadPluginInstallRuntime,
+  reportBlockedPluginInstall,
+} from "./install-shared.js";
+import {
+  attachPluginInstallTransaction,
+  resolvePluginInstallTransactionRequest,
+} from "./install-transaction.js";
+import type { PluginInstallArtifactConsentHandler, PluginInstallLogger } from "./install-types.js";
 import { installPluginFromInstalledPackageDir, type InstallPluginResult } from "./install.js";
+import { emitPluginInstallSecurityEvent } from "./security-events.js";
 
-const GIT_SPEC_PREFIX = "git:";
 const DEFAULT_GIT_TIMEOUT_MS = 120_000;
 
-type PluginInstallLogger = {
-  info?: (message: string) => void;
-  warn?: (message: string) => void;
-};
-
-export type GitPluginResolution = {
+/** Resolved Git source metadata persisted into plugin install records. */
+type GitPluginResolution = {
   url: string;
   ref?: string;
   commit?: string;
   resolvedAt: string;
 };
 
-export type GitPluginInstallResult =
+type GitPluginInstallResult =
   | (Extract<InstallPluginResult, { ok: true }> & { git: GitPluginResolution })
   | Extract<InstallPluginResult, { ok: false }>;
-
-export type ParsedGitPluginSpec = {
-  input: string;
-  url: string;
-  ref?: string;
-  label: string;
-  normalizedSpec: string;
-};
-
-function splitGitSpecRef(input: string): { base: string; ref?: string } {
-  const hashIndex = input.lastIndexOf("#");
-  if (hashIndex > 0) {
-    return {
-      base: input.slice(0, hashIndex),
-      ref: normalizeOptionalString(input.slice(hashIndex + 1)),
-    };
-  }
-
-  const atIndex = input.lastIndexOf("@");
-  const lastSlashIndex = Math.max(input.lastIndexOf("/"), input.lastIndexOf("\\"));
-  if (atIndex > lastSlashIndex && atIndex > 0) {
-    return {
-      base: input.slice(0, atIndex),
-      ref: normalizeOptionalString(input.slice(atIndex + 1)),
-    };
-  }
-
-  return { base: input };
-}
-
-function looksLikeGitHubRepoShorthand(value: string): boolean {
-  return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\.git)?$/.test(value);
-}
-
-function looksLikeGitHubHostPath(value: string): boolean {
-  return /^github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\.git)?$/i.test(value);
-}
-
-function isHttpUrl(value: string): boolean {
-  return /^https?:\/\//i.test(value);
-}
-
-function isGitUrl(value: string): boolean {
-  return (
-    /^(?:ssh|git|file):\/\//i.test(value) ||
-    /^[^@\s]+@[^:\s]+:.+/.test(value) ||
-    value.endsWith(".git")
-  );
-}
-
-function stripGitSuffix(value: string): string {
-  return value.replace(/\.git$/i, "");
-}
-
-function normalizeGitHubRepo(value: string): { url: string; label: string } {
-  const repo = stripGitSuffix(value.replace(/^github\.com\//i, ""));
-  return {
-    url: `https://github.com/${repo}.git`,
-    label: repo,
-  };
-}
-
-function normalizeGitLabel(value: string): string {
-  if (isHttpUrl(value) || /^(?:ssh|git|file):\/\//i.test(value)) {
-    try {
-      const url = new URL(value);
-      return stripGitSuffix(`${url.hostname}${url.pathname}`).replace(/^\/+/, "");
-    } catch {
-      return value;
-    }
-  }
-  return value;
-}
-
-export function parseGitPluginSpec(raw: string): ParsedGitPluginSpec | null {
-  const trimmed = raw.trim();
-  if (!trimmed.toLowerCase().startsWith(GIT_SPEC_PREFIX)) {
-    return null;
-  }
-
-  const body = trimmed.slice(GIT_SPEC_PREFIX.length).trim();
-  if (!body) {
-    return null;
-  }
-
-  const split = splitGitSpecRef(body);
-  const base = split.base.trim();
-  if (!base) {
-    return null;
-  }
-
-  if (looksLikeGitHubRepoShorthand(base) || looksLikeGitHubHostPath(base)) {
-    const normalized = normalizeGitHubRepo(base);
-    return {
-      input: trimmed,
-      url: normalized.url,
-      ref: split.ref,
-      label: normalized.label,
-      normalizedSpec: `${GIT_SPEC_PREFIX}${normalized.url}${split.ref ? `@${split.ref}` : ""}`,
-    };
-  }
-
-  if (
-    isHttpUrl(base) ||
-    isGitUrl(base) ||
-    base.startsWith("./") ||
-    base.startsWith("../") ||
-    base.startsWith("~/")
-  ) {
-    const url =
-      base.startsWith("./") || base.startsWith("../") || base.startsWith("~/")
-        ? resolveUserPath(base)
-        : base;
-    return {
-      input: trimmed,
-      url,
-      ref: split.ref,
-      label: normalizeGitLabel(url),
-      normalizedSpec: `${GIT_SPEC_PREFIX}${url}${split.ref ? `@${split.ref}` : ""}`,
-    };
-  }
-
-  return null;
-}
 
 function createGitCommandEnv(): NodeJS.ProcessEnv {
   return {
@@ -179,83 +74,19 @@ function createGitCommandEnv(): NodeJS.ProcessEnv {
   };
 }
 
-function resolveGitInstallRepoDir(params: {
-  gitDir?: string;
-  source: ParsedGitPluginSpec;
-}): string {
-  const gitRoot = params.gitDir ? resolveUserPath(params.gitDir) : resolveDefaultPluginGitDir();
-  const redactedSpec = redactSensitiveUrlLikeString(params.source.normalizedSpec);
-  const hash = createHash("sha256").update(redactedSpec).digest("hex").slice(0, 16);
-  return path.join(gitRoot, `git-${hash}`, "repo");
-}
-
-async function replaceManagedGitRepo(params: {
-  stagedRepoDir: string;
-  persistentRepoDir: string;
-}): Promise<{ ok: true } | { ok: false; error: string }> {
-  try {
-    await replaceDirectoryAtomic({
-      stagedDir: params.stagedRepoDir,
-      targetDir: params.persistentRepoDir,
-      backupPrefix: ".repo-backup-",
-    });
-    return { ok: true };
-  } catch (err) {
-    return {
-      ok: false,
-      error: `failed to replace managed git plugin repository: ${String(err)}`,
-    };
-  }
-}
-
-function formatGitCommandFailure(params: {
-  action: string;
-  source: ParsedGitPluginSpec;
-  stdout: string;
-  stderr: string;
-}): string {
-  const detail = sanitizeForLog(
-    redactSensitiveUrlLikeString(params.stderr.trim() || params.stdout.trim() || "git failed"),
-  );
-  return `failed to ${params.action} ${sanitizeForLog(redactSensitiveUrlLikeString(params.source.label))}: ${detail}`;
-}
-
-async function runGitCommand(params: {
-  argv: string[];
-  action: string;
-  source: ParsedGitPluginSpec;
-  cwd?: string;
-  timeoutMs?: number;
-}): Promise<{ ok: true; stdout: string } | { ok: false; error: string }> {
-  const result = await runCommandWithTimeout(params.argv, {
-    cwd: params.cwd,
-    timeoutMs: params.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
-    env: createGitCommandEnv(),
-  });
-  if (result.code !== 0) {
-    return {
-      ok: false,
-      error: formatGitCommandFailure({
-        action: params.action,
-        source: params.source,
-        stdout: result.stdout,
-        stderr: result.stderr,
-      }),
-    };
-  }
-  return { ok: true, stdout: result.stdout };
-}
-
 export async function installPluginFromGitSpec(
   params: InstallSafetyOverrides & {
     spec: string;
     extensionsDir?: string;
     gitDir?: string;
     timeoutMs?: number;
+    workTimeoutMs?: number | null;
     logger?: PluginInstallLogger;
     mode?: "install" | "update";
     dryRun?: boolean;
     expectedPluginId?: string;
+    onBeforePluginArtifactCommit?: PluginInstallArtifactConsentHandler;
+    beforePersistentApply?: () => void;
   },
 ): Promise<GitPluginInstallResult> {
   const parsed = parseGitPluginSpec(params.spec);
@@ -266,65 +97,85 @@ export async function installPluginFromGitSpec(
     };
   }
 
-  const persistentRepoDir = resolveGitInstallRepoDir({ gitDir: params.gitDir, source: parsed });
-  return await withTempDir("openclaw-git-plugin-", async (tmpDir) => {
-    const repoDir = path.join(tmpDir, "repo");
+  const { workTimeoutMs } = resolveTimedInstallModeOptions(params, {});
+  const gitRoot = params.gitDir ? resolveUserPath(params.gitDir) : resolveDefaultPluginGitDir();
+  const persistentRepoDir = resolvePluginGitRepoDir(gitRoot, parsed.normalizedSpec);
+  const effectiveMode =
+    params.mode === "update" && (await pathExists(persistentRepoDir)) ? "update" : "install";
+  const availability = await ensureInstallTargetAvailableForMode({
+    runtime: await loadPluginInstallRuntime(),
+    targetPath: persistentRepoDir,
+    mode: effectiveMode,
+  });
+  if (!availability.ok) {
+    return availability;
+  }
+  const prepare = async (repoDir: string): Promise<GitPluginInstallResult> => {
     params.logger?.info?.(
       `Cloning ${sanitizeForLog(redactSensitiveUrlLikeString(parsed.label))}...`,
     );
-    const cloneArgs = parsed.ref
-      ? ["git", "clone", parsed.url, repoDir]
-      : ["git", "clone", "--depth", "1", parsed.url, repoDir];
-    const clone = await runGitCommand({
-      argv: cloneArgs,
-      action: "clone",
-      source: parsed,
+    const acquired = await acquireGitSource({
+      ...parsed,
+      repoDir,
+      refMode: "resolve-remote",
       timeoutMs: params.timeoutMs,
+      workTimeoutMs,
+      commandEnv: () => ({ env: createGitCommandEnv() }),
+      cloneNoHardlinks: !params.dryRun,
     });
-    if (!clone.ok) {
-      return clone;
+    if (!acquired.ok) {
+      return acquired;
     }
 
-    if (parsed.ref) {
-      const checkout = await runGitCommand({
-        argv: ["git", "switch", "--detach", "--", parsed.ref],
-        action: `checkout ${parsed.ref}`,
-        source: parsed,
-        cwd: repoDir,
-        timeoutMs: params.timeoutMs,
+    const installPolicyRequest = {
+      kind: "plugin-git" as const,
+      requestedSpecifier: parsed.input,
+      source: {
+        kind: "git" as const,
+        authority: "third-party" as const,
+        mutable: !isImmutableGitCommitRef(parsed.ref),
+        network: true,
+      },
+    };
+    const preflight = await preflightPluginGitInstallPolicy({
+      config: params.config,
+      onInstallPolicyWarning: params.onInstallPolicyWarning,
+      logger: params.logger ?? {},
+      mode: effectiveMode,
+      pluginId: params.expectedPluginId ?? parsed.label,
+      requestedSpecifier: parsed.input,
+      source: installPolicyRequest.source,
+      sourcePath: repoDir,
+    });
+    if (preflight?.blocked) {
+      return reportBlockedPluginInstall({
+        blocked: { reason: preflight.blocked.reason, code: preflight.blocked.code },
+        pluginId: params.expectedPluginId,
+        mode: effectiveMode,
+        sourceFamily: "git",
       });
-      if (!checkout.ok) {
-        return checkout;
-      }
-    }
-
-    const rev = await runGitCommand({
-      argv: ["git", "rev-parse", "HEAD"],
-      action: "resolve commit for",
-      source: parsed,
-      cwd: repoDir,
-      timeoutMs: params.timeoutMs,
-    });
-    if (!rev.ok) {
-      return rev;
     }
 
     if (!params.dryRun) {
       params.logger?.info?.("Installing plugin dependencies with npm…");
       const install = await runCommandWithTimeout(
-        [
-          "npm",
-          ...createSafeNpmInstallArgs({
-            omitDev: true,
-            loglevel: "error",
+        resolveNpmCommand(
+          createSafeNpmInstallArgs({
             noAudit: true,
             noFund: true,
           }),
-        ],
+        ),
         {
           cwd: repoDir,
-          timeoutMs: Math.max(params.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS, 300_000),
-          env: createSafeNpmInstallEnv(process.env, { packageLock: true, quiet: true }),
+          timeoutMs: resolveInstallWorkTimeoutMs(
+            workTimeoutMs,
+            Math.max(params.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS, 300_000),
+          ),
+          env: createSafeNpmInstallEnv(process.env, {
+            npmConfigCwd: repoDir,
+            packageLock: true,
+            quiet: true,
+          }),
         },
       );
       if (install.code !== 0) {
@@ -336,39 +187,92 @@ export async function installPluginFromGitSpec(
     }
 
     const result = await installPluginFromInstalledPackageDir({
-      dangerouslyForceUnsafeInstall: params.dangerouslyForceUnsafeInstall,
+      onInstallPolicyWarning: params.onInstallPolicyWarning,
+      config: params.config,
       packageDir: repoDir,
       dryRun: params.dryRun,
       expectedPluginId: params.expectedPluginId,
       logger: params.logger,
-      mode: params.mode,
-      installPolicyRequest: {
-        kind: "plugin-git",
-        requestedSpecifier: parsed.input,
-      },
+      mode: effectiveMode,
+      installPolicyRequest,
     });
     if (!result.ok) {
       return result;
     }
     if (!params.dryRun) {
-      const replaceResult = await replaceManagedGitRepo({
-        stagedRepoDir: repoDir,
-        persistentRepoDir,
+      await params.onBeforePluginArtifactCommit?.({
+        pluginId: result.pluginId,
+        ...(effectiveMode === "update" ? { currentArtifactDir: persistentRepoDir } : {}),
+        stagedArtifactDir: repoDir,
+        mode: effectiveMode,
       });
-      if (!replaceResult.ok) {
-        return replaceResult;
-      }
     }
-
     return {
       ...result,
-      targetDir: params.dryRun ? result.targetDir : persistentRepoDir,
       git: {
         url: parsed.url,
         ref: parsed.ref,
-        commit: normalizeOptionalString(rev.stdout),
+        commit: acquired.commit,
         resolvedAt: new Date().toISOString(),
       },
     };
+  };
+  if (params.dryRun) {
+    return await withInstallWorkspace("openclaw-git-plugin-", (tmpDir) =>
+      prepare(path.join(tmpDir, "repo")),
+    );
+  }
+
+  try {
+    await fs.mkdir(path.dirname(persistentRepoDir), { recursive: true, mode: 0o700 });
+  } catch (error) {
+    return {
+      ok: false,
+      error: `failed to replace managed git plugin repository: ${String(error)}`,
+    };
+  }
+  let preparation: Promise<GitPluginInstallResult> | undefined;
+  const transactionRequest = resolvePluginInstallTransactionRequest(params);
+  const installParams: Parameters<typeof installPackageDir>[0] = {
+    targetDir: persistentRepoDir,
+    mode: effectiveMode,
+    timeoutMs: DEFAULT_GIT_TIMEOUT_MS,
+    copyErrorPrefix: "failed to replace managed git plugin repository",
+    hasDeps: false,
+    depsLogMessage: "",
+    beforePersistentApply: params.beforePersistentApply,
+    afterInstall: (stageDir: string) => (preparation = prepare(stageDir)),
+  };
+  const published = await installPackageDir(
+    transactionRequest
+      ? requestDeferredPackageDirInstall(
+          installParams,
+          transactionRequest.assertOwned,
+          transactionRequest.prepareSettlement,
+        )
+      : installParams,
+  ).catch((error: unknown) => ({
+    ok: false as const,
+    error: `failed to replace managed git plugin repository: ${String(error)}`,
+  }));
+  // The directory owner settles its stage before the preparation's original error escapes.
+  const result = preparation ? await preparation : undefined;
+  if (!published.ok) {
+    return published;
+  }
+  if (!result?.ok) {
+    throw new Error("Git repository published without a validated plugin");
+  }
+
+  const installed = { ...result, targetDir: persistentRepoDir };
+  emitPluginInstallSecurityEvent({
+    pluginId: installed.pluginId,
+    mode: effectiveMode,
+    sourceFamily: "git",
+    extensionCount: installed.extensions.length,
+    hasVersion: Boolean(installed.version),
+    trustedSourceLinkedOfficialInstall: params.trustedSourceLinkedOfficialInstall,
   });
+  const transaction = resolvePackageDirInstallTransaction(published);
+  return transaction ? attachPluginInstallTransaction(installed, transaction) : installed;
 }

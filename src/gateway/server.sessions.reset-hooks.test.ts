@@ -1,28 +1,52 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { expect, test } from "vitest";
-import { embeddedRunMock, testState, writeSessionStore } from "./test-helpers.js";
+import { afterEach, expect, onTestFinished, test, vi } from "vitest";
+import { formatSqliteSessionFileMarker } from "../config/sessions/legacy-sqlite-marker.js";
+import { loadSessionEntry, upsertSessionEntryCore } from "../config/sessions/session-accessor.js";
+import { memorySessionActorOwners } from "../config/sessions/session-actor-memory-owner.js";
+import type { PluginHookSessionContext } from "../plugins/session-end-transcript.js";
+import { readAttachedSessionEndTranscriptSourceForTest } from "../plugins/session-end-transcript.test-support.js";
 import {
-  setupGatewaySessionsTestHarness,
-  bootstrapCacheMocks,
+  beginSessionEffect,
+  captureSessionTarget,
+} from "../sessions/session-controller.lifecycle.js";
+import { createReplyOperation } from "../sessions/session-controller.operation.js";
+import { resolveIncognitoOpenClawAgentSqlitePath } from "../state/openclaw-agent-db.js";
+import { createRequestGate } from "./server-methods.request-gate.test-support.js";
+import { testState, writeSessionStore } from "./test-helpers.js";
+import {
+  setupGatewaySessionsHandlerTestHarness,
   sessionHookMocks,
   beforeResetHookMocks,
   sessionLifecycleHookMocks,
   beforeResetHookState,
-  browserSessionTabMocks,
   writeSingleLineSession,
   sessionStoreEntry,
-  expectActiveRunCleanup,
   directSessionReq,
+  seedSessionTranscript,
 } from "./test/server-sessions.test-helpers.js";
 
-const { createSessionStoreDir, seedActiveMainSession } = setupGatewaySessionsTestHarness();
+const { createSessionStoreDir } = setupGatewaySessionsHandlerTestHarness();
+const pendingHookCleanups = new Set<() => Promise<void>>();
 
-type HookEventRecord = Record<string, unknown> & {
-  context?: Record<string, unknown> & {
-    previousSessionEntry?: { sessionId?: string };
+afterEach(async () => {
+  // A runner timeout does not unwind the test body; settle gates before store teardown.
+  for (const cleanup of pendingHookCleanups) {
+    await cleanup();
+  }
+  pendingHookCleanups.clear();
+});
+
+type HookEventRecord = Record<string, unknown>;
+
+type CommandNewHookEvent = {
+  type: string;
+  action: string;
+  sessionKey?: string;
+  context?: {
+    agentId?: string;
+    commandSource?: string;
   };
-  messages?: Array<{ role?: string; content?: unknown }>;
 };
 
 function firstHookCall(mock: { mock: { calls: unknown[][] } }): [HookEventRecord, HookEventRecord] {
@@ -33,24 +57,6 @@ function firstHookCall(mock: { mock: { calls: unknown[][] } }): [HookEventRecord
   return [call[0] as HookEventRecord, call[1] as HookEventRecord];
 }
 
-function expectTranscriptResetEvent(params: {
-  event: HookEventRecord;
-  sessionFile: string;
-  content: string;
-}) {
-  expect(params.event.sessionFile).toBe(params.sessionFile);
-  expect(params.event.reason).toBe("new");
-  expect(params.event.messages).toHaveLength(1);
-  expect(params.event.messages?.[0]?.role).toBe("user");
-  expect(params.event.messages?.[0]?.content).toBe(params.content);
-}
-
-function expectMainHookContext(context: HookEventRecord, sessionId: string) {
-  expect(context.agentId).toBe("main");
-  expect(context.sessionKey).toBe("agent:main:main");
-  expect(context.sessionId).toBe(sessionId);
-}
-
 function expectStringValue(value: unknown, label: string): string {
   expect(typeof value, label).toBe("string");
   if (typeof value !== "string") {
@@ -59,426 +65,473 @@ function expectStringValue(value: unknown, label: string): string {
   return value;
 }
 
-function expectStringWithPrefix(value: unknown, prefix: string, label: string): string {
-  const text = expectStringValue(value, label);
-  expect(text.startsWith(prefix), label).toBe(true);
-  expect(text.length, label).toBeGreaterThan(prefix.length);
-  return text;
+async function withGlobalAgentSessionStore(run: (storePath: string) => Promise<void>) {
+  const { dir } = await createSessionStoreDir();
+  const storeTemplate = path.join(dir, "agents", "{agentId}", "sessions", "sessions.json");
+  const configPath = expectStringValue(process.env.OPENCLAW_CONFIG_PATH, "OPENCLAW_CONFIG_PATH");
+  const { clearConfigCache, clearRuntimeConfigSnapshot } = await import("../config/config.js");
+  testState.sessionStorePath = storeTemplate;
+  testState.sessionConfig = { scope: "global" };
+  await fs.writeFile(
+    configPath,
+    JSON.stringify({
+      agents: {
+        ownership: "explicit",
+        defaults: { systemAgent: { agentId: "main" } },
+        entries: { main: {}, work: {} },
+      },
+      session: { scope: "global", store: storeTemplate },
+    }),
+    "utf-8",
+  );
+  clearRuntimeConfigSnapshot();
+  clearConfigCache();
+  try {
+    await run(storeTemplate.replace("{agentId}", "work"));
+  } finally {
+    testState.sessionStorePath = undefined;
+    testState.sessionConfig = undefined;
+    await fs.writeFile(configPath, "{}\n", "utf-8");
+    clearRuntimeConfigSnapshot();
+    clearConfigCache();
+  }
 }
 
-test("sessions.reset emits internal command hook with reason", async () => {
-  const { dir } = await createSessionStoreDir();
-  await writeSingleLineSession(dir, "sess-main", "hello");
-
-  await writeSessionStore({
-    entries: {
-      main: sessionStoreEntry("sess-main"),
-    },
-  });
-
-  const reset = await directSessionReq<{ ok: true; key: string }>("sessions.reset", {
-    key: "main",
-    reason: "new",
-  });
-  expect(reset.ok).toBe(true);
-  const resetHookEvents = (
-    sessionHookMocks.triggerInternalHook.mock.calls as unknown as Array<[unknown]>
-  )
-    .map((call) => call[0])
-    .filter(
-      (
-        event,
-      ): event is {
-        type: string;
-        action: string;
-        sessionKey?: string;
-        context?: {
-          commandSource?: string;
-          previousSessionEntry?: { sessionId?: string };
-        };
-      } =>
-        Boolean(event) &&
-        typeof event === "object" &&
-        (event as { type?: unknown }).type === "command" &&
-        (event as { action?: unknown }).action === "new",
-    );
-  expect(resetHookEvents).toHaveLength(1);
-  const event = resetHookEvents[0];
-  if (!event) {
-    throw new Error("expected session hook event");
+async function writeStoredSession(
+  sessionId: string,
+  {
+    key = "main",
+    content,
+    messageId = "m1",
+    ...entry
+  }: Parameters<typeof sessionStoreEntry>[1] & {
+    key?: string;
+    content?: string;
+    messageId?: string;
+  } = {},
+) {
+  const storePath = expectStringValue(testState.sessionStorePath, "testState.sessionStorePath");
+  await writeSessionStore({ entries: { [key]: sessionStoreEntry(sessionId, entry) } });
+  if (content !== undefined) {
+    await seedSessionTranscript({
+      agentId: "main",
+      sessionId,
+      sessionKey: `agent:main:${key}`,
+      storePath,
+      messages: [{ role: "user", content, id: messageId }],
+    });
   }
-  expect(event.type).toBe("command");
-  expect(event.action).toBe("new");
-  expect(event.sessionKey).toBe("agent:main:main");
-  expect(event.context?.commandSource).toBe("gateway:sessions.reset");
-  expect(event.context?.previousSessionEntry?.sessionId).toBe("sess-main");
-});
+  return formatSqliteSessionFileMarker({ agentId: "main", sessionId, storePath });
+}
 
-test("sessions.reset emits before_reset hook with transcript context", async () => {
-  const { dir } = await createSessionStoreDir();
-  const transcriptPath = path.join(dir, "sess-main.jsonl");
-  await fs.writeFile(
-    transcriptPath,
-    `${JSON.stringify({
-      type: "message",
-      id: "m1",
-      message: { role: "user", content: "hello from transcript" },
-    })}\n`,
-    "utf-8",
-  );
-
-  await writeSessionStore({
-    entries: {
-      main: {
-        sessionId: "sess-main",
-        sessionFile: transcriptPath,
-        updatedAt: Date.now(),
-      },
-    },
-  });
-
-  beforeResetHookState.hasBeforeResetHook = true;
-
+async function resetSession(key = "main") {
   const reset = await directSessionReq<{ ok: true; key: string }>("sessions.reset", {
-    key: "main",
+    key,
     reason: "new",
   });
   expect(reset.ok).toBe(true);
-  expect(beforeResetHookMocks.runBeforeReset).toHaveBeenCalledTimes(1);
-  const [event, context] = firstHookCall(beforeResetHookMocks.runBeforeReset);
-  expectTranscriptResetEvent({
-    event,
-    sessionFile: transcriptPath,
-    content: "hello from transcript",
-  });
-  expectMainHookContext(context, "sess-main");
-});
+  return reset;
+}
 
-test("sessions.reset emits enriched session_end and session_start hooks", async () => {
-  const { dir } = await createSessionStoreDir();
-  const transcriptPath = path.join(dir, "sess-main.jsonl");
-  await fs.writeFile(
-    transcriptPath,
-    `${JSON.stringify({
-      type: "message",
-      id: "m1",
-      message: { role: "user", content: "hello from transcript" },
-    })}\n`,
-    "utf-8",
-  );
-
-  await writeSessionStore({
-    entries: {
-      main: {
-        sessionId: "sess-main",
-        sessionFile: transcriptPath,
-        updatedAt: Date.now(),
+async function resetWithBroadcast(key: string, connId: string) {
+  const broadcast = vi.fn();
+  const reset = await directSessionReq<{ key: string; deleted?: boolean }>(
+    "sessions.reset",
+    { key, reason: "reset" },
+    {
+      context: {
+        broadcastToConnIds: broadcast,
+        getSessionEventSubscriberConnIds: () => new Set([connId]),
       },
     },
-  });
-
-  const reset = await directSessionReq<{ ok: true; key: string }>("sessions.reset", {
-    key: "main",
-    reason: "new",
-  });
+  );
   expect(reset.ok).toBe(true);
-  expect(sessionLifecycleHookMocks.runSessionEnd).toHaveBeenCalledTimes(1);
-  expect(sessionLifecycleHookMocks.runSessionStart).toHaveBeenCalledTimes(1);
+  return { reset, broadcast };
+}
 
-  const [endEvent, endContext] = firstHookCall(sessionLifecycleHookMocks.runSessionEnd);
-  const [startEvent, startContext] = firstHookCall(sessionLifecycleHookMocks.runSessionStart);
-
-  expect(endEvent.sessionId).toBe("sess-main");
-  expect(endEvent.sessionKey).toBe("agent:main:main");
-  expect(endEvent.reason).toBe("new");
-  expect(endEvent.transcriptArchived).toBe(true);
-  const realDir = await fs.realpath(dir);
-  const archivedSessionFile = expectStringWithPrefix(
-    endEvent.sessionFile,
-    path.join(realDir, "sess-main.jsonl.reset."),
-    "archived session file",
-  );
-  expect(path.dirname(archivedSessionFile)).toBe(realDir);
-  expect(endEvent.nextSessionId).toBe(startEvent.sessionId);
-  expectMainHookContext(endContext, "sess-main");
-  expect(startEvent.sessionKey).toBe("agent:main:main");
-  expect(startEvent.resumedFrom).toBe("sess-main");
-  expect(startContext.sessionId).toBe(startEvent.sessionId);
-  expect(startContext.sessionKey).toBe("agent:main:main");
-  expect(startContext.agentId).toBe("main");
-});
-
-test("sessions.reset returns unavailable when active run does not stop", async () => {
-  const { dir, storePath } = await seedActiveMainSession();
-  const waitCallCountAtSnapshotClear: number[] = [];
-  bootstrapCacheMocks.clearBootstrapSnapshot.mockImplementation(() => {
-    waitCallCountAtSnapshotClear.push(embeddedRunMock.waitCalls.length);
-  });
-
-  beforeResetHookState.hasBeforeResetHook = true;
-  embeddedRunMock.activeIds.add("sess-main");
-  embeddedRunMock.waitResults.set("sess-main", false);
-
-  const reset = await directSessionReq("sessions.reset", {
-    key: "main",
-  });
-  expect(reset.ok).toBe(false);
-  expect(reset.error?.code).toBe("UNAVAILABLE");
-  expect(reset.error?.message ?? "").toMatch(/still active/i);
-  expectActiveRunCleanup("agent:main:main", ["main", "agent:main:main", "sess-main"], "sess-main");
-  expect(beforeResetHookMocks.runBeforeReset).not.toHaveBeenCalled();
-  expect(waitCallCountAtSnapshotClear).toEqual([1]);
-  expect(browserSessionTabMocks.closeTrackedBrowserTabsForSessions).not.toHaveBeenCalled();
-
-  const store = JSON.parse(await fs.readFile(storePath, "utf-8")) as Record<
-    string,
-    { sessionId?: string }
-  >;
-  expect(store["agent:main:main"]?.sessionId).toBe("sess-main");
-  const filesAfterResetAttempt = await fs.readdir(dir);
-  expect(
-    filesAfterResetAttempt.filter((file) => file.startsWith("sess-main.jsonl.reset.")),
-  ).toEqual([]);
-});
-
-test("sessions.reset emits before_reset for the entry actually reset in the writer slot", async () => {
-  const { dir } = await createSessionStoreDir();
-  const oldTranscriptPath = path.join(dir, "sess-old.jsonl");
-  const newTranscriptPath = path.join(dir, "sess-new.jsonl");
-  await fs.writeFile(
-    oldTranscriptPath,
-    `${JSON.stringify({
-      type: "message",
-      id: "m-old",
-      message: { role: "user", content: "old transcript" },
-    })}\n`,
-    "utf-8",
-  );
-  await fs.writeFile(
-    newTranscriptPath,
-    `${JSON.stringify({
-      type: "message",
-      id: "m-new",
-      message: { role: "user", content: "new transcript" },
-    })}\n`,
-    "utf-8",
-  );
-
-  await writeSessionStore({
-    entries: {
-      main: {
-        sessionId: "sess-old",
-        sessionFile: oldTranscriptPath,
-        updatedAt: Date.now(),
-      },
-    },
-  });
-
-  beforeResetHookState.hasBeforeResetHook = true;
-  const [{ getRuntimeConfig }, { resolveGatewaySessionStoreTarget }, { updateSessionStore }] =
-    await Promise.all([
-      import("../config/config.js"),
-      import("./session-utils.js"),
-      import("../config/sessions.js"),
-    ]);
-  const gatewayStorePath = resolveGatewaySessionStoreTarget({
-    cfg: getRuntimeConfig(),
-    key: "main",
-  }).storePath;
-
-  const { performGatewaySessionReset } = await import("./session-reset-service.js");
-  await updateSessionStore(gatewayStorePath, (store) => {
-    store["agent:main:main"] = sessionStoreEntry("sess-new", {
-      sessionFile: newTranscriptPath,
-    });
-  });
-
-  const reset = await performGatewaySessionReset({
-    key: "main",
-    reason: "new",
-    commandSource: "gateway:sessions.reset",
-  });
-  expect(reset.ok).toBe(true);
-  const internalEvent = (
-    sessionHookMocks.triggerInternalHook.mock.calls as unknown as Array<[unknown]>
-  )[0]?.[0] as { context?: { previousSessionEntry?: { sessionId?: string } } } | undefined;
-  expect(internalEvent?.context?.previousSessionEntry?.sessionId).toBe("sess-new");
-  expect(beforeResetHookMocks.runBeforeReset).toHaveBeenCalledTimes(1);
-  const [event, context] = firstHookCall(beforeResetHookMocks.runBeforeReset);
-  expectTranscriptResetEvent({ event, sessionFile: newTranscriptPath, content: "new transcript" });
-  expectMainHookContext(context, "sess-new");
-});
-
-test("sessions.create with emitCommandHooks=true fires command:new hook against parent (#76957)", async () => {
-  const { dir } = await createSessionStoreDir();
-  await writeSingleLineSession(dir, "sess-parent", "hello from parent");
-
-  await writeSessionStore({
-    entries: {
-      main: sessionStoreEntry("sess-parent"),
-    },
-  });
-
-  const result = await directSessionReq<{ ok: boolean; key: string }>("sessions.create", {
-    parentSessionKey: "main",
-    emitCommandHooks: true,
-  });
-  expect(result.ok).toBe(true);
-
-  const commandNewEvents = (
-    sessionHookMocks.triggerInternalHook.mock.calls as unknown as Array<[unknown]>
-  )
-    .map((call) => call[0])
-    .filter(
-      (event): event is { type: string; action: string; context?: { commandSource?: string } } =>
-        Boolean(event) &&
-        typeof event === "object" &&
-        (event as { type?: unknown }).type === "command" &&
-        (event as { action?: unknown }).action === "new",
-    );
-  expect(commandNewEvents).toHaveLength(1);
-  expect(commandNewEvents[0]?.type).toBe("command");
-  expect(commandNewEvents[0]?.action).toBe("new");
-  expect(commandNewEvents[0]?.context?.commandSource).toBe("webchat");
-});
-
-test("sessions.create with emitCommandHooks=true emits reset lifecycle hooks against parent (#76957)", async () => {
-  const { dir } = await createSessionStoreDir();
-  const transcriptPath = path.join(dir, "sess-parent-hooks.jsonl");
-  await fs.writeFile(
-    transcriptPath,
-    `${JSON.stringify({
-      type: "message",
-      id: "m1",
-      message: { role: "user", content: "remember this before new" },
-    })}\n`,
-    "utf-8",
-  );
-
-  await writeSessionStore({
-    entries: {
-      main: {
-        sessionId: "sess-parent-hooks",
-        sessionFile: transcriptPath,
-        updatedAt: Date.now(),
-      },
-    },
-  });
-
-  beforeResetHookState.hasBeforeResetHook = true;
-
-  const result = await directSessionReq<{ ok: boolean; key: string }>("sessions.create", {
-    parentSessionKey: "main",
-    emitCommandHooks: true,
-  });
-  expect(result.ok).toBe(true);
-
-  expect(beforeResetHookMocks.runBeforeReset).toHaveBeenCalledTimes(1);
-  const [beforeResetEvent, beforeResetContext] = firstHookCall(beforeResetHookMocks.runBeforeReset);
-  expectTranscriptResetEvent({
-    event: beforeResetEvent,
-    sessionFile: transcriptPath,
-    content: "remember this before new",
-  });
-  expectMainHookContext(beforeResetContext, "sess-parent-hooks");
-
-  expect(sessionLifecycleHookMocks.runSessionEnd).toHaveBeenCalledTimes(1);
-  expect(sessionLifecycleHookMocks.runSessionStart).toHaveBeenCalledTimes(1);
-  const [endEvent] = firstHookCall(sessionLifecycleHookMocks.runSessionEnd);
-  const [startEvent] = firstHookCall(sessionLifecycleHookMocks.runSessionStart);
-  expect(endEvent.sessionId).toBe("sess-parent-hooks");
-  expect(endEvent.sessionKey).toBe("agent:main:main");
-  expect(endEvent.reason).toBe("new");
-  expect(endEvent.nextSessionId).toBe(startEvent.sessionId);
-  expect(endEvent.nextSessionKey).toBe(startEvent.sessionKey);
-  expect(startEvent.resumedFrom).toBe("sess-parent-hooks");
-  expect(startEvent.sessionId).toBeTypeOf("string");
-  expect(startEvent.sessionId).not.toBe("");
-  expectStringWithPrefix(startEvent.sessionKey, "agent:main:dashboard:", "created session key");
-});
-
-test("sessions.create with emitCommandHooks=true resets parent in place when session.dmScope is 'main' (#77434)", async () => {
-  const { dir } = await createSessionStoreDir();
-  const transcriptPath = path.join(dir, "sess-parent-dms.jsonl");
-  await fs.writeFile(
-    transcriptPath,
-    `${JSON.stringify({
-      type: "message",
-      id: "m1",
-      message: { role: "user", content: "hello before /new" },
-    })}\n`,
-    "utf-8",
-  );
-
-  testState.sessionConfig = { dmScope: "main" };
-  try {
-    await writeSessionStore({
-      entries: {
-        main: {
-          sessionId: "sess-parent-dms",
-          sessionFile: transcriptPath,
-          updatedAt: Date.now(),
-        },
-      },
-    });
-
-    const result = await directSessionReq<{
-      ok: boolean;
-      key: string;
-      sessionId: string;
-      runStarted: boolean;
-    }>("sessions.create", {
+function createFromMainSession(
+  params: { emitCommandHooks?: boolean; key?: string; agentId?: string } = {},
+) {
+  return directSessionReq<{ key: string; sessionId: string; runStarted: boolean }>(
+    "sessions.create",
+    {
       parentSessionKey: "main",
-      emitCommandHooks: true,
-    });
-    expect(result.ok).toBe(true);
-    // Reset-in-place: response key matches the parent main key, NOT a dashboard child.
-    expect(result.payload?.key).toBe("agent:main:main");
-    expect(result.payload?.runStarted).toBe(false);
-    expect(result.payload?.sessionId).not.toBe("sess-parent-dms");
-
-    expect(sessionLifecycleHookMocks.runSessionEnd).toHaveBeenCalledTimes(1);
-    expect(sessionLifecycleHookMocks.runSessionStart).toHaveBeenCalledTimes(1);
-    const [endEvent] = firstHookCall(sessionLifecycleHookMocks.runSessionEnd);
-    const [startEvent] = firstHookCall(sessionLifecycleHookMocks.runSessionStart);
-    expect(endEvent.sessionId).toBe("sess-parent-dms");
-    expect(endEvent.sessionKey).toBe("agent:main:main");
-    expect(endEvent.reason).toBe("new");
-    expect(startEvent.sessionKey).toBe("agent:main:main");
-    expect(startEvent.resumedFrom).toBe("sess-parent-dms");
-  } finally {
-    testState.sessionConfig = undefined;
-  }
-});
-
-test("sessions.create without emitCommandHooks does not fire command:new hook (#76957)", async () => {
-  const { dir } = await createSessionStoreDir();
-  await writeSingleLineSession(dir, "sess-parent2", "hello from parent 2");
-
-  await writeSessionStore({
-    entries: {
-      main: sessionStoreEntry("sess-parent2"),
+      ...params,
     },
-  });
+  );
+}
 
-  const result = await directSessionReq<{ ok: boolean; key: string }>("sessions.create", {
-    parentSessionKey: "main",
-  });
-  expect(result.ok).toBe(true);
+async function performSessionReset(params: {
+  key: string;
+  agentId?: string;
+  reason: "new" | "reset";
+  commandSource: string;
+  assertCurrent?: () => void;
+}) {
+  const { performGatewaySessionReset } = await import("./session-reset-service.js");
+  return performGatewaySessionReset({ ...params, workerPlacementContext: {} });
+}
 
-  const commandNewEvents = (
-    sessionHookMocks.triggerInternalHook.mock.calls as unknown as Array<[unknown]>
-  )
+function commandHookEvents(action = "new") {
+  return (sessionHookMocks.triggerInternalHook.mock.calls as unknown as Array<[unknown]>)
     .map((call) => call[0])
     .filter(
-      (event): event is { type: string; action: string } =>
+      (event): event is CommandNewHookEvent =>
         Boolean(event) &&
         typeof event === "object" &&
         (event as { type?: unknown }).type === "command" &&
-        (event as { action?: unknown }).action === "new",
+        (event as { action?: unknown }).action === action,
     );
-  expect(commandNewEvents).toHaveLength(0);
+}
+
+function expectSingleCommandHookEvent(action: "new" | "reset") {
+  const events = commandHookEvents(action);
+  expect(events).toHaveLength(1);
+  const event = events[0];
+  if (!event) {
+    throw new Error(`expected command ${action} hook event`);
+  }
+  return event;
+}
+
+function readStoredSession(key = "main") {
+  return loadSessionEntry({
+    storePath: expectStringValue(testState.sessionStorePath, "testState.sessionStorePath"),
+    sessionKey: `agent:main:${key}`,
+  });
+}
+
+function expectNoCreationHooks() {
+  expect(commandHookEvents()).toHaveLength(0);
   expect(beforeResetHookMocks.runBeforeReset).not.toHaveBeenCalled();
   expect(sessionLifecycleHookMocks.runSessionEnd).not.toHaveBeenCalled();
   expect(sessionLifecycleHookMocks.runSessionStart).not.toHaveBeenCalled();
+}
+
+function lifecycleEvents(): [HookEventRecord, HookEventRecord] {
+  expect(sessionLifecycleHookMocks.runSessionEnd).toHaveBeenCalledTimes(1);
+  expect(sessionLifecycleHookMocks.runSessionStart).toHaveBeenCalledTimes(1);
+  return [
+    firstHookCall(sessionLifecycleHookMocks.runSessionEnd)[0],
+    firstHookCall(sessionLifecycleHookMocks.runSessionStart)[0],
+  ];
+}
+
+test("sessions.reset does not begin cleanup after losing lifecycle ownership", async () => {
+  const { dir } = await createSessionStoreDir();
+  await writeSingleLineSession(dir, "sess-main", "hello");
+  await writeStoredSession("sess-main");
+  let ownershipChecks = 0;
+
+  await expect(
+    performSessionReset({
+      key: "main",
+      reason: "new",
+      commandSource: "gateway:agent",
+      assertCurrent: () => {
+        ownershipChecks += 1;
+        if (ownershipChecks >= 2) {
+          const error = new Error("stale lifecycle");
+          error.name = "AbortError";
+          throw error;
+        }
+      },
+    }),
+  ).rejects.toThrow("stale lifecycle");
+
+  expect(ownershipChecks).toBe(2);
+  expect(readStoredSession()?.sessionId).toBe("sess-main");
+});
+
+test.each([
+  { key: "agent:main:main", agentId: "work", message: "session key agent does not match agentId" },
+  { key: "agent:typo:main", agentId: undefined, message: "Unknown agent id: typo" },
+])("sessions.reset rejects invalid global selection: $message", async ({ message, ...target }) => {
+  await withGlobalAgentSessionStore(async () => {
+    const reset = await performSessionReset({
+      ...target,
+      reason: "reset",
+      commandSource: "gateway:sessions.reset",
+    });
+    expect(reset).toMatchObject({ ok: false, error: { message } });
+  });
+});
+
+test.each(["!!!", "   "])(
+  "sessions.reset rejects an unrepresentable explicit agent %j without resetting main",
+  async (agentId) => {
+    const { storePath } = await createSessionStoreDir();
+    await writeStoredSession("sess-preserved");
+    const scope = { agentId: "main", sessionKey: "agent:main:main", storePath };
+    const before = loadSessionEntry(scope);
+
+    const reset = await directSessionReq("sessions.reset", {
+      key: scope.sessionKey,
+      agentId,
+    });
+
+    expect(reset.ok).toBe(false);
+    expect(reset.error).toMatchObject({
+      code: "INVALID_REQUEST",
+      message: expect.stringContaining("Unknown agent id"),
+    });
+    expect(loadSessionEntry(scope)).toEqual(before);
+    expect(beforeResetHookMocks.runBeforeReset).not.toHaveBeenCalled();
+  },
+);
+
+test("sessions.reset emits inferred selected global agent scope", async () => {
+  await withGlobalAgentSessionStore(async (storePath) => {
+    await writeSessionStore({
+      agentId: "work",
+      storePath,
+      entries: { global: sessionStoreEntry("sess-work-global") },
+    });
+    const { broadcast } = await resetWithBroadcast("agent:work:main", "conn-work");
+    for (const [index, name] of ["socket.drain", "sessions.changed"].entries()) {
+      expect(broadcast.mock.calls[index]?.slice(0, 3)).toEqual([
+        name,
+        expect.objectContaining({ sessionKey: "global", agentId: "work", reason: "reset" }),
+        new Set(["conn-work"]),
+      ]);
+    }
+    const hookEvent = expectSingleCommandHookEvent("reset");
+    expect(hookEvent).toMatchObject({ sessionKey: "global", context: { agentId: "work" } });
+  });
+});
+
+test("sessions.reset of an incognito session broadcasts a delete, not a reset", async () => {
+  await createSessionStoreDir();
+  const location = {
+    agentId: "main",
+    path: resolveIncognitoOpenClawAgentSqlitePath({ agentId: "main" }),
+  };
+  const sessionKey = "agent:main:dashboard:incognito-chat";
+  const scope = { agentId: "main", storePath: location.path, sessionKey };
+  try {
+    await upsertSessionEntryCore(scope, sessionStoreEntry("sess-incognito", { incognito: true }));
+    const { reset, broadcast } = await resetWithBroadcast(sessionKey, "conn-incognito");
+    expect(reset.payload?.deleted).toBe(true);
+    expect(loadSessionEntry(scope)).toBeUndefined();
+    const [, incognitoEndContext] = firstHookCall(sessionLifecycleHookMocks.runSessionEnd);
+    const transcript = readAttachedSessionEndTranscriptSourceForTest(
+      incognitoEndContext as PluginHookSessionContext,
+    );
+    expect(transcript).toEqual({ available: false, reason: "incognito-deleted" });
+    // The row is gone; only reason "delete" makes clients drop it and navigate away.
+    expect(broadcast.mock.calls[0]?.[0]).toBe("socket.drain");
+    expect(broadcast.mock.calls[0]?.[1]).toEqual(expect.objectContaining({ reason: "delete" }));
+    expect(broadcast.mock.calls[1]?.[0]).toBe("sessions.changed");
+    expect(broadcast.mock.calls[1]?.[1]).toEqual({
+      sessionKey: reset.payload?.key,
+      agentId: "main",
+      sessionId: "sess-incognito",
+      reason: "delete",
+      ts: expect.any(Number),
+    });
+  } finally {
+    memorySessionActorOwners.closeDatabase(location);
+  }
+});
+
+test.each([
+  { mode: "dashboard parent hooks (#76957)", hooks: true, mainScope: false, explicit: false },
+  { mode: "main-scope reset in place (#77434)", hooks: true, mainScope: true, explicit: false },
+  { mode: "main-scope explicit TUI child", hooks: true, mainScope: true, explicit: true },
+  { mode: "command hooks disabled (#76957)", hooks: false, mainScope: false, explicit: false },
+])("sessions.create preserves $mode", async ({ hooks, mainScope, explicit }) => {
+  await createSessionStoreDir();
+  if (mainScope) {
+    testState.sessionConfig = { dmScope: "main" };
+    onTestFinished(() => {
+      testState.sessionConfig = undefined;
+    });
+  }
+  const parentId = "sess-parent";
+  const content = "remember this before new";
+  const transcriptPath = await writeStoredSession(parentId, { content });
+  beforeResetHookState.hasBeforeResetHook = hooks && !mainScope;
+  const result = await createFromMainSession({
+    ...(hooks ? { emitCommandHooks: true } : {}),
+    ...(explicit ? { key: "tui-explicit", agentId: "main" } : {}),
+  });
+  expect(result.ok).toBe(true);
+  if (!hooks) {
+    expectNoCreationHooks();
+    return;
+  }
+  if (mainScope) {
+    expect(readStoredSession()?.sessionId).toBe(parentId);
+  }
+  const [endEvent, startEvent] = lifecycleEvents();
+  expect(endEvent).toMatchObject({
+    sessionId: parentId,
+    sessionKey: "agent:main:main",
+    reason: "new",
+  });
+  if (!mainScope) {
+    expect(beforeResetHookMocks.runBeforeReset).toHaveBeenCalledTimes(1);
+    const [event, context] = firstHookCall(beforeResetHookMocks.runBeforeReset);
+    expect(event).toMatchObject({
+      sessionFile: transcriptPath,
+      reason: "new",
+      messages: [{ role: "user", content }],
+    });
+    expect(context).toMatchObject({
+      agentId: "main",
+      sessionKey: "agent:main:main",
+      sessionId: parentId,
+    });
+    expect(endEvent).toMatchObject({
+      nextSessionId: startEvent.sessionId,
+      nextSessionKey: startEvent.sessionKey,
+    });
+    expect(startEvent.resumedFrom).toBe(parentId);
+    expect(startEvent.sessionId).toEqual(expect.stringMatching(/[\s\S]+/));
+    expect(startEvent.sessionKey).toEqual(expect.stringMatching(/^agent:main:dashboard:[\s\S]+$/));
+  } else if (explicit) {
+    expect(result.payload?.key).toBe("agent:main:tui-explicit");
+    expect(result.payload?.sessionId).not.toBe(parentId);
+    expect(expectSingleCommandHookEvent("new").context?.commandSource).toBe("webchat");
+    expect(endEvent.nextSessionKey).toBe("agent:main:tui-explicit");
+    expect(startEvent.sessionKey).toBe("agent:main:tui-explicit");
+  } else {
+    expect(result.payload).toMatchObject({
+      key: "agent:main:main",
+      runStarted: false,
+      sessionId: parentId,
+    });
+    expect(startEvent).toMatchObject({ sessionKey: "agent:main:main", resumedFrom: parentId });
+  }
+});
+
+test("sessions.create waits for the parent run lifecycle before firing hooks", async () => {
+  const { storePath } = await createSessionStoreDir();
+  await writeStoredSession("sess-active-parent");
+  const operation = createReplyOperation({
+    sessionKey: "agent:main:main",
+    sessionId: "sess-active-parent",
+    agentId: "main",
+    resetTriggered: false,
+    target: captureSessionTarget({
+      storeScope: storePath,
+      sessionKey: "agent:main:main",
+      incarnation: "sess-active-parent",
+      agentId: "main",
+    }),
+  });
+  operation.setPhase("running");
+  try {
+    const result = await createFromMainSession({ key: "tui-next", emitCommandHooks: true });
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatchObject({ code: "UNAVAILABLE" });
+    expect(result.error?.message).toMatch(/parent session.*still active/i);
+    expectNoCreationHooks();
+  } finally {
+    operation.complete();
+  }
+});
+
+test("sessions.create waits for the parent work admission to release", async () => {
+  const { storePath } = await createSessionStoreDir();
+  await writeStoredSession("sess-finishing-parent");
+  const admission = await beginSessionEffect({
+    scope: storePath,
+    identities: ["agent:main:main", "sess-finishing-parent"],
+    assertAllowed: () => {},
+  });
+  try {
+    const result = await createFromMainSession({ key: "tui-next", emitCommandHooks: true });
+
+    expect(result).toMatchObject({ ok: false, error: { code: "UNAVAILABLE" } });
+    expect(commandHookEvents()).toHaveLength(0);
+    expect(sessionLifecycleHookMocks.runSessionEnd).not.toHaveBeenCalled();
+  } finally {
+    admission.release();
+  }
+});
+
+test("sessions.create fences new parent work while rollover hooks run", async () => {
+  const { storePath } = await createSessionStoreDir();
+  await writeStoredSession("sess-parent-fenced");
+  const hook = createRequestGate();
+  const admissionController = new AbortController();
+  let admission: ReturnType<typeof beginSessionEffect> | undefined;
+  sessionHookMocks.triggerInternalHook.mockImplementationOnce(() => hook.pause());
+
+  const creating = createFromMainSession({ key: "tui-next", emitCommandHooks: true });
+  const settledWork: Promise<unknown>[] = [Promise.allSettled([creating])];
+  let cleaningUp: Promise<void> | undefined;
+  const cleanup = () => {
+    hook.release();
+    admissionController.abort();
+    return (cleaningUp ??= (async () => {
+      const lease = await admission?.catch(() => undefined);
+      lease?.release();
+      await Promise.all(settledWork);
+      sessionHookMocks.triggerInternalHook.mockReset();
+    })());
+  };
+  pendingHookCleanups.add(cleanup);
+  try {
+    await Promise.race([
+      hook.entered,
+      creating.then((result) => {
+        throw new Error(
+          `Session creation settled before its rollover hook: ${result.error?.message ?? "no hook"}`,
+        );
+      }),
+    ]);
+    admissionController.signal.throwIfAborted();
+    expect(sessionHookMocks.triggerInternalHook).toHaveBeenCalledTimes(1);
+
+    let admissionStarted = false;
+    admission = beginSessionEffect({
+      scope: storePath,
+      identities: ["agent:main:main", "sess-parent-fenced"],
+      signal: admissionController.signal,
+      assertAllowed: () => {
+        admissionStarted = true;
+      },
+    });
+    settledWork.push(Promise.allSettled([admission]));
+    await Promise.resolve();
+    expect(admissionStarted).toBe(false);
+
+    hook.release();
+    expect((await creating).ok).toBe(true);
+    await admission;
+    expect(admissionStarted).toBe(true);
+  } finally {
+    await cleanup();
+    pendingHookCleanups.delete(cleanup);
+  }
+});
+
+test("sessions.reset clears cli session bindings for parent-linked non-subagent sessions (e.g. dashboard children)", async () => {
+  await createSessionStoreDir();
+  await writeStoredSession("sess-dashboard-child", {
+    key: "dashboard:child:42",
+    claudeCliSessionId: "claude-cli-dashboard-session",
+    cliSessionBindings: { "claude-cli": { sessionId: "claude-cli-dashboard-session" } },
+    cliSessionIds: { "claude-cli": "claude-cli-dashboard-session" },
+    // Parent linkage alone does not make this a spawned subagent.
+    parentSessionKey: "agent:main:main",
+    content: "hello from dashboard child",
+    messageId: "m-dashboard",
+  });
+
+  await resetSession("dashboard:child:42");
+
+  const nextEntry = readStoredSession("dashboard:child:42");
+  expect(nextEntry?.sessionId).toBe("sess-dashboard-child");
+  for (const key of [
+    "agentHarnessId",
+    "claudeCliSessionId",
+    "cliSessionBindings",
+    "cliSessionIds",
+  ] as const) {
+    expect(nextEntry?.[key]).toBeUndefined();
+  }
 });

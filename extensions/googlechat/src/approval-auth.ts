@@ -1,7 +1,5 @@
-import {
-  createResolvedApproverActionAuthAdapter,
-  resolveApprovalApprovers,
-} from "openclaw/plugin-sdk/approval-auth-runtime";
+import { createChannelApprovalAuth } from "openclaw/plugin-sdk/approval-auth-runtime";
+import type { ChannelMessagingAdapter } from "openclaw/plugin-sdk/core";
 import { normalizeLowercaseStringOrEmpty } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { resolveGoogleChatAccount } from "./accounts.js";
 import { isGoogleChatUserTarget, normalizeGoogleChatTarget } from "./targets.js";
@@ -18,15 +16,22 @@ function normalizeGoogleChatApproverId(value: string | number): string | undefin
   return `users/${suffix}`;
 }
 
-export const googleChatApprovalAuth = createResolvedApproverActionAuthAdapter({
+/** Google Chat sends to a numeric `users/<id>` deliver to the app's existing DM space with that user. */
+export function resolveGoogleChatDirectTarget(params: {
+  senderId: string;
+}): ReturnType<NonNullable<ChannelMessagingAdapter["resolveDirectTarget"]>> {
+  const to = normalizeGoogleChatApproverId(params.senderId);
+  return to ? { kind: "direct", to } : undefined;
+}
+
+const googleChatApproval = createChannelApprovalAuth({
   channelLabel: "Google Chat",
-  resolveApprovers: ({ cfg, accountId }) => {
+  resolveInputs: ({ cfg, accountId }) => {
     const account = resolveGoogleChatAccount({ cfg, accountId }).config;
-    return resolveApprovalApprovers({
-      allowFrom: account.dm?.allowFrom,
-      defaultTo: account.defaultTo,
-      normalizeApprover: normalizeGoogleChatApproverId,
-    });
+    return { allowFrom: account.allowFrom, defaultTo: account.defaultTo };
   },
-  normalizeSenderId: (value) => normalizeGoogleChatApproverId(value),
+  normalizeApprover: normalizeGoogleChatApproverId,
 });
+
+export const getGoogleChatApprovalApprovers = googleChatApproval.resolveApprovers;
+export const googleChatApprovalAuth = googleChatApproval.approvalAuth;

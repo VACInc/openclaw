@@ -1,46 +1,46 @@
-import type { Bot } from "grammy";
+import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createTelegramDraftStream } from "./draft-stream.js";
-
-type TelegramDraftStreamParams = Parameters<typeof createTelegramDraftStream>[0];
-
-function createMockDraftApi(sendMessageImpl?: () => Promise<{ message_id: number }>) {
-  return {
-    sendMessage: vi.fn(sendMessageImpl ?? (async () => ({ message_id: 17 }))),
-    editMessageText: vi.fn().mockResolvedValue(true),
-    deleteMessage: vi.fn().mockResolvedValue(true),
-  };
-}
+import {
+  createDraftStream,
+  createMockDraftApi,
+  telegramDraftCodeFixture,
+  type MockSentMessage,
+} from "./draft-stream.api.test-helpers.js";
+import { renderTelegramHtmlText, telegramHtmlToPlainTextFallback } from "./format.js";
+import { renderTelegramProgressDraftPreview } from "./progress-draft-preview.js";
+import { buildTelegramRichMarkdownPlan, type TelegramInputRichMessage } from "./rich-message.js";
 
 function createForumDraftStream(api: ReturnType<typeof createMockDraftApi>) {
-  return createThreadedDraftStream(api, { id: 99, scope: "forum" });
+  return createDraftStream(api, { thread: { id: 99, scope: "forum" } });
 }
 
-function createThreadedDraftStream(
+function expectPreviewSend(
   api: ReturnType<typeof createMockDraftApi>,
-  thread: { id: number; scope: "forum" | "dm" },
+  text: string,
+  params: Record<string, unknown> = {},
 ) {
-  return createDraftStream(api, { thread });
+  expect(api.sendMessage).toHaveBeenCalledWith(123, text, params);
 }
 
-function createDraftStream(
+function expectNthPreviewSend(
   api: ReturnType<typeof createMockDraftApi>,
-  overrides: Omit<Partial<TelegramDraftStreamParams>, "api" | "chatId"> = {},
+  call: number,
+  text: string,
+  params: Record<string, unknown> = {},
 ) {
-  return createTelegramDraftStream({
-    api: api as unknown as Bot["api"],
-    chatId: 123,
-    ...overrides,
-  });
+  expect(api.sendMessage).toHaveBeenNthCalledWith(call, 123, text, params);
 }
 
-async function expectInitialForumSend(
+function expectPreviewEdit(
   api: ReturnType<typeof createMockDraftApi>,
-  text = "Hello",
-): Promise<void> {
-  await vi.waitFor(() =>
-    expect(api.sendMessage).toHaveBeenCalledWith(123, text, { message_thread_id: 99 }),
-  );
+  text: string,
+  params?: Record<string, unknown>,
+) {
+  if (params) {
+    expect(api.editMessageText).toHaveBeenCalledWith(123, 17, text, params);
+    return;
+  }
+  expect(api.editMessageText).toHaveBeenCalledWith(123, 17, text);
 }
 
 function createForceNewMessageHarness(params: { throttleMs?: number } = {}) {
@@ -55,35 +55,101 @@ function createForceNewMessageHarness(params: { throttleMs?: number } = {}) {
   return { api, stream };
 }
 
-describe("createTelegramDraftStream", () => {
-  it("sends stream preview message with message_thread_id when provided", async () => {
-    const api = createMockDraftApi();
-    const stream = createForumDraftStream(api);
+async function updateAndFlush(stream: ReturnType<typeof createDraftStream>, text: string) {
+  stream.update(text);
+  await stream.flush();
+}
 
-    stream.update("Hello");
-    await expectInitialForumSend(api);
+async function withFakeTimers(run: () => Promise<void>) {
+  vi.useFakeTimers();
+  try {
+    await run();
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
+describe("createTelegramDraftStream", () => {
+  it("materializes only the newest lazy partial in a throttle window", async () => {
+    await withFakeTimers(async () => {
+      vi.setSystemTime(0);
+      const api = createMockDraftApi();
+      const stream = createDraftStream(api, { throttleMs: 250 });
+      let materializeCount = 0;
+
+      for (let index = 1; index <= 24; index += 1) {
+        stream.updateLazy(() => {
+          materializeCount += 1;
+          return `partial ${index}`;
+        });
+      }
+
+      expect(materializeCount).toBe(0);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(materializeCount).toBe(1);
+      expectPreviewSend(api, "partial 24");
+
+      vi.setSystemTime(500);
+      stream.updateLazy(() => {
+        materializeCount += 1;
+        return undefined;
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(materializeCount).toBe(2);
+      expect(api.sendMessage).toHaveBeenCalledTimes(1);
+      expect(api.editMessageText).not.toHaveBeenCalled();
+
+      stream.updateLazy(() => {
+        materializeCount += 1;
+        return "visible after empty";
+      });
+      await vi.advanceTimersByTimeAsync(250);
+      expect(materializeCount).toBe(3);
+      expectPreviewEdit(api, "visible after empty");
+    });
   });
 
-  it("edits existing stream preview message on subsequent updates", async () => {
+  it("stops before another preview when accepted-message validation fails", async () => {
+    const api = createMockDraftApi(async () => ({ message_id: 101, message_thread_id: 7 }));
+    const validationError = new Error("provider topic mismatch");
+    const validateProviderMessage = vi.fn(async () => {
+      throw validationError;
+    });
+    const stream = createDraftStream(api, { validateProviderMessage });
+
+    stream.update("First preview");
+    await expect(stream.waitForInFlight()).rejects.toBe(validationError);
+    stream.update("Second preview");
+    await expect(stream.flush()).rejects.toBe(validationError);
+
+    expect(validateProviderMessage).toHaveBeenCalledTimes(1);
+    expect(api.sendMessage).toHaveBeenCalledTimes(1);
+    expect(api.editMessageText).not.toHaveBeenCalled();
+  });
+
+  it("stops accepting updates before awaiting durable provider observation", async () => {
+    const observation = createDeferred<void>();
     const api = createMockDraftApi();
-    const stream = createForumDraftStream(api);
+    const onProviderMessage = vi.fn(() => observation.promise);
+    const stream = createDraftStream(api, { onProviderMessage });
 
-    stream.update("Hello");
-    await expectInitialForumSend(api);
-    await (api.sendMessage.mock.results[0]?.value as Promise<unknown>);
+    await updateAndFlush(stream, "Durable preview");
+    const stopPromise = stream.stop();
+    await vi.waitFor(() => expect(onProviderMessage).toHaveBeenCalledTimes(1));
 
-    stream.update("Hello again");
+    stream.update("Late update");
+    observation.resolve();
+    await stopPromise;
     await stream.flush();
 
-    expect(api.editMessageText).toHaveBeenCalledWith(123, 17, "Hello again");
+    expect(api.sendMessage).toHaveBeenCalledTimes(1);
+    expect(api.editMessageText).not.toHaveBeenCalled();
   });
 
   it("waits for in-flight updates before final flush edit", async () => {
-    let resolveSend: ((value: { message_id: number }) => void) | undefined;
-    const firstSend = new Promise<{ message_id: number }>((resolve) => {
-      resolveSend = resolve;
-    });
-    const api = createMockDraftApi(() => firstSend);
+    const firstSend = createDeferred<MockSentMessage>();
+    const api = createMockDraftApi(() => firstSend.promise);
     const stream = createForumDraftStream(api);
 
     stream.update("Hello");
@@ -92,62 +158,24 @@ describe("createTelegramDraftStream", () => {
     const flushPromise = stream.flush();
     expect(api.editMessageText).not.toHaveBeenCalled();
 
-    resolveSend?.({ message_id: 17 });
+    firstSend.resolve({ message_id: 17 });
     await flushPromise;
 
-    expect(api.editMessageText).toHaveBeenCalledWith(123, 17, "Hello final");
+    expectPreviewEdit(api, "Hello final");
   });
 
   it("omits message_thread_id for general topic id", async () => {
     const api = createMockDraftApi();
-    const stream = createThreadedDraftStream(api, { id: 1, scope: "forum" });
+    const stream = createDraftStream(api, { thread: { id: 1, scope: "forum" } });
 
     stream.update("Hello");
 
-    await vi.waitFor(() => expect(api.sendMessage).toHaveBeenCalledWith(123, "Hello", undefined));
+    await vi.waitFor(() => expectPreviewSend(api, "Hello"));
   });
 
-  it("uses sendMessage/editMessageText for dm thread previews", async () => {
-    const api = createMockDraftApi();
-    const stream = createThreadedDraftStream(api, { id: 42, scope: "dm" });
-
-    stream.update("Hello");
-    await vi.waitFor(() =>
-      expect(api.sendMessage).toHaveBeenCalledWith(123, "Hello", { message_thread_id: 42 }),
-    );
-    expect(api.editMessageText).not.toHaveBeenCalled();
-
-    stream.update("Hello again");
-    await stream.flush();
-
-    expect(api.editMessageText).toHaveBeenCalledWith(123, 17, "Hello again");
-  });
-
-  it("tracks when a message preview first became visible", async () => {
-    vi.useFakeTimers();
-    try {
-      vi.setSystemTime(new Date("2026-04-26T01:00:00.000Z"));
-      const api = createMockDraftApi();
-      const stream = createDraftStream(api);
-
-      stream.update("Hello");
-      await stream.flush();
-
-      expect(stream.visibleSinceMs?.()).toBe(Date.parse("2026-04-26T01:00:00.000Z"));
-
-      vi.setSystemTime(new Date("2026-04-26T01:01:00.000Z"));
-      stream.update("Hello again");
-      await stream.flush();
-
-      expect(stream.visibleSinceMs?.()).toBe(Date.parse("2026-04-26T01:00:00.000Z"));
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it.each(["forum", "dm"] as const)(
-    "does not retry %s message preview sends without the topic id",
-    async (scope) => {
+  it.each([{ scope: "direct-messages" as const, expected: { direct_messages_topic_id: 42 } }])(
+    "does not retry $scope message preview sends without the topic id",
+    async ({ scope, expected }) => {
       const api = createMockDraftApi();
       api.sendMessage.mockRejectedValueOnce(
         new Error("400: Bad Request: message thread not found"),
@@ -158,11 +186,10 @@ describe("createTelegramDraftStream", () => {
         warn,
       });
 
-      stream.update("Hello");
-      await stream.flush();
+      await updateAndFlush(stream, "Hello");
 
       expect(api.sendMessage).toHaveBeenCalledTimes(1);
-      expect(api.sendMessage).toHaveBeenCalledWith(123, "Hello", { message_thread_id: 42 });
+      expectPreviewSend(api, "Hello", expected);
       expect(warn).toHaveBeenCalledWith(
         "telegram stream preview failed: 400: Bad Request: message thread not found",
       );
@@ -172,121 +199,138 @@ describe("createTelegramDraftStream", () => {
     },
   );
 
-  it("keeps allow_sending_without_reply on message previews that target a reply", async () => {
+  it("converts <br> joins to newlines before parse_mode=HTML transport", async () => {
     const api = createMockDraftApi();
     const stream = createDraftStream(api, {
-      thread: { id: 42, scope: "dm" },
-      replyToMessageId: 411,
-    });
-
-    stream.update("Hello");
-    await stream.flush();
-
-    expect(api.sendMessage).toHaveBeenCalledWith(123, "Hello", {
-      message_thread_id: 42,
-      reply_to_message_id: 411,
-      allow_sending_without_reply: true,
-    });
-  });
-
-  it("materializes message previews using rendered HTML text", async () => {
-    const api = createMockDraftApi();
-    const stream = createDraftStream(api, {
-      thread: { id: 42, scope: "dm" },
+      // Progress drafts join rendered lines with <br>; Bot API parse_mode=HTML
+      // has no <br> tag, so sending it verbatim 400s every multi-line edit and
+      // drops the preview to the unformatted plain fallback.
       renderText: (text) => ({
-        text: text.replace("**bold**", "<b>bold</b>"),
+        text: `<b>Shelling</b><br>🧠 <i>${text}</i>`,
         parseMode: "HTML",
       }),
     });
 
-    stream.update("**bold**");
-    await stream.flush();
-    const materializedId = await stream.materialize?.();
+    await updateAndFlush(stream, "Thinking");
 
-    expect(materializedId).toBe(17);
-    expect(api.sendMessage).toHaveBeenCalledWith(123, "<b>bold</b>", {
-      message_thread_id: 42,
+    expect(api.sendMessage).toHaveBeenCalledWith(123, "<b>Shelling</b>\n🧠 <i>Thinking</i>", {
       parse_mode: "HTML",
     });
-    expect(api.sendMessage).toHaveBeenCalledTimes(1);
   });
 
-  it("returns existing preview id when materializing message transport", async () => {
-    const api = createMockDraftApi();
-    const stream = createDraftStream(api, {
-      thread: { id: 42, scope: "dm" },
+  it.each(["first"] as const)(
+    "keeps a settled %s reply target owned when reposition cleanup fails",
+    async (replyToMode) => {
+      await withFakeTimers(async () => {
+        const api = createMockDraftApi();
+        api.sendMessage
+          .mockResolvedValueOnce({ message_id: 17 })
+          .mockResolvedValueOnce({ message_id: 42 })
+          .mockResolvedValueOnce({ message_id: 43 });
+        api.deleteMessage.mockRejectedValueOnce(new Error("delete rejected"));
+        const warn = vi.fn();
+        const stream = createDraftStream(api, {
+          replyToMessageId: 411,
+          replyToMode,
+          thread: { id: 42, scope: "dm" },
+          warn,
+        });
+
+        await updateAndFlush(stream, "Old preview");
+        stream.rotateToNewMessageDeferringDelete();
+        await updateAndFlush(stream, "Replacement preview");
+
+        expectNthPreviewSend(api, 2, "Replacement preview", { message_thread_id: 42 });
+        await vi.advanceTimersByTimeAsync(4_000);
+        expect(api.deleteMessage).toHaveBeenCalledWith(123, 17);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining("cleanup failed"));
+
+        // The old message remains visible, so later pages must not reuse its
+        // single-use reply target after cleanup rejection.
+        stream.forceNewMessage();
+        await updateAndFlush(stream, "Later preview");
+        expectNthPreviewSend(api, 3, "Later preview", { message_thread_id: 42 });
+      });
+    },
+  );
+
+  it("does not report a first preview cleared while its send is in flight", async () => {
+    await withFakeTimers(async () => {
+      const send = createDeferred<MockSentMessage>();
+      const api = createMockDraftApi();
+      api.sendMessage.mockReturnValueOnce(send.promise);
+      const onProviderMessage = vi.fn();
+      const stream = createDraftStream(api, { onProviderMessage });
+
+      stream.update("Temporary preview");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(api.sendMessage).toHaveBeenCalledTimes(1);
+
+      const clearPromise = stream.clear();
+      send.resolve({ message_id: 17 });
+      await vi.advanceTimersByTimeAsync(0);
+      await clearPromise;
+
+      expect(onProviderMessage).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(api.deleteMessage).toHaveBeenCalledWith(123, 17);
     });
-
-    stream.update("Hello");
-    await stream.flush();
-    const materializedId = await stream.materialize?.();
-
-    expect(materializedId).toBe(17);
-    expect(api.sendMessage).toHaveBeenCalledTimes(1);
   });
 
-  it("deletes message preview on clear after finalization", async () => {
-    const api = createMockDraftApi();
-    const stream = createThreadedDraftStream(api, { id: 42, scope: "dm" });
+  it("keeps a rotated preview until Telegram accepts its replacement", async () => {
+    await withFakeTimers(async () => {
+      const replacement = createDeferred<MockSentMessage>();
+      const api = createMockDraftApi();
+      api.sendMessage
+        .mockResolvedValueOnce({ message_id: 17 })
+        .mockReturnValueOnce(replacement.promise);
+      const stream = createDraftStream(api);
 
-    stream.update("Hello");
-    await stream.flush();
-    stream.update("Hello again");
-    await stream.stop();
-    await stream.clear();
+      await updateAndFlush(stream, "Answer preview");
+      stream.rotateToNewMessageDeferringDelete();
+      stream.update("Replacement");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(api.sendMessage).toHaveBeenCalledTimes(2);
 
-    expect(api.sendMessage).toHaveBeenCalledWith(123, "Hello", { message_thread_id: 42 });
-    expect(api.editMessageText).toHaveBeenCalledWith(123, 17, "Hello again");
-    expect(api.deleteMessage).toHaveBeenCalledWith(123, 17);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(api.deleteMessage).not.toHaveBeenCalled();
+
+      replacement.resolve({ message_id: 42 });
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(api.deleteMessage).toHaveBeenCalledWith(123, 17);
+    });
   });
 
-  it("creates new message after forceNewMessage is called", async () => {
-    const { api, stream } = createForceNewMessageHarness();
+  it("keeps a rotated preview visible when its replacement send fails", async () => {
+    await withFakeTimers(async () => {
+      const api = createMockDraftApi();
+      api.sendMessage
+        .mockResolvedValueOnce({ message_id: 17 })
+        .mockRejectedValueOnce(new Error("replacement rejected"));
+      const stream = createDraftStream(api, { warn: vi.fn() });
 
-    // First message
-    stream.update("Hello");
-    await stream.flush();
-    expect(api.sendMessage).toHaveBeenCalledTimes(1);
+      await updateAndFlush(stream, "Answer preview");
+      stream.rotateToNewMessageDeferringDelete();
+      await updateAndFlush(stream, "Replacement");
+      await stream.stop();
 
-    // Normal edit (same message)
-    stream.update("Hello edited");
-    await stream.flush();
-    expect(api.editMessageText).toHaveBeenCalledWith(123, 17, "Hello edited");
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(api.sendMessage).toHaveBeenCalledTimes(2);
+      expect(stream.sendMayHaveLanded("Replacement")).toBe(true);
+      expect(api.deleteMessage).not.toHaveBeenCalled();
 
-    // Force new message (e.g. after thinking block ends)
-    stream.forceNewMessage();
-    stream.update("After thinking");
-    await stream.flush();
-
-    // Should have sent a second new message, not edited the first
-    expect(api.sendMessage).toHaveBeenCalledTimes(2);
-    expect(api.sendMessage).toHaveBeenLastCalledWith(123, "After thinking", undefined);
-  });
-
-  it("creates new message after cleanup and forceNewMessage", async () => {
-    const { api, stream } = createForceNewMessageHarness();
-
-    stream.update("Stale preview");
-    await stream.flush();
-
-    await stream.clear();
-    expect(api.deleteMessage).toHaveBeenCalledWith(123, 17);
-
-    stream.forceNewMessage();
-    stream.update("Next preview");
-    await stream.flush();
-
-    expect(api.sendMessage).toHaveBeenCalledTimes(2);
-    expect(api.sendMessage).toHaveBeenLastCalledWith(123, "Next preview", undefined);
+      await stream.clear();
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(api.deleteMessage).toHaveBeenCalledWith(123, 17);
+    });
   });
 
   it("sends first update immediately after forceNewMessage within throttle window", async () => {
-    vi.useFakeTimers();
-    try {
+    await withFakeTimers(async () => {
       const { api, stream } = createForceNewMessageHarness({ throttleMs: 1000 });
 
-      stream.update("Hello");
-      await vi.waitFor(() => expect(api.sendMessage).toHaveBeenCalledTimes(1));
+      await updateAndFlush(stream, "Hello");
+      expect(api.sendMessage).toHaveBeenCalledTimes(1);
 
       stream.update("Hello edited");
       expect(api.editMessageText).not.toHaveBeenCalled();
@@ -294,312 +338,597 @@ describe("createTelegramDraftStream", () => {
       stream.forceNewMessage();
       stream.update("Second message");
       await vi.waitFor(() => expect(api.sendMessage).toHaveBeenCalledTimes(2));
-      expect(api.sendMessage).toHaveBeenLastCalledWith(123, "Second message", undefined);
-    } finally {
-      vi.useRealTimers();
-    }
+      expectNthPreviewSend(api, 2, "Second message");
+    });
   });
 
-  it("does not rebind to an old message when forceNewMessage races an in-flight send", async () => {
-    let resolveFirstSend: ((value: { message_id: number }) => void) | undefined;
-    const firstSend = new Promise<{ message_id: number }>((resolve) => {
-      resolveFirstSend = resolve;
-    });
-    const api = {
-      sendMessage: vi.fn().mockReturnValueOnce(firstSend).mockResolvedValueOnce({ message_id: 42 }),
-      editMessageText: vi.fn().mockResolvedValue(true),
-      deleteMessage: vi.fn().mockResolvedValue(true),
-    };
-    const onSupersededPreview = vi.fn();
-    const stream = createTelegramDraftStream({
-      api: api as unknown as Bot["api"],
-      chatId: 123,
-      onSupersededPreview,
-    });
-
-    stream.update("Message A partial");
-    await vi.waitFor(() => expect(api.sendMessage).toHaveBeenCalledTimes(1));
-
-    // Rotate to message B before message A send resolves.
-    stream.forceNewMessage();
-    stream.update("Message B partial");
-
-    resolveFirstSend?.({ message_id: 17 });
-    await stream.flush();
-
-    expect(onSupersededPreview).toHaveBeenCalledTimes(1);
-    const [supersededPreview] = onSupersededPreview.mock.calls.at(0) ?? [];
-    expect(supersededPreview).toEqual({
-      messageId: 17,
-      textSnapshot: "Message A partial",
-      parseMode: undefined,
-      visibleSinceMs: supersededPreview.visibleSinceMs,
-    });
-    expect(typeof supersededPreview.visibleSinceMs).toBe("number");
-    expect(Number.isFinite(supersededPreview.visibleSinceMs)).toBe(true);
-    expect(api.sendMessage).toHaveBeenCalledTimes(2);
-    expect(api.sendMessage).toHaveBeenNthCalledWith(2, 123, "Message B partial", undefined);
-    expect(api.editMessageText).not.toHaveBeenCalledWith(123, 17, "Message B partial");
-  });
-
-  it("marks sendMayHaveLanded after an ambiguous first preview send failure", async () => {
+  it("retries pre-connect first preview send failures instead of stopping", async () => {
     const api = createMockDraftApi();
-    api.sendMessage.mockRejectedValueOnce(new Error("timeout after Telegram accepted send"));
-    const stream = createDraftStream(api);
-
-    stream.update("Hello");
-    await stream.flush();
-
-    expect(api.sendMessage).toHaveBeenCalledTimes(1);
-    expect(stream.sendMayHaveLanded?.()).toBe(true);
-  });
-
-  async function expectSendMayHaveLandedStateAfterFirstFailure(error: Error, expected: boolean) {
-    const api = createMockDraftApi();
-    api.sendMessage.mockRejectedValueOnce(error);
-    const stream = createDraftStream(api);
-
-    stream.update("Hello");
-    await stream.flush();
-
-    expect(api.sendMessage).toHaveBeenCalledTimes(1);
-    expect(stream.sendMayHaveLanded?.()).toBe(expected);
-  }
-
-  it("clears sendMayHaveLanded on pre-connect first preview send failures", async () => {
-    await expectSendMayHaveLandedStateAfterFirstFailure(
+    api.sendMessage.mockRejectedValueOnce(
       Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),
-      false,
     );
-  });
+    const stream = createDraftStream(api);
 
-  it("clears sendMayHaveLanded on Telegram 4xx client rejections", async () => {
-    await expectSendMayHaveLandedStateAfterFirstFailure(
-      Object.assign(new Error("403: Forbidden"), { error_code: 403 }),
-      false,
-    );
-  });
-
-  it("supports rendered previews with parse_mode", async () => {
-    const api = createMockDraftApi();
-    const stream = createTelegramDraftStream({
-      api: api as unknown as Bot["api"],
-      chatId: 123,
-      renderText: (text) => ({ text: `<i>${text}</i>`, parseMode: "HTML" }),
-    });
-
-    stream.update("hello");
-    await stream.flush();
-    expect(api.sendMessage).toHaveBeenCalledWith(123, "<i>hello</i>", { parse_mode: "HTML" });
-
-    stream.update("hello again");
-    await stream.flush();
-    expect(api.editMessageText).toHaveBeenCalledWith(123, 17, "<i>hello again</i>", {
-      parse_mode: "HTML",
-    });
-  });
-
-  it("continues in a new message when rendered preview crosses maxChars", async () => {
-    const api = createMockDraftApi();
-    api.sendMessage
-      .mockResolvedValueOnce({ message_id: 17 })
-      .mockResolvedValueOnce({ message_id: 42 });
-    const stream = createDraftStream(api, { maxChars: 20 });
-
-    stream.update("Hello world");
-    await stream.flush();
-    stream.update("Hello world foo bar baz qux");
+    await updateAndFlush(stream, "Hello");
     await stream.flush();
 
     expect(api.sendMessage).toHaveBeenCalledTimes(2);
-    expect(api.sendMessage).toHaveBeenNthCalledWith(1, 123, "Hello world", undefined);
-    expect(api.sendMessage).toHaveBeenNthCalledWith(2, 123, "foo bar baz qux", undefined);
+    expect(stream.sendMayHaveLanded("Hello")).toBe(false);
+    expect(stream.messageId()).toBe(17);
   });
 
-  it("splits a first oversized rendered preview into chained messages", async () => {
+  it("treats message-is-not-modified edits as delivered", async () => {
     const api = createMockDraftApi();
-    api.sendMessage
-      .mockResolvedValueOnce({ message_id: 17 })
-      .mockResolvedValueOnce({ message_id: 42 });
-    const stream = createDraftStream(api, { maxChars: 10 });
+    api.editMessageText.mockRejectedValueOnce(
+      Object.assign(
+        new Error("Call to 'editMessageText' failed! (400: Bad Request: message is not modified)"),
+        { error_code: 400 },
+      ),
+    );
+    const warn = vi.fn();
+    const stream = createDraftStream(api, { warn });
 
-    stream.update("1234567890ABCDEFGHIJ");
-    await stream.flush();
+    await updateAndFlush(stream, "Hello");
+    await updateAndFlush(stream, "Hello again");
+    await updateAndFlush(stream, "Hello more");
 
-    expect(api.sendMessage).toHaveBeenCalledTimes(2);
-    expect(api.sendMessage).toHaveBeenNthCalledWith(1, 123, "1234567890", undefined);
-    expect(api.sendMessage).toHaveBeenNthCalledWith(2, 123, "ABCDEFGHIJ", undefined);
+    expect(api.editMessageText).toHaveBeenCalledTimes(2);
+    expect(api.editMessageText).toHaveBeenLastCalledWith(123, 17, "Hello more");
+    expect(warn).not.toHaveBeenCalled();
   });
 
-  it("retains overflow preview pages", async () => {
+  it("retries the preview edit after a transient network failure", async () => {
     const api = createMockDraftApi();
-    api.sendMessage
-      .mockResolvedValueOnce({ message_id: 17 })
-      .mockResolvedValueOnce({ message_id: 42 });
-    const onSupersededPreview = vi.fn();
-    const stream = createDraftStream(api, {
-      maxChars: 20,
-      onSupersededPreview,
-    });
+    api.editMessageText.mockRejectedValueOnce(
+      Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }),
+    );
+    const warn = vi.fn();
+    const stream = createDraftStream(api, { warn });
 
-    stream.update("Hello world");
-    await stream.flush();
-    stream.update("Hello world foo bar baz qux");
+    await updateAndFlush(stream, "Hello");
+    await updateAndFlush(stream, "Hello again");
+    expect(warn).toHaveBeenCalledWith(
+      "telegram stream preview edit failed (retrying): read ECONNRESET",
+    );
+
     await stream.flush();
 
-    expect(onSupersededPreview).toHaveBeenCalledTimes(1);
-    const [supersededPreview] = onSupersededPreview.mock.calls.at(0) ?? [];
-    expect(supersededPreview).toEqual({
-      messageId: 17,
-      textSnapshot: "Hello world",
-      parseMode: undefined,
-      visibleSinceMs: supersededPreview.visibleSinceMs,
-      retain: true,
-    });
-    expect(typeof supersededPreview.visibleSinceMs).toBe("number");
-    expect(Number.isFinite(supersededPreview.visibleSinceMs)).toBe(true);
+    expect(api.editMessageText).toHaveBeenCalledTimes(2);
+    expect(api.editMessageText).toHaveBeenLastCalledWith(123, 17, "Hello again");
+    expect(stream.lastDeliveredText?.()).toBe("Hello again");
   });
 
-  it("enforces maxChars after renderText expansion", async () => {
+  it("keeps the newest preview pending when the account limiter skips a flooded edit", async () => {
     const api = createMockDraftApi();
     const warn = vi.fn();
-    const stream = createTelegramDraftStream({
-      api: api as unknown as Bot["api"],
-      chatId: 123,
-      maxChars: 100,
-      renderText: () => ({ text: `<b>${"<".repeat(120)}</b>`, parseMode: "HTML" }),
-      warn,
-    });
+    const flooded = () =>
+      Object.assign(new Error("429: Too Many Requests: retry after 5"), {
+        error_code: 429,
+        parameters: { retry_after: 5 },
+      });
+    api.editMessageText
+      .mockRejectedValueOnce(flooded())
+      .mockRejectedValueOnce(flooded())
+      .mockRejectedValueOnce(flooded())
+      .mockRejectedValueOnce(flooded());
+    const stream = createDraftStream(api, { warn });
 
-    stream.update("short raw text");
+    await updateAndFlush(stream, "Hello");
+    for (const text of ["one", "two", "three", "four"]) {
+      await updateAndFlush(stream, `Hello ${text}`);
+    }
+    stream.update("Hello final");
+    await stream.stop();
+
+    // Skipped previews do not spend the failure budget that stops the stream.
+    expect(api.editMessageText).toHaveBeenLastCalledWith(123, 17, "Hello final");
+    expect(stream.lastDeliveredText()).toBe("Hello final");
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("preview failed"));
+  });
+
+  it("stops the preview after repeated retryable edit failures", async () => {
+    const api = createMockDraftApi();
+    api.editMessageText.mockRejectedValue(
+      Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }),
+    );
+    const warn = vi.fn();
+    const stream = createDraftStream(api, { warn });
+
+    await updateAndFlush(stream, "Hello");
+    await updateAndFlush(stream, "Hello again");
+    await stream.flush();
+    await stream.flush();
+    await stream.flush();
     await stream.flush();
 
+    expect(api.editMessageText).toHaveBeenCalledTimes(4);
+    expect(warn).toHaveBeenCalledWith("telegram stream preview failed: read ECONNRESET");
+  });
+
+  it("falls back to plain preview text when an HTML edit renders empty", async () => {
+    const api = createMockDraftApi();
+    const warn = vi.fn();
+    const stream = createDraftStream(api, { warn });
+
+    stream.updatePreview({ text: "<b>Working</b>", parseMode: "HTML" });
+    await stream.flush();
+
+    api.editMessageText
+      .mockRejectedValueOnce(new Error("400: Bad Request: message text is empty"))
+      .mockResolvedValueOnce(true);
+    stream.updatePreview({ text: "<b>Done &lt;&amp;&gt;</b>", parseMode: "HTML" });
+    await stream.flush();
+
+    expect(api.editMessageText).toHaveBeenNthCalledWith(1, 123, 17, "<b>Done &lt;&amp;&gt;</b>", {
+      parse_mode: "HTML",
+    });
+    expect(api.editMessageText).toHaveBeenNthCalledWith(2, 123, 17, "Done <&>");
+    expect(stream.currentMessageSnapshot?.()).toEqual({
+      text: "Done <&>",
+      sourceText: "Done &lt;&amp;&gt;",
+      sourceTextMode: "html",
+    });
+    expect(warn).toHaveBeenCalledWith(
+      "telegram stream preview edit degrade=plain-fallback:empty-content: 400: Bad Request: message text is empty",
+    );
+  });
+
+  it("uses rich send and edit for previews when explicitly enabled", async () => {
+    const api = createMockDraftApi();
+    const stream = createDraftStream(api, { richMessages: true });
+
+    await updateAndFlush(
+      stream,
+      "## Plan\n\n| A |\n| --- |\n| x |\n\nOAuth profile: openai:fixture@example.com",
+    );
+
+    expect(api.raw.sendRichMessage).toHaveBeenCalledTimes(1);
+    const first = api.raw.sendRichMessage.mock.calls[0]?.[0] as {
+      rich_message?: TelegramInputRichMessage;
+    };
+    expect(first?.rich_message?.blocks?.some((block) => block.type === "heading")).toBe(true);
+    expect(first?.rich_message?.blocks?.some((block) => block.type === "table")).toBe(true);
+    expect(first?.rich_message?.skip_entity_detection).toBe(true);
     expect(api.sendMessage).not.toHaveBeenCalled();
+
+    await updateAndFlush(stream, "## Plan updated\n\n| B |\n| --- |\n| y |");
+
+    expect(api.raw.editMessageText).toHaveBeenCalledTimes(1);
+    const edit = api.raw.editMessageText.mock.calls[0]?.[0] as {
+      rich_message?: TelegramInputRichMessage;
+    };
+    expect(edit?.rich_message?.blocks?.some((block) => block.type === "heading")).toBe(true);
     expect(api.editMessageText).not.toHaveBeenCalled();
-    expect(warn).toHaveBeenCalledWith("telegram stream preview stopped (text length 127 > 100)");
+  });
+
+  it("paginates rendered fenced code without losing code context", async () => {
+    const text = telegramDraftCodeFixture;
+    const pagePattern = /^<pre><code class="language-ts">[\s\S]*<\/code><\/pre>$/u;
+    const api = createMockDraftApi();
+    const onSupersededPreview = vi.fn();
+    const stream = createDraftStream(api, {
+      maxChars: 55,
+      onRetainedPage: onSupersededPreview,
+      renderText: (value) => ({
+        text: renderTelegramHtmlText(value),
+        parseMode: "HTML",
+      }),
+    });
+
+    stream.update(text);
+    await stream.stop();
+
+    const pages = api.sendMessage.mock.calls.map((call) => call[1]);
+    expect(pages.length).toBeGreaterThan(1);
+    expect(pages.every((page) => pagePattern.test(page))).toBe(true);
+    const visiblePages = pages.map(telegramHtmlToPlainTextFallback);
+    expect(visiblePages.join("")).toBe("  const one = 1;\n  const two = 2;\n  return one + two;\n");
+    expect(onSupersededPreview.mock.calls.map(([page]) => page.textSnapshot)).toEqual(
+      visiblePages.slice(0, -1),
+    );
+    expect(stream.currentMessageSnapshot?.()).toMatchObject({
+      text: visiblePages.at(-1),
+      sourceText: pages.at(-1),
+      sourceTextMode: "html",
+    });
+  });
+
+  it("paginates one rendered rich-code plan without reparsing Markdown tails", async () => {
+    const api = createMockDraftApi();
+    const onSupersededPreview = vi.fn();
+    const text = telegramDraftCodeFixture;
+    const stream = createDraftStream(api, {
+      // Plain code body is shorter than HTML-wrapped rich text; keep the limit
+      // under the pre body so pagination still splits across messages.
+      maxChars: 30,
+      richMessages: true,
+      onRetainedPage: onSupersededPreview,
+    });
+
+    stream.update(text);
+    await stream.stop();
+
+    const pages = api.raw.sendRichMessage.mock.calls.map((call) => {
+      const params = call[0] as { rich_message?: TelegramInputRichMessage };
+      return params.rich_message?.blocks ?? [];
+    });
+    expect(pages.length).toBeGreaterThan(1);
+    expect(pages.every((blocks) => blocks.every((block) => block.type === "pre"))).toBe(true);
+    expect(
+      pages.every((blocks) =>
+        blocks.some((block) => block.type === "pre" && block.language === "ts"),
+      ),
+    ).toBe(true);
+    expect(
+      pages
+        .flatMap((blocks) => blocks.map((block) => (block.type === "pre" ? block.text : "")))
+        .join(""),
+    ).toBe("  const one = 1;\n  const two = 2;\n  return one + two;");
+    expect(onSupersededPreview).toHaveBeenCalledTimes(pages.length - 1);
+  });
+
+  it("preserves whitespace-only code content across rich pages", async () => {
+    const api = createMockDraftApi();
+    const text = ["```", " ".repeat(80), "```"].join("\n");
+    const stream = createDraftStream(api, { maxChars: 40, richMessages: true });
+
+    stream.update(text);
+    await stream.stop();
+
+    const pages = api.raw.sendRichMessage.mock.calls.map((call) => {
+      const params = call[0] as { rich_message?: TelegramInputRichMessage };
+      return params.rich_message?.blocks ?? [];
+    });
+    expect(pages.length).toBeGreaterThan(1);
+    expect(pages.every((blocks) => blocks.every((block) => block.type === "pre"))).toBe(true);
+    expect(
+      pages
+        .flatMap((blocks) => blocks.map((block) => (block.type === "pre" ? block.text : "")))
+        .join("")
+        .replace(/\n$/u, ""),
+    ).toBe(" ".repeat(80));
+  });
+
+  it("keeps a single-use reply target until the first draft send is accepted", async () => {
+    let rejected = false;
+    let nextMessageId = 17;
+    const api = createMockDraftApi();
+    api.sendMessage.mockImplementation(async () => {
+      if (!rejected) {
+        rejected = true;
+        throw Object.assign(new Error("429: retry after 1"), {
+          error_code: 429,
+          parameters: { retry_after: 1 },
+        });
+      }
+      return { message_id: nextMessageId++ };
+    });
+    const stream = createDraftStream(api, {
+      maxChars: 10,
+      replyToMessageId: 411,
+      replyToMode: "first",
+    });
+
+    stream.update("1234567890ABCDEFGHIJ");
+    await stream.stop();
+    await stream.stop();
+
+    const replyParams = {
+      reply_parameters: {
+        message_id: 411,
+        allow_sending_without_reply: true,
+      },
+    };
+    expectNthPreviewSend(api, 1, "1234567890", replyParams);
+    expectNthPreviewSend(api, 2, "1234567890", replyParams);
+    expectNthPreviewSend(api, 3, "ABCDEFGHIJ");
+  });
+
+  it("resumes final pagination at the first rejected page", async () => {
+    await withFakeTimers(async () => {
+      const accepted: string[] = [];
+      const attempts: string[] = [];
+      let rejectedSecondPage = false;
+      let nextMessageId = 17;
+      const api = createMockDraftApi();
+      api.sendMessage.mockImplementation(async (_chatId, text) => {
+        const page = text;
+        attempts.push(page);
+        if (page === "ABCDEFGHIJ" && !rejectedSecondPage) {
+          rejectedSecondPage = true;
+          throw Object.assign(new Error("429: retry after 1"), {
+            error_code: 429,
+            parameters: { retry_after: 1 },
+          });
+        }
+        accepted.push(page);
+        return { message_id: nextMessageId++ };
+      });
+      const onSupersededPreview = vi.fn();
+      const stream = createDraftStream(api, {
+        maxChars: 10,
+        onRetainedPage: onSupersededPreview,
+      });
+
+      stream.update("1234567890ABCDEFGHIJKLMNOPQRST");
+      await stream.stop();
+
+      expect(attempts).toEqual(["1234567890", "ABCDEFGHIJ", "ABCDEFGHIJ", "KLMNOPQRST"]);
+      expect(accepted).toEqual(["1234567890", "ABCDEFGHIJ", "KLMNOPQRST"]);
+      expect(onSupersededPreview.mock.calls.map(([page]) => page.textSnapshot)).toEqual([
+        "1234567890",
+        "ABCDEFGHIJ",
+      ]);
+    });
   });
 });
 
 describe("draft stream initial message debounce", () => {
-  const createMockApi = () => ({
-    sendMessage: vi.fn().mockResolvedValue({ message_id: 42 }),
-    editMessageText: vi.fn().mockResolvedValue(true),
-    deleteMessage: vi.fn().mockResolvedValue(true),
-  });
-
-  function createDebouncedStream(api: ReturnType<typeof createMockApi>, minInitialChars = 30) {
-    return createTelegramDraftStream({
-      api: api as unknown as Bot["api"],
-      chatId: 123,
-      minInitialChars,
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+  it("sends short complete rich progress and resumes after clear", async () => {
+    const api = createMockDraftApi(async () => ({ message_id: 42 }));
+    const stream = createDraftStream(api, { richMessages: true, minInitialChars: 30 });
+    const progress = (text: string) => ({
+      text,
+      complete: true as const,
+      richMessage: buildTelegramRichMarkdownPlan(text).richMessage,
     });
-  }
-
-  beforeEach(() => {
-    vi.useFakeTimers();
+    stream.updatePreview(progress("0/1 complete"));
+    await stream.flush();
+    expect(api.raw.sendRichMessage).toHaveBeenCalledOnce();
+    await stream.clear();
+    stream.forceNewMessage();
+    await updateAndFlush(stream, "Hi");
+    expect(api.raw.sendRichMessage).toHaveBeenCalledOnce();
+    stream.updatePreview(progress("1/1 complete"));
+    await stream.flush();
+    expect(api.raw.sendRichMessage).toHaveBeenCalledTimes(2);
+    stream.update("Done");
+    await stream.stop();
+    expect(api.raw.editMessageText).toHaveBeenCalled();
+    await vi.runOnlyPendingTimersAsync();
+    expect(api.deleteMessage).toHaveBeenCalledOnce();
   });
+});
 
-  afterEach(() => {
-    vi.useRealTimers();
-  });
+describe("Telegram draft link previews", () => {
+  it.each([false, true])(
+    "suppresses progress link cards through send, edit and stop (rich fallback: %s)",
+    async (richMessages) => {
+      const api = createMockDraftApi();
+      const error = new Error("400: Bad Request: RICH_MESSAGE_URL_INVALID");
+      api.raw.sendRichMessage.mockRejectedValue(error);
+      api.raw.editMessageText.mockRejectedValue(error);
+      const stream = createDraftStream(api, { richMessages });
+      const preview = (text: string) =>
+        renderTelegramProgressDraftPreview(
+          { lines: [text] },
+          { richMessages, toolProgress: true, maxLines: 5, maxLineChars: 300 },
+        );
 
-  describe("isFinal has highest priority", () => {
-    it("sends immediately on stop() even with 1 character", async () => {
-      const api = createMockApi();
-      const stream = createDebouncedStream(api);
+      stream.updatePreview(preview("Reading https://example.com"));
+      await stream.flush();
+      expect(api.sendMessage).toHaveBeenLastCalledWith(
+        123,
+        richMessages
+          ? "Reading https://example.com"
+          : 'Reading <a href="https://example.com">https://example.com</a>',
+        expect.objectContaining({
+          link_preview_options: { is_disabled: true },
+          ...(richMessages ? {} : { parse_mode: "HTML" }),
+        }),
+      );
 
-      stream.update("Y");
+      stream.updatePreview(preview("Checking https://example.com"));
+      await stream.flush();
       await stream.stop();
-      await stream.flush();
+      expect(api.editMessageText).toHaveBeenLastCalledWith(
+        123,
+        17,
+        richMessages
+          ? "Checking https://example.com"
+          : 'Checking <a href="https://example.com">https://example.com</a>',
+        expect.objectContaining({
+          link_preview_options: { is_disabled: true },
+          ...(richMessages ? {} : { parse_mode: "HTML" }),
+        }),
+      );
+    },
+  );
 
-      expect(api.sendMessage).toHaveBeenCalledWith(123, "Y", undefined);
-    });
-
-    it("sends immediately on stop() with short sentence", async () => {
-      const api = createMockApi();
-      const stream = createDebouncedStream(api);
-
-      stream.update("Ok.");
-      await stream.stop();
-      await stream.flush();
-
-      expect(api.sendMessage).toHaveBeenCalledWith(123, "Ok.", undefined);
-    });
+  it("restores the answer policy even when only the frame's link policy changes", async () => {
+    const api = createMockDraftApi();
+    const stream = createDraftStream(api);
+    const text = "https://example.com";
+    stream.updatePreview({ text, linkPreview: false });
+    await stream.flush();
+    await updateAndFlush(stream, text);
+    expect(api.editMessageText).toHaveBeenLastCalledWith(123, 17, text);
   });
+});
 
-  describe("minInitialChars threshold", () => {
-    it("does not send first message below threshold", async () => {
-      const api = createMockApi();
-      const stream = createDebouncedStream(api);
+const replyQuote = {
+  text: "Original request",
+  position: 0,
+  entities: [{ type: "bold", offset: 0, length: 8 }],
+};
 
-      stream.update("Processing");
-      await stream.flush();
-
-      expect(api.sendMessage).not.toHaveBeenCalled();
-    });
-
-    it("does not send a first message when discard() supersedes a short partial", async () => {
-      const api = createMockApi();
-      const stream = createDebouncedStream(api);
-
-      stream.update("Processing");
-      await stream.discard?.();
-      await stream.flush();
-
-      expect(api.sendMessage).not.toHaveBeenCalled();
-      expect(api.editMessageText).not.toHaveBeenCalled();
-    });
-
-    it("sends first message when reaching threshold", async () => {
-      const api = createMockApi();
-      const stream = createDebouncedStream(api);
-
-      stream.update("I am processing your request..");
-      await stream.flush();
-
-      expect(api.sendMessage).toHaveBeenCalled();
-    });
-
-    it("works with longer text above threshold", async () => {
-      const api = createMockApi();
-      const stream = createDebouncedStream(api);
-
-      stream.update("I am processing your request, please wait a moment");
-      await stream.flush();
-
-      expect(api.sendMessage).toHaveBeenCalled();
-    });
-  });
-
-  describe("subsequent updates after first message", () => {
-    it("edits normally after first message is sent", async () => {
-      const api = createMockApi();
-      const stream = createDebouncedStream(api);
-
-      stream.update("I am processing your request..");
-      await stream.flush();
-      expect(api.sendMessage).toHaveBeenCalledTimes(1);
-
-      stream.update("I am processing your request.. and summarizing");
-      await stream.flush();
-
-      expect(api.editMessageText).toHaveBeenCalled();
-      expect(api.sendMessage).toHaveBeenCalledTimes(1);
-    });
-  });
-
-  describe("default behavior without debounce params", () => {
-    it("sends immediately without minInitialChars set (backward compatible)", async () => {
-      const api = createMockApi();
-      const stream = createTelegramDraftStream({
-        api: api as unknown as Bot["api"],
-        chatId: 123,
+describe("Telegram preview native quotes", () => {
+  it.each([false, true])(
+    "retains the accepted preview after quote rejection (rich: %s)",
+    async (rich) => {
+      const api = createMockDraftApi();
+      const send = rich ? api.raw.sendRichMessage : api.sendMessage;
+      send.mockRejectedValueOnce(new Error("Bad Request: quote not found"));
+      const stream = createDraftStream(api, {
+        thread: { id: 99, scope: "forum" },
+        replyToMessageId: 7,
+        replyToMode: "all",
+        replyQuote,
+        richMessages: rich,
+        renderText: (text) =>
+          rich
+            ? { text, richMessage: buildTelegramRichMarkdownPlan(text).richMessage }
+            : { text, parseMode: "HTML" },
       });
+      try {
+        await updateAndFlush(stream, "First");
+        stream.update("Final");
+        await stream.stop();
+        const requests = rich
+          ? api.raw.sendRichMessage.mock.calls.map(([params]) => params)
+          : api.sendMessage.mock.calls.map((call) => call[2]);
+        expect(requests).toHaveLength(2);
+        expect(requests[0]).toMatchObject({
+          message_thread_id: 99,
+          reply_parameters: {
+            message_id: 7,
+            allow_sending_without_reply: true,
+            quote: replyQuote.text,
+            quote_position: 0,
+            quote_entities: replyQuote.entities,
+          },
+        });
+        expect(requests[1]).toMatchObject(
+          rich
+            ? {
+                message_thread_id: 99,
+                reply_parameters: { message_id: 7, allow_sending_without_reply: true },
+              }
+            : {
+                message_thread_id: 99,
+                reply_to_message_id: 7,
+                allow_sending_without_reply: true,
+              },
+        );
+        expect(requests[1]).not.toHaveProperty("reply_parameters.quote");
+        if (rich) {
+          expect(api.raw.editMessageText).toHaveBeenCalledWith(
+            expect.objectContaining({ chat_id: 123, message_id: 17 }),
+          );
+          expect(api.sendMessage).not.toHaveBeenCalled();
+        } else {
+          expect(api.editMessageText).toHaveBeenCalledWith(123, 17, "Final", {
+            parse_mode: "HTML",
+          });
+        }
+        expect(stream.currentMessageSnapshot()).toMatchObject({
+          text: "Final",
+          replyToMessageId: 7,
+        });
+        expect(api.deleteMessage).not.toHaveBeenCalled();
+      } finally {
+        await stream.discard();
+      }
+    },
+  );
 
-      stream.update("Hi");
-      await stream.flush();
+  it.each([
+    { failure: "quote", retirement: "authorization" },
+    { failure: "quote", retirement: "discard" },
+    { failure: "format", retirement: "authorization" },
+  ])(
+    "does not retry $failure after $retirement retires the send",
+    async ({ failure, retirement }) => {
+      const pending = createDeferred<MockSentMessage>();
+      void pending.promise.catch(() => undefined);
+      const api = createMockDraftApi();
+      api.raw.sendRichMessage.mockImplementationOnce(() => pending.promise);
+      let authorized = true;
+      const stream = createDraftStream(api, {
+        replyToMessageId: 7,
+        replyToMode: "all",
+        replyQuote,
+        richMessages: true,
+        renderText: (text) => ({
+          text,
+          richMessage: buildTelegramRichMarkdownPlan(text).richMessage,
+        }),
+        warn: vi.fn(),
+      });
+      let discarding: Promise<void> | undefined;
+      const rejection = new Error(
+        failure === "quote"
+          ? "Bad Request: quote not found"
+          : "Bad Request: RICH_MESSAGE_ENTITIES_INVALID",
+      );
+      try {
+        stream.update("Retired answer", {
+          assertPlatformSendAuthorized: () => {
+            if (!authorized) {
+              throw new Error("Send authority revoked");
+            }
+          },
+        });
+        await vi.waitFor(() => expect(api.raw.sendRichMessage).toHaveBeenCalledOnce());
+        if (retirement === "authorization") {
+          authorized = false;
+        } else {
+          discarding = stream.discard();
+        }
+        pending.reject(rejection);
+        await stream.waitForInFlight();
+        await discarding;
+        expect(api.raw.sendRichMessage).toHaveBeenCalledOnce();
+        expect(api.sendMessage).not.toHaveBeenCalled();
+      } finally {
+        pending.reject(rejection);
+        await stream.discard();
+        await discarding;
+      }
+    },
+  );
+});
 
-      expect(api.sendMessage).toHaveBeenCalledWith(123, "Hi", undefined);
+describe("Telegram preview send authority", () => {
+  it("does not apply a failed final's authority to the next generation's lazy preview", async () => {
+    const api = createMockDraftApi();
+    api.sendMessage.mockResolvedValueOnce({ message_id: 17 }).mockResolvedValueOnce({
+      message_id: 42,
     });
+    api.editMessageText.mockRejectedValue(new Error("Bad Request: message to edit not found"));
+    const stream = createDraftStream(api);
+    let authorized = true;
+    await updateAndFlush(stream, "Working");
+    stream.update("Final answer", {
+      assertPlatformSendAuthorized: () => {
+        if (!authorized) {
+          throw new Error("Send authority revoked");
+        }
+      },
+    });
+    await stream.stop();
+    expect(stream.isStopped()).toBe(true);
+    authorized = false;
+
+    stream.forceNewMessage();
+    stream.updateLazy(() => "Next turn");
+    await stream.flush();
+    expectNthPreviewSend(api, 2, "Next turn");
+    expect(stream.isStopped()).toBe(false);
+  });
+
+  it("keeps a final's authority for its resume attempt when a late lazy update is ignored", async () => {
+    const api = createMockDraftApi();
+    const firstFinalEdit = Promise.withResolvers<never>();
+    api.editMessageText.mockReturnValueOnce(firstFinalEdit.promise);
+    const stream = createDraftStream(api);
+    let authorized = true;
+    await updateAndFlush(stream, "Working");
+    stream.update("Final answer", {
+      assertPlatformSendAuthorized: () => {
+        if (!authorized) {
+          throw new Error("Send authority revoked");
+        }
+      },
+    });
+    const stopping = stream.stop();
+    await vi.waitFor(() => expect(api.editMessageText).toHaveBeenCalledOnce());
+    stream.updateLazy(() => "Late partial");
+    authorized = false;
+    firstFinalEdit.reject(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }));
+    await stopping.catch(() => undefined);
+    expect(api.editMessageText).toHaveBeenCalledOnce();
   });
 });

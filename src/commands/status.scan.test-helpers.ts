@@ -1,18 +1,26 @@
+// Status scan test helpers provide shared mocks and config fixtures for scan suites.
 import type { Mock } from "vitest";
+import "../test-utils/prepare-compiled-subprocesses.js";
 import { vi } from "vitest";
 import type { OpenClawConfig } from "../config/types.js";
+import { createTestConfigSnapshot } from "./test-runtime-config-helpers.js";
 
 type UnknownMock = Mock<(...args: unknown[]) => unknown>;
 type ResolveConfigPathMock = Mock<() => string>;
+type ReadConfigSnapshot =
+  typeof import("../config/config.js").readConfigFileSnapshotWithPluginMetadata;
 
 type StatusScanSharedMocks = {
   resolveConfigPath: ResolveConfigPathMock;
-  hasPotentialConfiguredChannels: UnknownMock;
-  hasConfiguredChannelsForReadOnlyScope: UnknownMock;
-  readBestEffortConfig: UnknownMock;
+  resolveGatewayPort: Mock<(cfg?: OpenClawConfig) => number>;
+  hasConfiguredChannels: UnknownMock;
+  hasConfiguredChannelsForReadOnlyScopeAsync: UnknownMock;
+  readConfigFileSnapshotWithPluginMetadata: Mock<ReadConfigSnapshot>;
   resolveCommandSecretRefsViaGateway: UnknownMock;
   getUpdateCheckResult: UnknownMock;
-  getAgentLocalStatuses: UnknownMock;
+  getAgentLocalStatuses: Mock<
+    (cfg: OpenClawConfig) => Promise<{ defaultId: string | null; agents: unknown[] }>
+  >;
   getStatusSummary: UnknownMock;
   getMemorySearchManager: UnknownMock;
   buildGatewayConnectionDetails: UnknownMock;
@@ -26,9 +34,10 @@ type StatusScanSharedMocks = {
 export function createStatusScanSharedMocks(configPathLabel: string): StatusScanSharedMocks {
   return {
     resolveConfigPath: vi.fn(() => `/tmp/openclaw-${configPathLabel}-missing-${process.pid}.json`),
-    hasPotentialConfiguredChannels: vi.fn(),
-    hasConfiguredChannelsForReadOnlyScope: vi.fn(),
-    readBestEffortConfig: vi.fn(),
+    resolveGatewayPort: vi.fn((cfg?: OpenClawConfig) => cfg?.gateway?.port ?? 18789),
+    hasConfiguredChannels: vi.fn(),
+    hasConfiguredChannelsForReadOnlyScopeAsync: vi.fn(),
+    readConfigFileSnapshotWithPluginMetadata: vi.fn<ReadConfigSnapshot>(),
     resolveCommandSecretRefsViaGateway: vi.fn(),
     getUpdateCheckResult: vi.fn(),
     getAgentLocalStatuses: vi.fn(),
@@ -57,8 +66,10 @@ function createStatusOsSummaryModuleMock(): StatusOsSummaryModuleMock {
   };
 }
 
-type StatusScanDepsRuntimeModuleMock = {
-  getTailnetHostname: UnknownMock;
+type StatusScanDepsRuntimeModuleMock = Pick<
+  typeof import("./status.scan.deps.runtime.js"),
+  "getMemoryProvider" | "isMemoryProviderNative"
+> & {
   getMemorySearchManager: StatusScanSharedMocks["getMemorySearchManager"];
 };
 
@@ -66,13 +77,17 @@ function createStatusScanDepsRuntimeModuleMock(
   mocks: Pick<StatusScanSharedMocks, "getMemorySearchManager">,
 ): StatusScanDepsRuntimeModuleMock {
   return {
-    getTailnetHostname: vi.fn(),
+    getMemoryProvider: vi.fn<StatusScanDepsRuntimeModuleMock["getMemoryProvider"]>(async () => ({
+      provider: null,
+    })),
     getMemorySearchManager: mocks.getMemorySearchManager,
+    isMemoryProviderNative: vi.fn<StatusScanDepsRuntimeModuleMock["isMemoryProviderNative"]>(
+      () => false,
+    ),
   };
 }
 
 type StatusGatewayProbeModuleMock = {
-  pickGatewaySelfPresence: Mock<() => null>;
   resolveGatewayProbeAuthResolution: StatusScanSharedMocks["resolveGatewayProbeAuthResolution"];
 };
 
@@ -80,7 +95,6 @@ function createStatusGatewayProbeModuleMock(
   mocks: Pick<StatusScanSharedMocks, "resolveGatewayProbeAuthResolution">,
 ): StatusGatewayProbeModuleMock {
   return {
-    pickGatewaySelfPresence: vi.fn(() => null),
     resolveGatewayProbeAuthResolution: mocks.resolveGatewayProbeAuthResolution,
   };
 }
@@ -131,17 +145,30 @@ function createStatusUpdateModuleMock(mocks: Pick<StatusScanSharedMocks, "getUpd
 
 function createStatusAgentLocalModuleMock(
   mocks: Pick<StatusScanSharedMocks, "getAgentLocalStatuses">,
-): { getAgentLocalStatuses: StatusScanSharedMocks["getAgentLocalStatuses"] } {
+): {
+  collectStatusLocalSnapshot: (
+    cfg: OpenClawConfig,
+  ) => Promise<{ defaultId: string | null; publish: () => unknown; sessionStores: undefined }>;
+} {
   return {
-    getAgentLocalStatuses: mocks.getAgentLocalStatuses,
+    collectStatusLocalSnapshot: async (cfg) => {
+      const agentStatus = await mocks.getAgentLocalStatuses(cfg);
+      return {
+        defaultId: agentStatus.defaultId,
+        publish: () => agentStatus,
+        sessionStores: undefined,
+      };
+    },
   };
 }
 
-function createStatusSummaryModuleMock(mocks: Pick<StatusScanSharedMocks, "getStatusSummary">): {
-  getStatusSummary: StatusScanSharedMocks["getStatusSummary"];
-} {
+function createStatusSummaryModuleMock(mocks: Pick<StatusScanSharedMocks, "getStatusSummary">) {
   return {
     getStatusSummary: mocks.getStatusSummary,
+    prepareStatusSummary: async (...args: unknown[]) => {
+      const summary = await mocks.getStatusSummary(...args);
+      return { publish: () => ({ summary, sessionStores: undefined }) };
+    },
   };
 }
 
@@ -179,23 +206,22 @@ export async function loadStatusScanModuleForTest(
   vi.resetModules();
   const getStatusCommandSecretTargetIds = mocks.getStatusCommandSecretTargetIds ?? vi.fn(() => []);
   const resolveMemorySearchConfig =
-    mocks.resolveMemorySearchConfig ?? vi.fn(() => ({ store: { path: "/tmp/main.sqlite" } }));
+    mocks.resolveMemorySearchConfig ??
+    vi.fn(() => ({ store: { databasePath: "/tmp/main.sqlite" } }));
 
-  vi.doMock("../channels/config-presence.js", () => ({
-    hasPotentialConfiguredChannels: mocks.hasPotentialConfiguredChannels,
-  }));
+  // mock-isolation: Status scans drive channel presence from the test mocks, not saved plugin state.
   vi.doMock("../plugins/channel-plugin-ids.js", () => ({
-    hasConfiguredChannelsForReadOnlyScope: (params: {
+    hasConfiguredChannelsForReadOnlyScopeAsync: async (params: {
       config: OpenClawConfig;
       env?: NodeJS.ProcessEnv;
       includePersistedAuthState?: boolean;
-    }) => mocks.hasConfiguredChannelsForReadOnlyScope(params),
+    }) => mocks.hasConfiguredChannelsForReadOnlyScopeAsync(params),
     listConfiguredChannelIdsForReadOnlyScope: (params: {
       config: OpenClawConfig;
       env?: NodeJS.ProcessEnv;
       includePersistedAuthState?: boolean;
     }) =>
-      mocks.hasPotentialConfiguredChannels(
+      mocks.hasConfiguredChannels(
         params.config,
         params.env,
         params.includePersistedAuthState === undefined
@@ -206,11 +232,10 @@ export async function loadStatusScanModuleForTest(
         : [],
   }));
 
-  vi.doMock("../config/io.js", () => ({
-    readBestEffortConfig: mocks.readBestEffortConfig,
-  }));
-  vi.doMock("../config/config.js", () => ({
-    readBestEffortConfig: mocks.readBestEffortConfig,
+  vi.doMock("../config/config.js", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../config/config.js")>()),
+    readConfigFileSnapshotWithPluginMetadata: mocks.readConfigFileSnapshotWithPluginMetadata,
+    resolveGatewayPort: mocks.resolveGatewayPort,
   }));
   vi.doMock("../cli/command-secret-targets.js", () => ({
     getStatusCommandSecretTargetIds,
@@ -229,11 +254,10 @@ export async function loadStatusScanModuleForTest(
     vi.doMock("./status-all/channels.js", () => ({
       buildChannelsTable: mocks.buildChannelsTable,
     }));
-    vi.doMock("./status.scan.runtime.js", () => ({
-      statusScanRuntime: {
-        buildChannelsTable: mocks.buildChannelsTable,
-        collectChannelStatusIssues: vi.fn(() => []),
-      },
+    vi.doMock("./status.scan.runtime.js", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("./status.scan.runtime.js")>()),
+      buildChannelsTable: mocks.buildChannelsTable,
+      collectChannelStatusIssues: vi.fn(() => []),
     }));
   }
 
@@ -250,12 +274,15 @@ export async function loadStatusScanModuleForTest(
   }));
   vi.doMock("./status.update.js", () => createStatusUpdateModuleMock(mocks));
   vi.doMock("./status.agent-local.js", () => createStatusAgentLocalModuleMock(mocks));
-  vi.doMock("./status.summary.js", () => createStatusSummaryModuleMock(mocks));
+  vi.doMock("../status/summary.js", () => createStatusSummaryModuleMock(mocks));
   vi.doMock("../infra/os-summary.js", () => createStatusOsSummaryModuleMock());
   vi.doMock("./status.scan.deps.runtime.js", () => createStatusScanDepsRuntimeModuleMock(mocks));
   vi.doMock("../gateway/call.js", () => createStatusGatewayCallModuleMock(mocks));
   vi.doMock("../gateway/probe.js", () => ({
     probeGateway: mocks.probeGateway,
+  }));
+  vi.doMock("../cli/daemon-cli/diagnostic-readiness.js", () => ({
+    waitForGatewayDiagnosticReadiness: async () => undefined,
   }));
   vi.doMock("../gateway/probe-target.js", () => ({
     resolveGatewayProbeTarget: mocks.resolveGatewayProbeTarget,
@@ -266,7 +293,10 @@ export async function loadStatusScanModuleForTest(
     buildGatewayConnectionDetailsWithResolvers: mocks.buildGatewayConnectionDetails,
   }));
   vi.doMock("../process/exec.js", () => createStatusExecModuleMock());
-  vi.doMock("../cli/plugin-registry.js", () => createStatusPluginRegistryModuleMock(mocks));
+  vi.doMock("../plugins/runtime/runtime-registry-loader.js", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../plugins/runtime/runtime-registry-loader.js")>()),
+    ...createStatusPluginRegistryModuleMock(mocks),
+  }));
   vi.doMock("../plugins/status.js", () => createStatusPluginStatusModuleMock(mocks));
 
   if (options.fastJson) {
@@ -287,41 +317,16 @@ export function createStatusScanConfig<T extends object = OpenClawConfig>(
 
 export function createStatusSummary(
   options: {
-    linkChannel?: { linked: boolean };
     byAgent?: unknown[];
   } = {},
 ) {
   return {
-    linkChannel: options.linkChannel,
-    tasks: {
-      total: 0,
-      active: 0,
-      terminal: 0,
-      failures: 0,
-      byStatus: {
-        queued: 0,
-        running: 0,
-        succeeded: 0,
-        failed: 0,
-        timed_out: 0,
-        cancelled: 0,
-        lost: 0,
-      },
-      byRuntime: {
-        subagent: 0,
-        acp: 0,
-        cli: 0,
-        cron: 0,
-      },
-    },
     sessions: {
       count: 0,
       paths: [],
       defaults: {},
       recent: [],
-      ...(Object.prototype.hasOwnProperty.call(options, "byAgent")
-        ? { byAgent: options.byAgent ?? [] }
-        : {}),
+      ...(Object.hasOwn(options, "byAgent") ? { byAgent: options.byAgent ?? [] } : {}),
     },
   };
 }
@@ -364,13 +369,11 @@ function createStatusGatewayProbeFailure() {
 
 export function createStatusMemorySearchConfig(): OpenClawConfig {
   return createStatusScanConfig({
-    agents: {
-      defaults: {
-        memorySearch: {
-          provider: "local",
-          local: { modelPath: "/tmp/model.gguf" },
-          fallback: "none",
-        },
+    memory: {
+      search: {
+        provider: "local",
+        local: { modelPath: "/tmp/model.gguf" },
+        fallback: "none",
       },
     },
   });
@@ -393,23 +396,21 @@ export function applyStatusScanDefaults(
     sourceConfig?: OpenClawConfig;
     resolvedConfig?: OpenClawConfig;
     summary?: ReturnType<typeof createStatusSummary>;
-    update?: ReturnType<typeof createStatusUpdateResult> | false;
-    gatewayProbe?: ReturnType<typeof createStatusGatewayProbeFailure> | false;
     memoryManager?: ReturnType<typeof createStatusMemorySearchManager>;
   } = {},
 ) {
   const sourceConfig = options.sourceConfig ?? createStatusScanConfig();
   const resolvedConfig = options.resolvedConfig ?? sourceConfig;
 
-  mocks.hasPotentialConfiguredChannels.mockReturnValue(options.hasConfiguredChannels ?? false);
-  mocks.hasConfiguredChannelsForReadOnlyScope.mockImplementation((rawParams: unknown) => {
+  mocks.hasConfiguredChannels.mockReturnValue(options.hasConfiguredChannels ?? false);
+  mocks.hasConfiguredChannelsForReadOnlyScopeAsync.mockImplementation((rawParams: unknown) => {
     const params = rawParams as {
       config: OpenClawConfig;
       env?: NodeJS.ProcessEnv;
       includePersistedAuthState?: boolean;
     };
     return Boolean(
-      mocks.hasPotentialConfiguredChannels(
+      mocks.hasConfiguredChannels(
         params.config,
         params.env,
         params.includePersistedAuthState === undefined
@@ -418,7 +419,14 @@ export function applyStatusScanDefaults(
       ),
     );
   });
-  mocks.readBestEffortConfig.mockResolvedValue(sourceConfig);
+  mocks.readConfigFileSnapshotWithPluginMetadata.mockResolvedValue({
+    snapshot: {
+      ...createTestConfigSnapshot(sourceConfig, sourceConfig, mocks.resolveConfigPath()),
+      exists: false,
+      raw: null,
+      parsed: sourceConfig,
+    },
+  });
   mocks.resolveCommandSecretRefsViaGateway.mockResolvedValue({
     resolvedConfig,
     diagnostics: [],
@@ -433,44 +441,10 @@ export function applyStatusScanDefaults(
   mocks.ensurePluginRegistryLoaded.mockImplementation(() => {});
   mocks.buildPluginCompatibilityNotices.mockReturnValue([]);
 
-  if (options.update !== false) {
-    mocks.getUpdateCheckResult.mockResolvedValue(options.update ?? createStatusUpdateResult());
-  }
-
-  if (options.gatewayProbe !== false) {
-    mocks.probeGateway.mockResolvedValue(options.gatewayProbe ?? createStatusGatewayProbeFailure());
-  }
+  mocks.getUpdateCheckResult.mockResolvedValue(createStatusUpdateResult());
+  mocks.probeGateway.mockResolvedValue(createStatusGatewayProbeFailure());
 
   if (options.memoryManager) {
     mocks.getMemorySearchManager.mockResolvedValue(options.memoryManager);
-  }
-}
-
-export async function withTemporaryEnv(
-  overrides: Record<string, string | undefined>,
-  run: () => Promise<void>,
-) {
-  const previousEntries = Object.fromEntries(
-    Object.keys(overrides).map((key) => [key, process.env[key]]),
-  );
-
-  for (const [key, value] of Object.entries(overrides)) {
-    if (value === undefined) {
-      delete process.env[key];
-    } else {
-      process.env[key] = value;
-    }
-  }
-
-  try {
-    await run();
-  } finally {
-    for (const [key, value] of Object.entries(previousEntries)) {
-      if (value === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = value;
-      }
-    }
   }
 }

@@ -1,541 +1,521 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import path from "node:path";
+import { expectDefined } from "@openclaw/normalization-core";
+import { describe, expect, it, vi } from "vitest";
 import {
-  DEFAULT_RESTART_SUCCESS_CONTINUATION_MESSAGE,
-  type RestartSentinelPayload,
-} from "../../infra/restart-sentinel.js";
-import type { RespawnSupervisor } from "../../infra/supervisor-markers.js";
-import type { UpdateInstallSurface, UpdateRunResult } from "../../infra/update-runner.js";
+  GATEWAY_CLIENT_IDS,
+  GATEWAY_CLIENT_MODES,
+} from "../../../packages/gateway-protocol/src/client-info.js";
+import { resolveDefaultSessionStorePath } from "../../config/sessions/paths.js";
+import {
+  loadTranscriptEvents,
+  upsertSessionEntryCore,
+} from "../../config/sessions/session-accessor.js";
+import type { RestartSentinelPayload } from "../../infra/restart-sentinel.js";
+import {
+  getUpdateRun,
+  listUpdateRuns,
+  recordUpdateRunPhase,
+} from "../../infra/update-run-ledger.js";
+import { createDeferredCore } from "../../shared/deferred.js";
+import { withEnvAsync } from "../../test-utils/env.js";
+import { INTERNAL_MESSAGE_CHANNEL } from "../../utils/message-channel.js";
+import {
+  sentinelState,
+  withTransferredUpdateHandoff,
+  isRestartEnabledMock,
+  detectRespawnSupervisorMock as detectSupervisor,
+  normalizeUpdateChannelMock,
+  getUpdateAvailableMock,
+  adoptUpdateCampaignMock,
+  startManagedServiceUpdateHandoffMock as startHandoff,
+  transferManagedServiceUpdateHandoffMock as transferHandoff,
+  sendGatewayLifecycleNoticeMock as sendNotice,
+  scheduleGatewayRestartMock as scheduleRestart,
+  resolveGatewayLifecycleNoticeRouteMock as resolveNoticeRoute,
+  readGatewayOwnerLeaseAsyncMock,
+  invokeUpdateRun,
+  captureUpdateRunPayload,
+  mockGlobalInstallSurface,
+} from "./update.test-harness.js";
 
-// Capture the sentinel payload written during update.run
-let capturedPayload: RestartSentinelPayload | undefined;
+const restarting = "⏳ Preparing to restart OpenClaw… The update is not complete yet.";
 
-const runGatewayUpdateMock = vi.fn<() => Promise<UpdateRunResult>>();
-const resolveUpdateInstallSurfaceMock = vi.fn<() => Promise<UpdateInstallSurface>>(async () => ({
-  kind: "git",
-  mode: "git",
-  root: "/tmp/openclaw",
-  packageRoot: "/tmp/openclaw",
-}));
-const getLatestUpdateRestartSentinelMock = vi.fn<() => RestartSentinelPayload | null>(() => null);
-const recordLatestUpdateRestartSentinelMock = vi.fn();
-const isRestartEnabledMock = vi.fn(() => true);
-const readPackageVersionMock = vi.fn(async () => "1.0.0");
-const detectRespawnSupervisorMock = vi.fn<() => RespawnSupervisor | null>(() => null);
-const startManagedServiceUpdateHandoffMock = vi.fn(async () => ({
-  status: "started" as const,
-  pid: 12345,
-  command: "openclaw update --yes --timeout 1800",
-  logPath: "/tmp/openclaw-update-run-handoff/handoff.log",
-}));
+function expectHandoff(fields: Record<string, unknown>) {
+  expect(startHandoff).toHaveBeenCalledWith(expect.objectContaining(fields));
+}
 
-const scheduleGatewaySigusr1RestartMock = vi.fn(() => ({ scheduled: true }));
+function expectServingHandoff(payload: unknown, fields: Record<string, unknown>) {
+  expectHandoff(fields);
+  expect(startHandoff).toHaveBeenCalledOnce();
+  expect(transferHandoff).toHaveBeenCalledOnce();
+  expect(scheduleRestart).not.toHaveBeenCalled();
+  expect(payload).toMatchObject({ ok: true, restart: null });
+}
 
-vi.mock("../../config/config.js", () => ({
-  getRuntimeConfig: () => ({ update: {} }),
-}));
+function managedPackage() {
+  mockGlobalInstallSurface();
+  detectSupervisor.mockReturnValue("launchd");
+  getUpdateAvailableMock.mockReturnValue({
+    currentVersion: "1.0.0",
+    latestVersion: "2.0.0",
+    channel: "stable",
+  });
+}
 
-vi.mock("../../config/commands.flags.js", () => ({
-  isRestartEnabled: isRestartEnabledMock,
-}));
+function deferNotice() {
+  const delivered = createDeferredCore<boolean>();
+  const started = createDeferredCore();
+  sendNotice.mockImplementationOnce(() => {
+    started.resolve();
+    return delivered.promise;
+  });
+  return { delivered, started };
+}
 
-vi.mock("../../config/sessions.js", () => ({
-  extractDeliveryInfo: (sessionKey: string | undefined) => {
-    if (!sessionKey) {
-      return { deliveryContext: undefined, threadId: undefined };
-    }
-    // Simulate a threaded Slack session
-    if (sessionKey.includes(":thread:")) {
-      return {
-        deliveryContext: { channel: "slack", to: "slack:C0123ABC", accountId: "workspace-1" },
-        threadId: "1234567890.123456",
-      };
-    }
-    return {
-      deliveryContext: { channel: "webchat", to: "webchat:user-123", accountId: "default" },
-      threadId: undefined,
-    };
-  },
-}));
-
-vi.mock("../../infra/openclaw-root.js", async () => {
-  const actual = await vi.importActual<typeof import("../../infra/openclaw-root.js")>(
-    "../../infra/openclaw-root.js",
+async function internalSession(sessionId: string) {
+  const sessionKey = "agent:main:webchat:lane";
+  const storePath = resolveDefaultSessionStorePath("main");
+  await upsertSessionEntryCore(
+    { agentId: "main", sessionKey, storePath },
+    { sessionId, updatedAt: 1, delivery: { kind: "internal" } },
   );
-  return {
-    ...actual,
-    resolveOpenClawPackageRoot: async () => "/tmp/openclaw",
-  };
-});
-
-vi.mock("../../infra/restart-sentinel.js", async () => {
-  const actual = await vi.importActual("../../infra/restart-sentinel.js");
-  return {
-    ...(actual as Record<string, unknown>),
-    writeRestartSentinel: async (payload: RestartSentinelPayload) => {
-      capturedPayload = payload;
-      return "/tmp/sentinel.json";
-    },
-  };
-});
-
-vi.mock("../../infra/restart.js", () => ({
-  scheduleGatewaySigusr1Restart: scheduleGatewaySigusr1RestartMock,
-}));
-
-vi.mock("../../infra/package-json.js", () => ({
-  readPackageVersion: readPackageVersionMock,
-}));
-
-vi.mock("../../infra/supervisor-markers.js", () => ({
-  detectRespawnSupervisor: detectRespawnSupervisorMock,
-}));
-
-vi.mock("../../infra/update-channels.js", () => ({
-  normalizeUpdateChannel: () => undefined,
-}));
-
-vi.mock("../../infra/update-runner.js", () => ({
-  resolveUpdateInstallSurface: resolveUpdateInstallSurfaceMock,
-  runGatewayUpdate: runGatewayUpdateMock,
-}));
-
-vi.mock("../protocol/index.js", () => ({
-  validateUpdateStatusParams: () => true,
-  validateUpdateRunParams: () => true,
-}));
-
-vi.mock("../server-restart-sentinel.js", () => ({
-  getLatestUpdateRestartSentinel: getLatestUpdateRestartSentinelMock,
-  recordLatestUpdateRestartSentinel: recordLatestUpdateRestartSentinelMock,
-}));
-
-vi.mock("./restart-request.js", () => ({
-  parseRestartRequestParams: (params: Record<string, unknown>) => ({
-    sessionKey: params.sessionKey,
-    note: params.note,
-    continuationMessage: params.continuationMessage,
-    restartDelayMs: undefined,
-  }),
-}));
-
-vi.mock("./update-managed-service-handoff.js", () => ({
-  startManagedServiceUpdateHandoff: startManagedServiceUpdateHandoffMock,
-  formatManagedServiceUpdateCommand: (timeoutMs?: number) =>
-    timeoutMs
-      ? `openclaw update --yes --timeout ${Math.ceil(timeoutMs / 1000)}`
-      : "openclaw update --yes",
-  buildManagedServiceHandoffUnavailableMessage: (command: string) =>
-    `Run \`${command}\` from a shell outside the gateway service.`,
-}));
-
-vi.mock("./validation.js", () => ({
-  assertValidParams: () => true,
-}));
-
-beforeEach(() => {
-  capturedPayload = undefined;
-  isRestartEnabledMock.mockReset();
-  isRestartEnabledMock.mockReturnValue(true);
-  readPackageVersionMock.mockClear();
-  readPackageVersionMock.mockResolvedValue("1.0.0");
-  detectRespawnSupervisorMock.mockReset();
-  detectRespawnSupervisorMock.mockReturnValue(null);
-  runGatewayUpdateMock.mockClear();
-  runGatewayUpdateMock.mockResolvedValue({
-    status: "ok",
-    mode: "npm",
-    after: { version: "2.0.0" },
-    steps: [],
-    durationMs: 100,
-  });
-  resolveUpdateInstallSurfaceMock.mockClear();
-  resolveUpdateInstallSurfaceMock.mockResolvedValue({
-    kind: "git",
-    mode: "git",
-    root: "/tmp/openclaw",
-    packageRoot: "/tmp/openclaw",
-  });
-  getLatestUpdateRestartSentinelMock.mockClear();
-  recordLatestUpdateRestartSentinelMock.mockClear();
-  startManagedServiceUpdateHandoffMock.mockClear();
-  scheduleGatewaySigusr1RestartMock.mockClear();
-  scheduleGatewaySigusr1RestartMock.mockReturnValue({ scheduled: true });
-});
-
-async function invokeUpdateRun(
-  params: Record<string, unknown>,
-  respond?: (ok: boolean, response?: unknown) => void,
-) {
-  const { updateHandlers } = await import("./update.js");
-  const onRespond = respond ?? (() => {});
-  await updateHandlers["update.run"]({
-    params,
-    respond: onRespond as never,
-    context: { getRuntimeConfig: () => ({ update: {} }) },
-  } as never);
+  const { extractDeliveryInfo } = await import("../../config/sessions/delivery-info.js");
+  const sessions = await import("../../config/sessions.js");
+  vi.mocked(sessions.extractDeliveryInfo).mockImplementationOnce(extractDeliveryInfo);
+  return { sessionKey, storePath };
 }
 
 function readCapturedPayload(): RestartSentinelPayload {
-  if (!capturedPayload) {
+  if (!sentinelState.capturedPayload) {
     throw new Error("expected restart sentinel payload");
   }
-  return capturedPayload;
+  return sentinelState.capturedPayload;
 }
 
-function firstMockCall(
-  mock: { mock: { calls: Array<readonly unknown[]> } },
-  label: string,
-): readonly unknown[] {
-  const call = mock.mock.calls[0];
-  if (!call) {
-    throw new Error(`expected ${label} call`);
-  }
-  return call;
-}
+describe("update.run acknowledgement", () => {
+  const sessionKey = "agent:main:slack:dm:C0123ABC:thread:1234567890.123456";
+  const canonicalSessionKey = "agent:main:slack:dm:c0123abc:thread:1234567890.123456";
 
-describe("update.run sentinel deliveryContext", () => {
-  it("includes deliveryContext in sentinel payload when sessionKey is provided", async () => {
-    capturedPayload = undefined;
-
-    let responded = false;
-    await invokeUpdateRun({ sessionKey: "agent:main:webchat:dm:user-123" }, () => {
-      responded = true;
-    });
-
-    expect(responded).toBe(true);
-    const payload = readCapturedPayload();
-    expect(payload.deliveryContext).toEqual({
-      channel: "webchat",
-      to: "webchat:user-123",
-      accountId: "default",
-    });
-    expect(payload.continuation).toEqual({
-      kind: "agentTurn",
-      message: DEFAULT_RESTART_SUCCESS_CONTINUATION_MESSAGE,
-    });
-  });
-
-  it("omits deliveryContext when no sessionKey is provided", async () => {
-    capturedPayload = undefined;
-
-    await invokeUpdateRun({});
-
-    const payload = readCapturedPayload();
-    expect(payload.deliveryContext).toBeUndefined();
-    expect(payload.threadId).toBeUndefined();
-    expect(payload.continuation).toBeUndefined();
-  });
-
-  it("includes threadId in sentinel payload for threaded sessions", async () => {
-    capturedPayload = undefined;
-
-    await invokeUpdateRun({ sessionKey: "agent:main:slack:dm:C0123ABC:thread:1234567890.123456" });
-
-    const payload = readCapturedPayload();
-    expect(payload.deliveryContext).toEqual({
-      channel: "slack",
-      to: "slack:C0123ABC",
-      accountId: "workspace-1",
-    });
-    expect(payload.threadId).toBe("1234567890.123456");
-    expect(payload.continuation).toEqual({
-      kind: "agentTurn",
-      message: DEFAULT_RESTART_SUCCESS_CONTINUATION_MESSAGE,
-    });
-  });
-
-  it("uses an explicit continuationMessage in successful update sentinels", async () => {
-    capturedPayload = undefined;
-
-    await invokeUpdateRun({
-      sessionKey: "agent:main:webchat:dm:user-123",
-      continuationMessage: "Check the running version and finish the update report.",
-    });
-
-    expect(readCapturedPayload().continuation).toEqual({
-      kind: "agentTurn",
-      message: "Check the running version and finish the update report.",
-    });
-  });
-});
-
-describe("update.run timeout normalization", () => {
-  it("enforces a 1000ms minimum timeout for tiny values", async () => {
-    await invokeUpdateRun({ timeoutMs: 1 });
-
-    expect(runGatewayUpdateMock).toHaveBeenCalledTimes(1);
-    const [updateParams] = firstMockCall(runGatewayUpdateMock, "gateway update") as [
-      { timeoutMs?: number },
-    ];
-    expect(updateParams?.timeoutMs).toBe(1000);
-  });
-});
-
-describe("update.run restart scheduling", () => {
-  it("schedules restart when update succeeds", async () => {
-    let payload: { ok: boolean; restart: unknown } | undefined;
-
-    await invokeUpdateRun({}, (_ok: boolean, response: unknown) => {
-      const typed = response as { ok: boolean; restart: unknown };
-      payload = typed;
-    });
-
-    expect(scheduleGatewaySigusr1RestartMock).toHaveBeenCalledTimes(1);
-    expect(payload?.ok).toBe(true);
-    expect(payload?.restart).toEqual({ scheduled: true });
-  });
-
-  it("skips restart when update fails", async () => {
-    runGatewayUpdateMock.mockResolvedValueOnce({
-      status: "error",
-      mode: "git",
-      reason: "build-failed",
-      steps: [],
-      durationMs: 100,
-    });
-
-    let payload: { ok: boolean; restart: unknown } | undefined;
-
-    await invokeUpdateRun(
-      {
-        sessionKey: "agent:main:webchat:dm:user-123",
-        continuationMessage: "This should not run after a failed update.",
-      },
-      (_ok: boolean, response: unknown) => {
-        const typed = response as { ok: boolean; restart: unknown };
-        payload = typed;
-      },
+  it("keeps an operator update out of the selected non-owner chat", async () => {
+    managedPackage();
+    const response = await captureUpdateRunPayload(
+      { sessionKey },
+      { commands: { ownerAllowFrom: ["telegram:12345"] } },
     );
+    expect(response).toMatchObject({ ok: true, ackDelivered: false, ackQueued: false });
+    expect(startHandoff).toHaveBeenCalledOnce();
+    expect(sendNotice).not.toHaveBeenCalled();
+    expect(getUpdateRun(expectDefined(response, "update response").runId)).toMatchObject({
+      origin: { sessionKey: canonicalSessionKey },
+      verification: { noticeDelivered: false },
+    });
+  });
+  it.each([
+    ["channel disabled", false, undefined, "work", false],
+    ["account enabled", false, true, "work", true],
+    ["account disabled", true, false, "work", false],
+    ["unset", undefined, undefined, "work", true],
+    ["default account enabled", false, true, undefined, true],
+    ["default account disabled", true, false, undefined, false],
+  ] as const)(
+    "honors update notice send policy (%s)",
+    async (_name, base, account, accountId, allowed) => {
+      const sessions = await import("../../config/sessions.js");
+      vi.mocked(sessions.extractDeliveryInfo).mockResolvedValueOnce({
+        deliveryContext: { channel: "telegram", to: "12345", accountId },
+        threadId: undefined,
+      });
+      resolveNoticeRoute.mockReturnValueOnce({
+        channel: "telegram",
+        to: "12345",
+        accountId,
+        threadId: undefined,
+      });
+      managedPackage();
+      const response = await captureUpdateRunPayload(
+        { sessionKey: "agent:main:telegram:dm:12345" },
+        {
+          update: {},
+          commands: { ownerAllowFrom: ["telegram:12345"] },
+          channels: {
+            telegram: {
+              actions: { sendMessage: base },
+              defaultAccount: "work",
+              accounts: { work: { actions: { sendMessage: account } } },
+            },
+          },
+        },
+      );
+      expect(response).toMatchObject({ ok: true, ackDelivered: allowed, ackQueued: allowed });
+      expect(startHandoff).toHaveBeenCalledOnce();
+      expect(sendNotice).toHaveBeenCalledTimes(allowed ? 1 : 0);
+      if (!allowed) {
+        expect(getUpdateRun(expectDefined(response, "update response").runId)).toMatchObject({
+          verification: { noticeDelivered: false },
+        });
+      }
+    },
+  );
 
-    expect(scheduleGatewaySigusr1RestartMock).not.toHaveBeenCalled();
-    expect(payload?.ok).toBe(false);
-    expect(payload?.restart).toBeNull();
-    expect(capturedPayload?.continuation).toBeUndefined();
+  it("rejects an ambiguous session alias before recording or handing off an update", async () => {
+    const respond = vi.fn();
+    await invokeUpdateRun({ sessionKey: "global" }, respond, {
+      agents: { entries: { operations: {}, research: {} } },
+    });
+    expect(respond).toHaveBeenCalledExactlyOnceWith(
+      false,
+      undefined,
+      expect.objectContaining({
+        code: "INVALID_REQUEST",
+        message: expect.stringContaining("agent"),
+      }),
+    );
+    expect(listUpdateRuns()).toEqual([]);
+    expect(startHandoff).not.toHaveBeenCalled();
+    expect(sentinelState.capturedPayload).toBeUndefined();
+  });
+
+  it.each([false, true])(
+    "awaits the chat acknowledgement before updating (managed=%s)",
+    async (managed) => {
+      managedPackage();
+      const { delivered: acknowledgement, started: acknowledgementStarted } = deferNotice();
+      const running = captureUpdateRunPayload({ sessionKey });
+      try {
+        await Promise.race([acknowledgementStarted.promise, running]);
+        expect(sendNotice).toHaveBeenCalledOnce();
+        expect(startHandoff).not.toHaveBeenCalled();
+      } finally {
+        acknowledgement.resolve(true);
+        await running;
+      }
+      const response = await running;
+      expect(response?.ackDelivered).toBe(true);
+      expect(response?.runId).toEqual(expect.any(String));
+      const run = getUpdateRun(response!.runId);
+      expect(run).toMatchObject({
+        runId: response?.runId,
+        status: "running",
+        origin: { sessionKey: canonicalSessionKey },
+      });
+      expect(listUpdateRuns()).toHaveLength(1);
+      expect(readCapturedPayload()).toMatchObject({
+        stats: { runId: response?.runId },
+        sessionKey: canonicalSessionKey,
+      });
+      if (managed) {
+        expect(sendNotice).toHaveBeenCalledOnce();
+        expectHandoff({
+          runId: response?.runId,
+          meta: expect.objectContaining({ runId: response?.runId }),
+        });
+        const handoffStep = run?.steps.find(
+          (step) => step.step === "managed-service update handoff",
+        );
+        expect(handoffStep).toMatchObject({ status: "completed" });
+        expect(handoffStep?.detail).toBeUndefined();
+      } else {
+        expectHandoff({ runId: response?.runId });
+        expect(run?.phase).toBe("requested");
+      }
+      expect(sendNotice).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionKey: canonicalSessionKey,
+          channel: "slack",
+          to: "C0123ABC",
+          threadId: "1234567890.123456",
+          message: "⬆️ Updating OpenClaw… You'll get a message here when it's done.",
+          deliveryIntentId: expect.stringMatching(/^update-run-ack:/),
+        }),
+        expect.any(Object),
+      );
+    },
+  );
+
+  it("awaits one parking notice without advancing the updater phases", async () => {
+    managedPackage();
+    const response = await captureUpdateRunPayload({ sessionKey });
+    const beforePark = startHandoff.mock.calls[0]?.[0].beforePark;
+    if (!response || !beforePark) {
+      throw new Error("expected admitted managed handoff");
+    }
+    expect(getUpdateRun(response.runId)?.phase).toBe("requested");
+    expect(sendNotice).toHaveBeenCalledOnce();
+    const { delivered, started } = deferNotice();
+    let parked = false;
+    const park = beforePark().then(() => {
+      parked = true;
+    });
+    try {
+      await Promise.race([started.promise, park]);
+      expect(sendNotice).toHaveBeenCalledTimes(2);
+      expect(getUpdateRun(response.runId)?.phase).toBe("requested");
+      expect(parked).toBe(false);
+    } finally {
+      delivered.resolve(true);
+    }
+    await park;
+    await beforePark();
+    expect(getUpdateRun(response.runId)?.phase).toBe("requested");
+    recordUpdateRunPhase(response.runId, "staging");
+    const validating = recordUpdateRunPhase(response.runId, "validating");
+    expect(
+      validating.steps
+        .filter(({ step }) => ["requested", "staging", "validating"].includes(step))
+        .map(({ step }) => step),
+    ).toEqual(["requested", "staging", "validating"]);
+    expect(sendNotice).toHaveBeenCalledTimes(2);
+    expect(sendNotice).toHaveBeenLastCalledWith(
+      expect.objectContaining({ message: restarting }),
+      expect.any(Object),
+    );
   });
 
   it.each([
-    { status: "skipped" as const, reason: "dirty" },
-    { status: "skipped" as const, reason: "not-git-install" },
-    { status: "skipped" as const, reason: "restart-disabled" },
-    { status: "error" as const, reason: "deps-install-failed" },
-    { status: "error" as const, reason: "build-failed" },
-    { status: "error" as const, reason: "global-install-failed" },
-  ])("returns ok=false for $status:$reason", async ({ status, reason }) => {
-    runGatewayUpdateMock.mockResolvedValueOnce({
-      status,
-      mode: "git",
-      reason,
-      steps: [],
-      durationMs: 100,
-    });
+    [GATEWAY_CLIENT_IDS.CONTROL_UI, GATEWAY_CLIENT_MODES.WEBCHAT, true],
+    [GATEWAY_CLIENT_IDS.MACOS_APP, GATEWAY_CLIENT_MODES.UI, true],
+    [GATEWAY_CLIENT_IDS.IOS_APP, GATEWAY_CLIENT_MODES.UI, false],
+  ] as const)(
+    "keeps the update receipt out of the chat only for desktop and browser (%s)",
+    async (id, mode, inApp) => {
+      managedPackage();
+      const sessionId = "app-update-notice";
+      const { sessionKey: internalSessionKey, storePath } = await internalSession(sessionId);
+      const respond = vi.fn();
+      await invokeUpdateRun(
+        { sessionKey: internalSessionKey, requester: { channel: INTERNAL_MESSAGE_CHANNEL } },
+        respond,
+        undefined,
+        {},
+        {
+          client: { connect: { client: { id, mode } } } as NonNullable<
+            Parameters<typeof invokeUpdateRun>[4]
+          >["client"],
+        },
+      );
+      const run = expectDefined(listUpdateRuns()[0], "update run receipt");
+      expect(respond).toHaveBeenCalledWith(
+        true,
+        expect.objectContaining({ runId: run.runId }),
+        undefined,
+      );
+      const events = await loadTranscriptEvents({
+        agentId: "main",
+        sessionId,
+        sessionKey,
+        storePath,
+      });
+      const messages = events.filter(
+        (event) =>
+          event !== null &&
+          typeof event === "object" &&
+          "type" in event &&
+          event.type === "message",
+      );
+      if (inApp) {
+        expect(messages).toEqual([]);
+        expect(run.origin.noticeSurface).toBe("app");
+      } else {
+        expect(messages).toContainEqual(
+          expect.objectContaining({
+            message: expect.objectContaining({
+              idempotencyKey: `update-run-ack:${run.runId}`,
+            }),
+          }),
+        );
+        expect(run.origin.noticeSurface).toBeUndefined();
+      }
+    },
+  );
 
-    let payload: { ok: boolean; result?: { status?: string; reason?: string } } | undefined;
-
-    await invokeUpdateRun({}, (_ok: boolean, response: unknown) => {
-      payload = response as typeof payload;
-    });
-
-    expect(payload?.ok).toBe(false);
-    expect(payload?.result?.status).toBe(status);
-    expect(payload?.result?.reason).toBe(reason);
+  it("persists the internal activating notice through the transferred helper before parking", async () => {
+    const sessionId = "internal-managed-update";
+    const { sessionKey: internalSessionKey, storePath } = await internalSession(sessionId);
+    mockGlobalInstallSurface();
+    detectSupervisor.mockReturnValue("launchd");
+    let noticeCommitted = false;
+    await withTransferredUpdateHandoff(
+      path.dirname(storePath),
+      async (runId) => {
+        const messages = await loadTranscriptEvents({
+          agentId: "main",
+          sessionId,
+          sessionKey: internalSessionKey,
+          storePath,
+        });
+        expect(messages).toContainEqual(
+          expect.objectContaining({
+            type: "message",
+            message: expect.objectContaining({
+              idempotencyKey: `update-run-activating:${runId}`,
+              content: [{ type: "text", text: restarting }],
+            }),
+          }),
+        );
+        expect(getUpdateRun(runId)?.steps).toContainEqual(
+          expect.objectContaining({ step: "notice:activating", status: "completed" }),
+        );
+        noticeCommitted = true;
+      },
+      async (activate) => {
+        const response = await captureUpdateRunPayload({ sessionKey: internalSessionKey });
+        expect(response).toMatchObject({ ok: true, ackDelivered: true });
+        expect(noticeCommitted).toBe(false);
+        recordUpdateRunPhase(response!.runId, "activating", { after: { version: "2.0.0" } });
+        await activate();
+        await vi.waitFor(() => expect(noticeCommitted).toBe(true), { timeout: 5_000 });
+      },
+    );
   });
 
-  it("hands managed package updates to the CLI path instead of running them in-process", async () => {
-    detectRespawnSupervisorMock.mockReturnValueOnce("launchd");
-    resolveUpdateInstallSurfaceMock.mockResolvedValueOnce({
-      kind: "global",
-      mode: "npm",
+  it("continues the update when the bounded acknowledgement fails", async () => {
+    managedPackage();
+    sendNotice.mockResolvedValueOnce(false);
+    const response = await captureUpdateRunPayload({ sessionKey });
+    expect(response?.ackDelivered).toBe(false);
+    expect(startHandoff).toHaveBeenCalledOnce();
+  });
+
+  it("records an internal API origin from only its persisted session key", async () => {
+    managedPackage();
+    const { sessionKey: internalSessionKey } = await internalSession("internal-api-update");
+    const response = await captureUpdateRunPayload({ sessionKey: internalSessionKey });
+    expect(response).toMatchObject({ ok: true, ackDelivered: true });
+    const run = getUpdateRun(response!.runId);
+    expect(run).toMatchObject({ trigger: "api", origin: { sessionKey: internalSessionKey } });
+    expect(run?.origin.deliveryContext).toEqual({ channel: INTERNAL_MESSAGE_CHANNEL });
+  });
+
+  it("does not acknowledge a preflight refusal or a missing route", async () => {
+    isRestartEnabledMock.mockReturnValue(false);
+    expect((await captureUpdateRunPayload({ sessionKey }))?.ackDelivered).toBe(false);
+    isRestartEnabledMock.mockReturnValue(true);
+    expect((await captureUpdateRunPayload({}))?.ackDelivered).toBe(false);
+    expect(sendNotice).not.toHaveBeenCalled();
+  });
+});
+
+it("update.run preserves the sentinel webchat route", async () => {
+  managedPackage();
+  const sessionKey = "agent:main:webchat:dm:user-123";
+  expect((await captureUpdateRunPayload({ sessionKey }))?.ok).toBe(true);
+  expect(adoptUpdateCampaignMock).toHaveBeenCalledOnce();
+  const payload = readCapturedPayload();
+  expect(payload.deliveryContext).toEqual({
+    channel: "webchat",
+    to: "webchat:user-123",
+    accountId: "default",
+  });
+  expect(payload.threadId).toBeUndefined();
+  expect(payload.continuation).toBeUndefined();
+});
+describe("update.run restart scheduling", () => {
+  it.each([
+    { supervisor: "launchd", restartDelayMs: 0, expectedDelayMs: 0 },
+    { supervisor: "systemd", restartDelayMs: 500, expectedDelayMs: 500 },
+    { supervisor: "systemd", restartDelayMs: 2_147_153_648, expectedDelayMs: 60_000 },
+  ] as const)(
+    "keeps $supervisor serving until activation despite restartDelayMs=$restartDelayMs",
+    async ({ supervisor, restartDelayMs, expectedDelayMs }) => {
+      detectSupervisor.mockReturnValueOnce(supervisor);
+      mockGlobalInstallSurface();
+      const payload = await captureUpdateRunPayload({ restartDelayMs });
+      expectServingHandoff(payload, {
+        supervisor,
+        restartDrainTimeoutMs: 300_000,
+        restartDelayMs: expectedDelayMs,
+      });
+    },
+  );
+
+  it("starts managed package handoff when the gateway cwd is unavailable", async () => {
+    detectSupervisor.mockReturnValueOnce("launchd");
+    mockGlobalInstallSurface();
+    const cwdSpy = vi.spyOn(process, "cwd").mockImplementation(() => {
+      throw Object.assign(new Error("uv_cwd"), { code: "ENOENT", syscall: "uv_cwd" });
+    });
+    try {
+      await withEnvAsync({ OPENCLAW_LAUNCHD_LABEL: "ai.openclaw.gateway" }, () =>
+        invokeUpdateRun({}),
+      );
+    } finally {
+      cwdSpy.mockRestore();
+    }
+
+    expect(startHandoff).toHaveBeenCalledOnce();
+    expectHandoff({ root: "/tmp/openclaw-global" });
+  });
+
+  it("forwards stored extended-stable to package managed-service handoff", async () => {
+    normalizeUpdateChannelMock.mockReturnValueOnce("extended-stable");
+    detectSupervisor.mockReturnValueOnce("launchd");
+    mockGlobalInstallSurface();
+
+    await withEnvAsync({ OPENCLAW_LAUNCHD_LABEL: "ai.openclaw.gateway" }, () =>
+      captureUpdateRunPayload(),
+    );
+
+    expectHandoff({ channel: "extended-stable" });
+  });
+
+  it("accepts a foreground global install without inventing a native service identity", async () => {
+    mockGlobalInstallSurface();
+    const payload = await captureUpdateRunPayload({ timeoutMs: 1_800_000 });
+    expect(scheduleRestart).not.toHaveBeenCalled();
+    expectHandoff({
+      foregroundOrigin: expect.objectContaining({ pid: process.pid }),
       root: "/tmp/openclaw-global",
-      packageRoot: "/tmp/openclaw-global",
     });
-
-    let payload:
-      | {
-          ok: boolean;
-          result?: { status?: string; reason?: string; mode?: string };
-          sentinel?: { path?: string | null };
-        }
-      | undefined;
-
-    await invokeUpdateRun({}, (_ok: boolean, response: unknown) => {
-      payload = response as typeof payload;
+    expect(payload).toMatchObject({
+      ok: true,
+      handoff: { status: "started", command: "openclaw update --yes --timeout 1800" },
+      result: { status: "skipped", reason: "managed-service-handoff-started" },
     });
-
-    expect(runGatewayUpdateMock).not.toHaveBeenCalled();
-    expect(startManagedServiceUpdateHandoffMock).toHaveBeenCalledTimes(1);
-    expect(startManagedServiceUpdateHandoffMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        root: "/tmp/openclaw",
-        handoffId: expect.any(String),
-        meta: expect.objectContaining({
-          handoffId: expect.any(String),
-        }),
-      }),
-    );
-    const [handoffParams] = firstMockCall(
-      startManagedServiceUpdateHandoffMock,
-      "managed handoff",
-    ) as [{ handoffId?: string; meta?: { handoffId?: string } }];
-    expect(handoffParams.meta?.handoffId).toBe(handoffParams.handoffId);
-    expect(scheduleGatewaySigusr1RestartMock).toHaveBeenCalledTimes(1);
-    const [restartParams] = firstMockCall(
-      scheduleGatewaySigusr1RestartMock,
-      "gateway restart schedule",
-    ) as [{ delayMs?: number; reason?: string; skipCooldown?: boolean; skipDeferral?: boolean }];
-    expect(restartParams?.reason).toBe("update.run");
-    expect(restartParams?.skipCooldown).toBe(true);
-    expect(restartParams?.skipDeferral).toBe(true);
-    expect(payload?.ok).toBe(true);
-    expect(payload?.result?.status).toBe("skipped");
-    expect(payload?.result?.reason).toBe("managed-service-handoff-started");
-    expect(
-      (payload as { handoff?: { status?: string; command?: string } } | undefined)?.handoff,
-    ).toEqual({
-      status: "started",
-      pid: 12345,
-      command: "openclaw update --yes --timeout 1800",
-    });
-    expect(payload?.sentinel?.path).toBe("/tmp/sentinel.json");
-    const sentinel = readCapturedPayload();
-    expect(sentinel.kind).toBe("update");
-    expect(sentinel.status).toBe("skipped");
-    expect(sentinel.stats).toEqual(
-      expect.objectContaining({
-        handoffId: handoffParams.handoffId,
-        reason: "managed-service-handoff-started",
-      }),
-    );
-    expect(recordLatestUpdateRestartSentinelMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        kind: "update",
-        status: "skipped",
-        stats: expect.objectContaining({
-          reason: "managed-service-handoff-started",
-        }),
-      }),
-    );
-  });
-
-  it("keeps git/dev updates on the in-process gateway update path", async () => {
-    runGatewayUpdateMock.mockResolvedValueOnce({
-      status: "ok",
-      mode: "git",
-      after: { version: "2.0.0" },
-      steps: [],
-      durationMs: 100,
-    });
-    resolveUpdateInstallSurfaceMock.mockResolvedValueOnce({
-      kind: "git",
-      mode: "git",
-      root: "/tmp/openclaw-git",
-      packageRoot: "/tmp/openclaw-git",
-    });
-
-    let payload:
-      | { ok: boolean; result?: { status?: string; mode?: string }; handoff?: unknown }
-      | undefined;
-
-    await invokeUpdateRun({}, (_ok: boolean, response: unknown) => {
-      payload = response as typeof payload;
-    });
-
-    expect(runGatewayUpdateMock).toHaveBeenCalledTimes(1);
-    expect(startManagedServiceUpdateHandoffMock).not.toHaveBeenCalled();
-    expect(payload?.ok).toBe(true);
-    expect(payload?.result?.status).toBe("ok");
-    expect(payload?.result?.mode).toBe("git");
-    expect(payload?.handoff).toBeUndefined();
-    expect(readCapturedPayload().status).toBe("ok");
-  });
-
-  it("returns a safe command when package updates cannot be handed off", async () => {
-    resolveUpdateInstallSurfaceMock.mockResolvedValueOnce({
-      kind: "global",
-      mode: "npm",
-      root: "/tmp/openclaw-global",
-      packageRoot: "/tmp/openclaw-global",
-    });
-
-    let payload:
-      | {
-          ok: boolean;
-          result?: { status?: string; reason?: string; mode?: string };
-          handoff?: { status?: string; command?: string; message?: string };
-          restart?: unknown;
-        }
-      | undefined;
-
-    await invokeUpdateRun({ timeoutMs: 1_800_000 }, (_ok: boolean, response: unknown) => {
-      payload = response as typeof payload;
-    });
-
-    expect(runGatewayUpdateMock).not.toHaveBeenCalled();
-    expect(startManagedServiceUpdateHandoffMock).not.toHaveBeenCalled();
-    expect(scheduleGatewaySigusr1RestartMock).not.toHaveBeenCalled();
-    expect(payload?.ok).toBe(false);
-    expect(payload?.restart).toBeNull();
-    expect(payload?.result?.status).toBe("skipped");
-    expect(payload?.result?.reason).toBe("managed-service-handoff-unavailable");
-    expect(payload?.handoff).toEqual({
-      status: "unavailable",
-      command: "openclaw update --yes --timeout 1800",
-      message:
-        "Run `openclaw update --yes --timeout 1800` from a shell outside the gateway service.",
-    });
+    expect(startHandoff.mock.calls[0]?.[0].meta.completionOwner).toBe("gateway-restart");
+    expect(startHandoff).toHaveBeenCalledOnce();
+    expect(getUpdateRun(payload!.runId)?.status).toBe("running");
   });
 
   it("blocks global package installs when the gateway cannot restart afterward", async () => {
     isRestartEnabledMock.mockReturnValue(false);
-    detectRespawnSupervisorMock.mockReturnValue(null);
-    resolveUpdateInstallSurfaceMock.mockResolvedValueOnce({
-      kind: "global",
-      mode: "npm",
-      root: "/tmp/openclaw-global",
-      packageRoot: "/tmp/openclaw-global",
+    detectSupervisor.mockReturnValue(null);
+    mockGlobalInstallSurface();
+
+    const payload = await captureUpdateRunPayload();
+    expect(scheduleRestart).not.toHaveBeenCalled();
+    expect(payload).toMatchObject({
+      ok: false,
+      result: { status: "skipped", reason: "restart-unavailable", mode: "npm" },
     });
+  });
 
-    let payload:
-      | { ok: boolean; result?: { status?: string; reason?: string; mode?: string } }
-      | undefined;
+  it("keeps external update supervision authoritative even with native systemd markers", async () => {
+    mockGlobalInstallSurface();
+    detectSupervisor.mockReturnValue("systemd");
 
-    await invokeUpdateRun({}, (_ok: boolean, response: unknown) => {
-      payload = response as typeof payload;
+    const payload = await withEnvAsync(
+      {
+        OPENCLAW_SUPERVISOR_MODE: "external",
+        OPENCLAW_SYSTEMD_UNIT: "openclaw-gateway.service",
+      },
+      () => captureUpdateRunPayload(),
+    );
+    expect(startHandoff).not.toHaveBeenCalled();
+    expect(scheduleRestart).not.toHaveBeenCalled();
+    expect(payload).toMatchObject({
+      ok: false,
+      restart: null,
+      result: { status: "skipped", mode: "npm", reason: "external-supervisor-update-required" },
     });
-
-    expect(runGatewayUpdateMock).not.toHaveBeenCalled();
-    expect(scheduleGatewaySigusr1RestartMock).not.toHaveBeenCalled();
-    expect(payload?.ok).toBe(false);
-    expect(payload?.result?.status).toBe("skipped");
-    expect(payload?.result?.reason).toBe("restart-unavailable");
-    expect(payload?.result?.mode).toBe("npm");
   });
 });
 
-describe("update.status", () => {
-  it("returns the latest cached update sentinel", async () => {
-    getLatestUpdateRestartSentinelMock.mockReturnValueOnce({
-      kind: "update",
-      status: "ok",
-      ts: 1,
-      stats: {
-        after: { version: "2.0.0" },
-      },
-    });
-    const { updateHandlers } = await import("./update.js");
-    const respond = vi.fn();
-
-    await updateHandlers["update.status"]({
-      params: {},
-      respond,
-    } as never);
-
-    expect(respond).toHaveBeenCalledTimes(1);
-    const [ok, response] = firstMockCall(respond, "update status response") as [
-      boolean,
-      { sentinel?: { kind?: string; status?: string } } | undefined,
-    ];
-    expect(ok).toBe(true);
-    expect(response?.sentinel?.kind).toBe("update");
-    expect(response?.sentinel?.status).toBe("ok");
+describe("update.run prepared foreground handoff", () => {
+  it("does not hand off an unverified foreground process", async () => {
+    readGatewayOwnerLeaseAsyncMock.mockResolvedValueOnce(undefined);
+    const payload = await captureUpdateRunPayload();
+    expect(payload?.ok).toBe(false);
+    expect(startHandoff).not.toHaveBeenCalled();
+    expect(scheduleRestart).not.toHaveBeenCalled();
   });
 });

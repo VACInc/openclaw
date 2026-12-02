@@ -1,556 +1,796 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { expectDefined } from "@openclaw/normalization-core";
+import { MAX_TIMER_TIMEOUT_MS } from "@openclaw/normalization-core/number-coercion";
+import { describe, expect, it, vi } from "vitest";
+import { awaitGateBeforeSettlement } from "../../test/helpers/promise.js";
+import type { ReplyPayload } from "../auto-reply/reply-payload.js";
 import type { SessionEntry } from "../config/sessions.js";
+import { getCurrentPluginMetadataSnapshot } from "../plugins/current-plugin-metadata-snapshot.js";
+import { createEmptyPluginRegistry } from "../plugins/registry-empty.js";
+import { PluginRegistryInspectionResources } from "../plugins/registry-inspection-resources.js";
+import { getActivePluginRegistry } from "../plugins/runtime.js";
+import { getPluginRuntimeGenerationRegistry } from "../plugins/runtime/generation-state.js";
+import {
+  looksLikeSecretSentinel,
+  mintSecretSentinel,
+  resolveSecretSentinel,
+} from "../secrets/sentinel.js";
+import { AsyncWorkScope, trackAsyncWork } from "../shared/async-work-scope.js";
+import { createDeferredCore } from "../shared/deferred.js";
+import { createApiKeyCredential } from "./auth-profiles/credential-fixtures.test-support.js";
+import { executePreparedCliRunMock } from "./btw.mocks.test-support.js";
+import * as btw from "./btw.test-support.js";
+import { testing as cliBackendsTesting } from "./cli-backends.test-support.js";
+import {
+  createModelGenerationFixture,
+  publishCurrentModelGeneration,
+} from "./embedded-agent-runner/model.generation-scope.test-support.js";
+import type { AgentHarness } from "./harness/types.js";
 
-const streamSimpleMock = vi.fn();
-const readFileMock = vi.fn();
-const parseSessionEntriesMock = vi.fn();
-const migrateSessionEntriesMock = vi.fn();
-const buildSessionContextMock = vi.fn();
-const ensureOpenClawModelsJsonMock = vi.fn();
-const discoverAuthStorageMock = vi.fn();
-const discoverModelsMock = vi.fn();
-const resolveModelWithRegistryMock = vi.fn();
-const getApiKeyForModelMock = vi.fn();
-const requireApiKeyMock = vi.fn();
-const resolveSessionAuthProfileOverrideMock = vi.fn();
-const getActiveEmbeddedRunSnapshotMock = vi.fn();
-const resolveSessionAgentIdMock = vi.fn();
-const resolveSessionAgentIdsMock = vi.fn();
-const resolveAgentWorkspaceDirMock = vi.fn();
-const listAgentEntriesMock = vi.fn();
-const prepareProviderRuntimeAuthMock = vi.fn();
-const registerProviderStreamForModelMock = vi.fn();
-const diagDebugMock = vi.fn();
-
-vi.mock("@earendil-works/pi-ai", async () => {
-  const original =
-    await vi.importActual<typeof import("@earendil-works/pi-ai")>("@earendil-works/pi-ai");
-  return {
-    ...original,
-    streamSimple: (...args: unknown[]) => streamSimpleMock(...args),
-  };
-});
-
-vi.mock("node:fs/promises", () => ({
-  default: {
-    readFile: (...args: unknown[]) => readFileMock(...args),
-  },
-  readFile: (...args: unknown[]) => readFileMock(...args),
-}));
-
-vi.mock("@earendil-works/pi-coding-agent", () => ({
-  buildSessionContext: (...args: unknown[]) => buildSessionContextMock(...args),
-  generateSummary: vi.fn(async () => "summary"),
-  migrateSessionEntries: (...args: unknown[]) => migrateSessionEntriesMock(...args),
-  parseSessionEntries: (...args: unknown[]) => parseSessionEntriesMock(...args),
-}));
-
-vi.mock("./models-config.js", () => ({
-  ensureOpenClawModelsJson: (...args: unknown[]) => ensureOpenClawModelsJsonMock(...args),
-}));
-
-vi.mock("./pi-model-discovery.js", () => ({
-  discoverAuthStorage: (...args: unknown[]) => discoverAuthStorageMock(...args),
-  discoverModels: (...args: unknown[]) => discoverModelsMock(...args),
-}));
-
-vi.mock("./pi-embedded-runner/model.js", () => ({
-  resolveModelWithRegistry: (...args: unknown[]) => resolveModelWithRegistryMock(...args),
-}));
-
-vi.mock("./model-auth.js", () => ({
-  getApiKeyForModel: (...args: unknown[]) => getApiKeyForModelMock(...args),
-  requireApiKey: (...args: unknown[]) => requireApiKeyMock(...args),
-}));
-
-vi.mock("./pi-embedded-runner/runs.js", () => ({
-  getActiveEmbeddedRunSnapshot: (...args: unknown[]) => getActiveEmbeddedRunSnapshotMock(...args),
-}));
-
-vi.mock("./agent-scope.js", () => ({
-  listAgentEntries: (...args: unknown[]) => listAgentEntriesMock(...args),
-  resolveSessionAgentIds: (...args: unknown[]) => resolveSessionAgentIdsMock(...args),
-  resolveSessionAgentId: (...args: unknown[]) => resolveSessionAgentIdMock(...args),
-  resolveAgentWorkspaceDir: (...args: unknown[]) => resolveAgentWorkspaceDirMock(...args),
-}));
-
-vi.mock("../plugins/provider-runtime.js", () => ({
-  prepareProviderRuntimeAuth: (...args: unknown[]) => prepareProviderRuntimeAuthMock(...args),
-}));
-
-vi.mock("./provider-stream.js", () => ({
-  registerProviderStreamForModel: (...args: unknown[]) =>
-    registerProviderStreamForModelMock(...args),
-}));
-
-vi.mock("./auth-profiles/session-override.js", () => ({
-  resolveSessionAuthProfileOverride: (...args: unknown[]) =>
-    resolveSessionAuthProfileOverrideMock(...args),
-}));
-
-vi.mock("../logging/diagnostic.js", () => ({
-  diagnosticLogger: {
-    debug: (...args: unknown[]) => diagDebugMock(...args),
-  },
-}));
-
-const { runBtwSideQuestion } = await import("./btw.js");
-const { clearAgentHarnesses, registerAgentHarness } = await import("./harness/registry.js");
-type RunBtwSideQuestionParams = Parameters<typeof runBtwSideQuestion>[0];
-
-const DEFAULT_AGENT_DIR = "/tmp/agent";
-const DEFAULT_MODEL = "claude-sonnet-4-6";
-const DEFAULT_PROVIDER = "anthropic";
-const DEFAULT_REASONING_LEVEL = "off";
-const DEFAULT_SESSION_KEY = "agent:main:main";
-const DEFAULT_STORE_PATH = "/tmp/sessions.json";
-const DEFAULT_QUESTION = "What changed?";
-const MATH_QUESTION = "What is 17 * 19?";
-const MATH_ANSWER = "323";
-
-const DEFAULT_USAGE = {
-  input: 1,
-  output: 2,
-  cacheRead: 0,
-  cacheWrite: 0,
-  totalTokens: 3,
-  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
-
-function makeAsyncEvents(events: unknown[]) {
-  return {
-    async *[Symbol.asyncIterator]() {
-      for (const event of events) {
-        yield event;
-      }
-    },
-  };
-}
-
-function createSessionEntry(overrides: Partial<SessionEntry> = {}): SessionEntry {
-  return {
-    sessionId: "session-1",
-    sessionFile: "session-1.jsonl",
-    updatedAt: Date.now(),
-    ...overrides,
-  };
-}
-
-function createAssistantDoneEvent(content: unknown[]) {
-  return {
-    type: "done",
-    reason: "stop",
-    message: {
-      role: "assistant",
-      content,
-      provider: DEFAULT_PROVIDER,
-      api: "anthropic-messages",
-      model: DEFAULT_MODEL,
-      stopReason: "stop",
-      usage: DEFAULT_USAGE,
-      timestamp: Date.now(),
-    },
-  };
-}
-
-function createDoneEvent(text: string) {
-  return createAssistantDoneEvent([{ type: "text", text }]);
-}
-
-function createThinkingOnlyDoneEvent(thinking: string) {
-  return createAssistantDoneEvent([{ type: "thinking", thinking }]);
-}
-
-function mockDoneAnswer(text: string) {
-  streamSimpleMock.mockReturnValue(makeAsyncEvents([createDoneEvent(text)]));
-}
-
-function runSideQuestion(overrides: Partial<RunBtwSideQuestionParams> = {}) {
-  return runBtwSideQuestion({
-    cfg: {} as never,
-    agentDir: DEFAULT_AGENT_DIR,
-    provider: DEFAULT_PROVIDER,
-    model: DEFAULT_MODEL,
-    question: DEFAULT_QUESTION,
-    sessionEntry: createSessionEntry(),
-    resolvedReasoningLevel: DEFAULT_REASONING_LEVEL,
-    opts: {},
-    isNewSession: false,
-    ...overrides,
+function createSeedTranscript() {
+  const userEntry = btw.createTranscriptEntry({
+    id: "user-seed",
+    message: btw.createUserTranscriptMessage(),
   });
-}
-
-function runMathSideQuestion(overrides: Partial<RunBtwSideQuestionParams> = {}) {
-  return runSideQuestion({
-    question: MATH_QUESTION,
-    ...overrides,
+  const assistantEntry = btw.createTranscriptEntry({
+    id: "assistant-seed",
+    parentId: "user-seed",
+    message: btw.createAssistantTranscriptMessage([{ type: "text", text: "seed answer" }]),
   });
-}
-
-function clearBuiltSessionMessages() {
-  buildSessionContextMock.mockReturnValue({ messages: [] });
-}
-
-function createUserTranscriptMessage(content: unknown[] = [{ type: "text", text: "seed" }]) {
-  return {
-    role: "user",
-    content,
-    timestamp: 1,
-  };
-}
-
-function createAssistantTranscriptMessage(
-  content: unknown,
-  overrides: {
-    stopReason?: string;
-    output?: number;
-    timestamp?: number;
-  } = {},
-) {
-  return {
-    role: "assistant",
-    content,
-    provider: DEFAULT_PROVIDER,
-    api: "anthropic-messages",
-    model: DEFAULT_MODEL,
-    stopReason: overrides.stopReason ?? "stop",
-    usage: {
-      ...DEFAULT_USAGE,
-      output: overrides.output ?? DEFAULT_USAGE.output,
-      totalTokens: 1 + (overrides.output ?? DEFAULT_USAGE.output),
-    },
-    timestamp: overrides.timestamp ?? 2,
-  };
-}
-
-function createTranscriptEntry(params: { id: string; parentId?: string | null; message: unknown }) {
-  return {
-    type: "message",
-    id: params.id,
-    parentId: params.parentId ?? null,
-    message: params.message,
-  };
-}
-
-function mockTranscriptEntries(entries: unknown[]) {
-  parseSessionEntriesMock.mockReturnValue(entries);
-}
-
-function mockActiveTranscript(messages: unknown[]) {
-  getActiveEmbeddedRunSnapshotMock.mockReturnValue({
-    transcriptLeafId: "assistant-1",
-    messages,
-  });
-}
-
-function mockCall(
-  mockFn: { mock: { calls: ReadonlyArray<ReadonlyArray<unknown>> } },
-  callIndex = 0,
-): ReadonlyArray<unknown> {
-  const call = mockFn.mock.calls[callIndex];
-  if (!call) {
-    throw new Error(`Expected mock call ${callIndex + 1}`);
-  }
-  return call;
-}
-
-function mockArg(
-  mockFn: { mock: { calls: ReadonlyArray<ReadonlyArray<unknown>> } },
-  callIndex: number,
-  argIndex: number,
-): unknown {
-  return mockCall(mockFn, callIndex)[argIndex];
-}
-
-async function runMathSideQuestionAndCaptureContext() {
-  mockDoneAnswer(MATH_ANSWER);
-  await runMathSideQuestion();
-  const context = mockArg(streamSimpleMock, 0, 1);
-  return context;
-}
-
-function expectRecordFields(
-  record: unknown,
-  expected: Record<string, unknown>,
-): Record<string, unknown> {
-  if (!record || typeof record !== "object") {
-    throw new Error("Expected record");
-  }
-  const actual = record as Record<string, unknown>;
-  for (const [key, value] of Object.entries(expected)) {
-    expect(actual[key]).toEqual(value);
-  }
-  return actual;
-}
-
-function streamContext(callIndex = 0): {
-  messages?: Array<Record<string, unknown>>;
-  systemPrompt?: unknown;
-} {
-  const call = streamSimpleMock.mock.calls[callIndex];
-  if (!call) {
-    throw new Error(`Expected streamSimple call at index ${callIndex}`);
-  }
-  return (call[1] ?? {}) as {
-    messages?: Array<Record<string, unknown>>;
-    systemPrompt?: unknown;
-  };
-}
-
-function contextMessages(context: unknown): Array<Record<string, unknown>> {
-  const messages = (context as { messages?: Array<Record<string, unknown>> }).messages;
-  if (!messages) {
-    throw new Error("Expected BTW context messages");
-  }
-  return messages;
-}
-
-function expectTextBlockContains(block: unknown, text: string): void {
-  const record = expectRecordFields(block, { type: "text" });
-  expect(typeof record.text).toBe("string");
-  expect(record.text).toContain(text);
-}
-
-function firstTextBlockIncludes(message: Record<string, unknown>, text: string): boolean {
-  if (!Array.isArray(message.content)) {
-    return false;
-  }
-  const [block] = message.content;
-  const blockText = (block as { text?: unknown } | undefined)?.text;
-  return typeof blockText === "string" && blockText.includes(text);
-}
-
-function expectNoAssistantMessages(context: unknown) {
-  expect(
-    (context as { messages?: Array<{ role?: string }> }).messages?.filter(
-      (message) => message.role === "assistant",
-    ),
-  ).toHaveLength(0);
-}
-
-function expectSanitizedAssistantContext(context: unknown, text: string) {
-  const messages = contextMessages(context);
-  expect(messages).toHaveLength(3);
-  expectRecordFields(messages[0], { role: "user" });
-  expectRecordFields(messages[1], {
-    role: "assistant",
-    content: [{ type: "text", text }],
-  });
-  expectRecordFields(messages[2], { role: "user" });
-}
-
-function expectSeedOnlyUserContext(context: unknown) {
-  const messages = contextMessages(context);
-  expect(messages).toHaveLength(2);
-  expectRecordFields(messages[0], {
-    role: "user",
-    content: [{ type: "text", text: "seed" }],
-  });
-  expectRecordFields(messages[1], { role: "user" });
+  return { userEntry, assistantEntry };
 }
 
 describe("runBtwSideQuestion", () => {
-  beforeEach(() => {
-    streamSimpleMock.mockReset();
-    readFileMock.mockReset();
-    parseSessionEntriesMock.mockReset();
-    migrateSessionEntriesMock.mockReset();
-    buildSessionContextMock.mockReset();
-    ensureOpenClawModelsJsonMock.mockReset();
-    discoverAuthStorageMock.mockReset();
-    discoverModelsMock.mockReset();
-    resolveModelWithRegistryMock.mockReset();
-    getApiKeyForModelMock.mockReset();
-    requireApiKeyMock.mockReset();
-    resolveSessionAuthProfileOverrideMock.mockReset();
-    getActiveEmbeddedRunSnapshotMock.mockReset();
-    resolveSessionAgentIdMock.mockReset();
-    resolveSessionAgentIdsMock.mockReset();
-    resolveAgentWorkspaceDirMock.mockReset();
-    listAgentEntriesMock.mockReset();
-    prepareProviderRuntimeAuthMock.mockReset();
-    registerProviderStreamForModelMock.mockReset();
-    diagDebugMock.mockReset();
-    clearAgentHarnesses();
+  btw.setupBtwTestHooks();
 
-    readFileMock.mockResolvedValue("mock transcript");
-    parseSessionEntriesMock.mockReturnValue([
-      createTranscriptEntry({
-        id: "user-1",
-        message: { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 },
-      }),
-      createTranscriptEntry({
-        id: "assistant-1",
-        parentId: "user-1",
-        message: {
-          role: "assistant",
-          content: [{ type: "text", text: "hello" }],
-          timestamp: 2,
+  it.each([
+    { name: "text-end drain", boundary: "text_end", maxChars: 200 },
+    { name: "incremental drain", boundary: "text_end", maxChars: 5 },
+    { name: "message-end drain", boundary: "message_end", maxChars: 7 },
+  ] as const)(
+    "contains failed block delivery, continues the $name, and preserves the final answer",
+    async ({ boundary, maxChars }) => {
+      const failure = new Error("Block delivery rejected");
+      const onBlockReply = vi
+        .fn(async (_payload: ReplyPayload) => {})
+        .mockRejectedValueOnce(failure);
+      btw.streamSimpleMock.mockReturnValue(
+        btw.makeAsyncEvents([
+          ...["one", "two", "three"].flatMap((text) => [
+            { type: "text_delta", delta: `${text}\n\n` },
+            { type: "text_end" },
+          ]),
+          btw.createDoneEvent("one\n\ntwo\n\nthree"),
+        ]),
+      );
+
+      await expect(
+        btw.runSideQuestion({
+          blockReplyChunking: { minChars: 1, maxChars, breakPreference: "paragraph" },
+          resolvedBlockStreamingBreak: boundary,
+          opts: { onBlockReply },
+        }),
+      ).resolves.toEqual({ text: "one\n\ntwo\n\nthree" });
+      expect(onBlockReply.mock.calls.map(([payload]) => payload.text?.trim())).toEqual([
+        "one",
+        "two",
+        "three",
+      ]);
+    },
+  );
+
+  it("joins pending block delivery before releasing a failed BTW stream", async () => {
+    const started = createDeferredCore();
+    const finishBlock = createDeferredCore();
+    const streamError = new Error("Provider stream failed");
+    const deliveryError = new Error("Pending block delivery failed");
+    btw.streamSimpleMock.mockReturnValue({
+      async *[Symbol.asyncIterator]() {
+        yield { type: "text_delta", delta: "one" };
+        yield { type: "text_end" };
+        throw streamError;
+      },
+    });
+    let settled = false;
+    const outcome = btw
+      .runSideQuestion({
+        blockReplyChunking: { minChars: 1, maxChars: 200 },
+        resolvedBlockStreamingBreak: "text_end",
+        opts: {
+          onBlockReply: async () => {
+            started.resolve();
+            await finishBlock.promise;
+            throw deliveryError;
+          },
         },
-      }),
-    ]);
-    buildSessionContextMock.mockImplementation((entries: Array<{ message?: unknown }> = []) => {
-      return { messages: entries.flatMap((entry) => (entry.message ? [entry.message] : [])) };
-    });
-    resolveModelWithRegistryMock.mockReturnValue({
-      provider: "anthropic",
-      id: "claude-sonnet-4-6",
-      api: "anthropic-messages",
-    });
-    getApiKeyForModelMock.mockResolvedValue({ apiKey: "secret", mode: "api-key", source: "test" });
-    requireApiKeyMock.mockReturnValue("secret");
-    resolveSessionAuthProfileOverrideMock.mockResolvedValue("profile-1");
-    getActiveEmbeddedRunSnapshotMock.mockReturnValue(undefined);
-    resolveSessionAgentIdMock.mockReturnValue("main");
-    resolveSessionAgentIdsMock.mockReturnValue({ defaultAgentId: "main", sessionAgentId: "main" });
-    resolveAgentWorkspaceDirMock.mockReturnValue("/tmp/workspace");
-    listAgentEntriesMock.mockReturnValue([]);
-    prepareProviderRuntimeAuthMock.mockResolvedValue(undefined);
-    registerProviderStreamForModelMock.mockReturnValue(undefined);
+      })
+      .then(
+        () => {
+          settled = true;
+          return undefined;
+        },
+        (error: unknown) => {
+          settled = true;
+          return error;
+        },
+      );
+    try {
+      await started.promise;
+      // Let the failed stream settle without a timed delay or polling.
+      await nextTurn();
+      expect(settled).toBe(false);
+    } finally {
+      finishBlock.resolve();
+      expect(await outcome).toBe(streamError);
+    }
   });
 
-  it("streams blocks without persisting BTW data to disk", async () => {
-    const onBlockReply = vi.fn().mockResolvedValue(undefined);
-    streamSimpleMock.mockReturnValue(
-      makeAsyncEvents([
-        {
-          type: "text_delta",
-          delta: "Side answer.",
-          partial: {
-            role: "assistant",
-            content: [],
-            provider: "anthropic",
-            model: "claude-sonnet-4-6",
+  it.each(["off", "stream"] as const)(
+    "keeps admitted %s reasoning visibility when caller input changes",
+    async (mode) => {
+      const onReasoningStream = vi.fn();
+      const onReasoningEnd = vi.fn();
+      const input = btw.createSideQuestionParams({
+        resolvedReasoningLevel: mode,
+        opts: {
+          onAssistantMessageStart: async () => {
+            input.resolvedReasoningLevel = mode === "off" ? "on" : "off";
           },
+          onReasoningStream,
+          onReasoningEnd,
         },
-        {
-          type: "text_end",
-          content: "Side answer.",
-          contentIndex: 0,
-          partial: {
-            role: "assistant",
-            content: [],
-            provider: "anthropic",
-            model: "claude-sonnet-4-6",
+      });
+      const done = btw.createDoneEvent("Final answer.");
+      btw.streamSimpleMock.mockReturnValue(
+        btw.makeAsyncEvents([
+          { type: "start", partial: done.message },
+          { type: "thinking_delta", delta: "One " },
+          { type: "thinking_delta", delta: "two" },
+          { type: "thinking_end" },
+          done,
+        ]),
+      );
+
+      await expect(btw.runBtwSideQuestion(input)).resolves.toEqual({ text: "Final answer." });
+      expect(onReasoningStream.mock.calls).toEqual(
+        mode === "off"
+          ? []
+          : [[{ text: "One ", isReasoning: true }], [{ text: "One two", isReasoning: true }]],
+      );
+      expect(onReasoningEnd).toHaveBeenCalledTimes(mode === "off" ? 0 : 1);
+    },
+  );
+
+  it.each([
+    { harness: "openclaw", sandboxSessionKey: undefined },
+    { harness: "codex", sandboxSessionKey: "agent:main:policy" },
+  ])(
+    "retains the selected global agent for $harness with policy $sandboxSessionKey",
+    async ({ harness, sandboxSessionKey }) => {
+      // Gateway startup publishes configured owners with allowGatewaySubagentBinding
+      // (server-startup-post-attach.ts), and that flag is part of the owner key
+      // (prepared-model-runtime.owner.ts). A gateway-hosted BTW request that omits
+      // it matches no owner, and standalone activation is refused while the gateway
+      // lifecycle is active, so the side question fails with "owner was not published".
+      btw.mockDoneAnswer("Final answer.");
+      btw.resolveSessionAgentIdMock.mockImplementation(
+        (await vi.importActual<typeof import("./agent-scope.js")>("./agent-scope.js"))
+          .resolveSessionAgentId,
+      );
+      const sideQuestion = harness === "codex" ? btw.registerCodexSideQuestionHarness() : undefined;
+
+      await btw.runSideQuestion({
+        agentId: "work",
+        cfg: {
+          agents: { ownership: "explicit", entries: { main: {}, work: {} } },
+          session: { scope: "global" },
+        },
+        sessionKey: "global",
+        sandboxSessionKey,
+        allowGatewaySubagentBinding: true,
+      });
+
+      expect(btw.mockCall(btw.loadPreparedModelRuntimeSnapshotMock)?.[0]).toMatchObject({
+        agentDir: btw.DEFAULT_AGENT_DIR,
+        agentId: "work",
+        allowGatewaySubagentBinding: true,
+      });
+      expect(btw.resolveSessionAuthSelectionMock).toHaveBeenCalledWith(
+        expect.objectContaining({ agentId: "work" }),
+      );
+      if (sideQuestion) {
+        expect(sideQuestion).toHaveBeenCalledWith(
+          expect.objectContaining({ agentId: "work", sessionKey: "global" }),
+        );
+      }
+    },
+  );
+
+  it("keeps gateway subagent binding off for local callers such as the embedded TUI", async () => {
+    // The embedded TUI calls runBtwSideQuestion directly and must not borrow the
+    // active registry's subagent and node capabilities, so the flag stays unset
+    // unless a gateway-hosted caller opts in.
+    btw.mockDoneAnswer("Final answer.");
+
+    await btw.runSideQuestion();
+
+    expect(btw.mockCall(btw.loadPreparedModelRuntimeSnapshotMock)?.[0]).not.toHaveProperty(
+      "allowGatewaySubagentBinding",
+    );
+  });
+
+  it.each(["harness cleanup", "harness error", "stream output and transport"] as const)(
+    "keeps the source database through %s after its publication retires",
+    async (mode) => {
+      const file = btw.state.path(`btw-${mode.replaceAll(" ", "-")}.sqlite`);
+      const database = new DatabaseSync(file);
+      database.exec("CREATE TABLE answer (value INTEGER); INSERT INTO answer VALUES (42)");
+      const source = new PluginRegistryInspectionResources(async () => {});
+      source.attach(createEmptyPluginRegistry());
+      let disposals = 0;
+      source.runRegistration("btw-fixture", () =>
+        source.register("btw-fixture", {
+          id: "database",
+          dispose: () => {
+            disposals++;
+            database.close();
           },
-        },
-        {
-          type: "done",
-          reason: "stop",
-          message: {
-            role: "assistant",
-            content: [{ type: "text", text: "Side answer." }],
-            provider: "anthropic",
-            api: "anthropic-messages",
-            model: "claude-sonnet-4-6",
-            stopReason: "stop",
-            usage: {
-              input: 1,
-              output: 2,
-              cacheRead: 0,
-              cacheWrite: 0,
-              totalTokens: 3,
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-            },
-            timestamp: Date.now(),
-          },
-        },
-      ]),
+        }),
+      );
+      btw.snapshotResources.acquire = () => source.retain();
+      const entered = createDeferredCore();
+      const finish = createDeferredCore();
+      const tailEntered = createDeferredCore();
+      const finishTail = createDeferredCore();
+      const owner = new AsyncWorkScope();
+      let operation: Promise<unknown> | undefined;
+      let tailValue: unknown;
+      try {
+        if (mode !== "stream output and transport") {
+          const runHarness = btw.registerCodexSideQuestionHarness();
+          runHarness.mockImplementationOnce(async () => {
+            try {
+              entered.resolve();
+              await finish.promise;
+              if (mode === "harness error") {
+                throw new Error("side question failed");
+              }
+              return { text: String(database.prepare("SELECT value FROM answer").get()?.value) };
+            } finally {
+              tailEntered.resolve();
+              await finishTail.promise;
+              tailValue = database.prepare("SELECT value FROM answer").get()?.value;
+            }
+          });
+          operation = owner.track(() => btw.runSideQuestion());
+        } else {
+          btw.streamSimpleMock.mockImplementationOnce(() => {
+            void trackAsyncWork(async () => {
+              tailEntered.resolve();
+              await finishTail.promise;
+              tailValue = database.prepare("SELECT value FROM answer").get()?.value;
+            });
+            return btw.makeAsyncEvents([
+              { type: "text_start" },
+              btw.createDoneEvent("The answer is 42."),
+            ]);
+          });
+          operation = owner.track(() =>
+            btw.runSideQuestion({
+              opts: {
+                onAssistantMessageStart: async () => {
+                  entered.resolve();
+                  await finish.promise;
+                  expect(database.prepare("SELECT value FROM answer").get()?.value).toBe(42);
+                },
+              },
+            }),
+          );
+        }
+        const outcome = operation.catch((error: unknown) => error);
+        await awaitGateBeforeSettlement(
+          entered.promise,
+          operation,
+          "Side question completed before its controlled operation",
+        );
+        await source.release();
+        expect(database.isOpen).toBe(true);
+        expect(disposals).toBe(0);
+        finish.resolve();
+        await tailEntered.promise;
+        if (mode === "stream output and transport") {
+          expect(await outcome).toEqual({ text: "The answer is 42." });
+        }
+        expect(database.isOpen).toBe(true);
+        finishTail.resolve();
+        if (mode === "harness cleanup") {
+          expect(await outcome).toEqual({ text: "42" });
+        } else if (mode === "harness error") {
+          expect(await outcome).toEqual(new Error("side question failed"));
+        }
+        await owner.drain();
+        expect(tailValue).toBe(42);
+        await expect.poll(() => disposals).toBe(1);
+        expect(database.isOpen).toBe(false);
+        const reopened = new DatabaseSync(file, { readOnly: true });
+        try {
+          expect(reopened.prepare("SELECT value FROM answer").get()?.value).toBe(42);
+        } finally {
+          reopened.close();
+        }
+      } finally {
+        finish.resolve();
+        finishTail.resolve();
+        await Promise.allSettled([operation, owner.drain(), source.release()]);
+        if (database.isOpen) {
+          database.close();
+        }
+      }
+    },
+  );
+
+  it("keeps model, runtime auth, and stream selection on prepared A after current advances to B", async () => {
+    const cfg = { agents: { entries: { main: {} } } };
+    const generationA = createModelGenerationFixture({
+      agentDir: btw.state.agentDir(),
+      workspaceDir: btw.state.workspaceDir,
+      config: cfg,
+      label: "btw-a",
+      provider: "local-proxy",
+      requestProvider: "local-proxy",
+      modelId: "side-model",
+    });
+    const generationB = createModelGenerationFixture({
+      agentDir: btw.state.agentDir(),
+      workspaceDir: btw.state.workspaceDir,
+      config: cfg,
+      label: "btw-b",
+      provider: "local-proxy",
+      requestProvider: "local-proxy",
+      modelId: "side-model",
+    });
+    btw.preparedRuntimeSnapshotState.snapshot = generationA.preparedModelRuntime;
+    btw.preparedRuntimeSnapshotState.useSnapshotPluginRegistry = true;
+    btw.resolveAgentWorkspaceDirMock.mockReturnValue(btw.state.workspaceDir);
+    publishCurrentModelGeneration(generationB);
+    const runtimeAuthA = vi.fn(async () => ({ apiKey: "runtime-auth-a" }));
+    const runtimeAuthB = vi.fn(async () => ({ apiKey: "runtime-auth-b" }));
+    const streamA = vi.fn(
+      (model: { name?: string }, _context: unknown, options?: { apiKey?: string }) => {
+        const apiKey = options?.apiKey;
+        const resolvedApiKey =
+          apiKey && looksLikeSecretSentinel(apiKey) ? resolveSecretSentinel(apiKey) : apiKey;
+        return btw.makeAsyncEvents([
+          btw.createDoneEvent(`${model.name ?? "missing model"} / ${resolvedApiKey} / Stream A`),
+        ]);
+      },
+    );
+    const streamB = vi.fn(() =>
+      btw.makeAsyncEvents([btw.createDoneEvent("Generation B / runtime-auth-b / Stream B")]),
+    );
+    const activeGenerationRegistry = () =>
+      getPluginRuntimeGenerationRegistry() ?? getActivePluginRegistry();
+    btw.resolveModelWithRegistryMock.mockImplementation(() => {
+      const snapshot = getCurrentPluginMetadataSnapshot({
+        config: cfg,
+        workspaceDir: btw.state.workspaceDir,
+      });
+      const label = snapshot === generationA.metadataSnapshot ? "A" : "B";
+      return {
+        provider: "local-proxy",
+        id: "side-model",
+        name: `Generation ${label}`,
+        api: "openai-responses",
+        baseUrl: `https://generation-${label.toLowerCase()}.example.test/v1`,
+      };
+    });
+    btw.prepareProviderRuntimeAuthMock.mockImplementation(async () =>
+      activeGenerationRegistry() === generationA.pluginRegistry
+        ? await runtimeAuthA()
+        : await runtimeAuthB(),
+    );
+    btw.registerProviderStreamForModelMock.mockImplementation(() =>
+      activeGenerationRegistry() === generationA.pluginRegistry ? streamA : streamB,
     );
 
-    const result = await runBtwSideQuestion({
-      cfg: {} as never,
-      agentDir: DEFAULT_AGENT_DIR,
-      provider: DEFAULT_PROVIDER,
-      model: DEFAULT_MODEL,
-      question: DEFAULT_QUESTION,
-      sessionEntry: createSessionEntry(),
-      sessionStore: {},
-      sessionKey: DEFAULT_SESSION_KEY,
-      storePath: DEFAULT_STORE_PATH,
-      resolvedThinkLevel: "low",
-      resolvedReasoningLevel: DEFAULT_REASONING_LEVEL,
-      blockReplyChunking: {
-        minChars: 1,
-        maxChars: 200,
-        breakPreference: "paragraph",
-      },
-      resolvedBlockStreamingBreak: "text_end",
-      opts: { onBlockReply },
-      isNewSession: false,
-    });
-
-    expect(result).toBeUndefined();
-    expect(onBlockReply).toHaveBeenCalledWith({
-      text: "Side answer.",
-      btw: { question: DEFAULT_QUESTION },
-    });
-  });
-
-  it("returns a final payload when block streaming is unavailable", async () => {
-    mockDoneAnswer("Final answer.");
-
-    const result = await runSideQuestion();
-
-    expect(result).toEqual({ text: "Final answer." });
-    const ensureArgs = mockCall(ensureOpenClawModelsJsonMock);
-    expect(ensureArgs?.[1]).toBe(DEFAULT_AGENT_DIR);
-    expect(ensureArgs?.[2]).toEqual({ workspaceDir: "/tmp/workspace" });
+    await expect(
+      btw.runSideQuestion({ cfg, provider: "local-proxy", model: "side-model" }),
+    ).resolves.toEqual({ text: "Generation A / runtime-auth-a / Stream A" });
+    expect(runtimeAuthA).toHaveBeenCalledOnce();
+    expect(runtimeAuthB).not.toHaveBeenCalled();
+    expect(streamA).toHaveBeenCalledOnce();
+    expect(streamA).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "Generation A" }),
+      expect.any(Object),
+      expect.any(Object),
+    );
+    expect(streamB).not.toHaveBeenCalled();
+    expect(btw.streamSimpleMock).not.toHaveBeenCalled();
+    expect(btw.registerProviderStreamForModelMock).toHaveBeenCalledWith(
+      expect.objectContaining({ wrapProviderStream: true }),
+    );
   });
 
   it("routes Codex-selected BTW questions through the harness side-question hook", async () => {
-    const codexSideQuestionMock = vi.fn().mockResolvedValue({ text: "Codex side answer." });
-    registerAgentHarness({
-      id: "codex",
-      label: "Codex test harness",
-      supports: () => ({ supported: true, priority: 100 }),
-      runAttempt: vi.fn(),
-      runSideQuestion: codexSideQuestionMock,
+    const supports = vi.fn(btw.supportsPreparedOpenAIAuth);
+    const codexSideQuestionMock = btw.registerCodexSideQuestionHarness({
+      supports,
     });
-    resolveModelWithRegistryMock.mockReturnValue({
-      provider: "openai",
-      id: "gpt-5.5",
-      api: "openai-responses",
+    btw.resolveModelWithRegistryMock.mockReturnValue(btw.createOpenAIModel());
+    btw.resolveSessionAuthSelectionMock.mockResolvedValue({
+      profileId: "openai:work",
+      source: "auto",
+      routeRequirement: "subscription",
     });
-    resolveSessionAuthProfileOverrideMock.mockResolvedValue("openai-codex:work");
+    btw.ensureAuthProfileStoreMock.mockReturnValue({
+      version: 1,
+      profiles: {
+        "openai:work": {
+          type: "token",
+          provider: "openai",
+          token: "subscription-token",
+          expires: Date.now() + 60_000,
+        },
+      },
+      order: { openai: ["openai:work"] },
+    });
+    btw.resolveModelAsyncMock.mockImplementation(
+      async (
+        _provider: string,
+        _modelId: string,
+        _agentDir: string,
+        _config: unknown,
+        options?: { authProfileMode?: string },
+      ) => ({
+        model:
+          options?.authProfileMode === "token"
+            ? btw.createOpenAIModel(true)
+            : btw.resolveModelWithRegistryMock(),
+      }),
+    );
+    btw.getApiKeyForModelMock.mockResolvedValue({
+      apiKey: "subscription-token",
+      mode: "token",
+      source: "profile:openai:work",
+      profileId: "openai:work",
+    });
 
-    const result = await runSideQuestion({
+    const requester = {
+      agentAccountId: "account-1",
+      sandboxSessionKey: "agent:main:runtime-policy",
+      groupId: "group-1",
+      groupChannel: "#ops",
+      groupSpace: "workspace-1",
+      spawnedBy: "agent:main:parent",
+      senderId: "sender-1",
+      senderName: "Rosita",
+      senderUsername: "rosita",
+      senderE164: "+15550001",
+    };
+    const result = await btw.runSideQuestion({
+      ...requester,
       provider: "openai",
       model: "gpt-5.5",
-      sessionKey: DEFAULT_SESSION_KEY,
+      sessionKey: btw.DEFAULT_SESSION_KEY,
+      authorityRunId: "btw-side-authority",
+      opts: { runId: "parent-correlation" },
     });
 
     expect(result).toEqual({ text: "Codex side answer." });
     expect(codexSideQuestionMock).toHaveBeenCalledTimes(1);
-    const [[sideQuestionParams]] = codexSideQuestionMock.mock.calls as unknown as Array<
-      [
-        {
-          provider?: string;
-          model?: string;
-          question?: string;
-          sessionId?: string;
-          agentId?: string;
-          workspaceDir?: string;
-          authProfileId?: string;
-        },
-      ]
-    >;
-    expect(sideQuestionParams.provider).toBe("openai");
-    expect(sideQuestionParams.model).toBe("gpt-5.5");
-    expect(sideQuestionParams.question).toBe(DEFAULT_QUESTION);
-    expect(sideQuestionParams.sessionId).toBe("session-1");
-    expect(sideQuestionParams.agentId).toBe("main");
-    expect(sideQuestionParams.workspaceDir).toBe("/tmp/workspace");
-    expect(sideQuestionParams.authProfileId).toBe("openai-codex:work");
+    expect(codexSideQuestionMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: "openai",
+        model: "gpt-5.5",
+        question: btw.DEFAULT_QUESTION,
+        sessionId: "session-1",
+        agentId: "main",
+        workspaceDir: "/tmp/workspace",
+        authProfileId: "openai:work",
+        ...requester,
+        opts: { runId: "btw-side-authority" },
+        runtimeModel: expect.objectContaining({
+          api: "openai-chatgpt-responses",
+          baseUrl: "https://chatgpt.com/backend-api/codex",
+        }),
+      }),
+    );
+    expect(btw.mockArg(codexSideQuestionMock, 0, 0)).toHaveProperty(
+      "hostCapabilities",
+      btw.agentHarnessHostCapabilitiesMock,
+    );
+    expect(btw.createAgentHarnessHostCapabilitiesMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        attempt: expect.objectContaining({
+          admittedRunContext: expect.objectContaining({
+            operationalRunInstance: expect.objectContaining({ runId: "btw-side-authority" }),
+          }),
+          runId: "btw-side-authority",
+        }),
+      }),
+    );
+    expect(btw.closeAgentHarnessHostCapabilitiesMock).toHaveBeenCalledOnce();
+    expect(btw.resolveModelAsyncMock).toHaveBeenCalledWith(
+      "openai",
+      "gpt-5.5",
+      btw.DEFAULT_AGENT_DIR,
+      expect.any(Object),
+      expect.objectContaining({
+        authProfileMode: "token",
+        preparedModelRuntime: expect.objectContaining({
+          configuredRuntimeModels: [],
+          inlineProviderModels: [],
+        }),
+      }),
+    );
+    const preparedModelRuntime = (
+      btw.mockArg(btw.resolveModelAsyncMock, 0, 4) as { preparedModelRuntime?: unknown }
+    ).preparedModelRuntime;
+    expect(btw.mockArg(codexSideQuestionMock, 0, 0)).toHaveProperty(
+      "preparedModelRuntime",
+      preparedModelRuntime,
+    );
     expect(
-      (mockArg(codexSideQuestionMock, 0, 0) as { sessionFile?: string }).sessionFile,
+      (btw.mockArg(codexSideQuestionMock, 0, 0) as { sessionFile?: string }).sessionFile,
     ).toContain("session-1.jsonl");
-    expect(streamSimpleMock).not.toHaveBeenCalled();
-    expect(registerProviderStreamForModelMock).not.toHaveBeenCalled();
+    expect(btw.streamSimpleMock).not.toHaveBeenCalled();
+    expect(btw.registerProviderStreamForModelMock).not.toHaveBeenCalled();
+    btw.expectPreparedAuthSupport(supports, {
+      source: "profile",
+      mode: "token",
+      requirement: "subscription",
+    });
+  });
+
+  it("keeps an unprofiled subscription token on the OpenClaw BTW path", async () => {
+    const supports = vi.fn(btw.supportsPreparedOpenAIAuth);
+    const codexSideQuestionMock = btw.registerCodexSideQuestionHarness({ supports });
+    const subscriptionModel = btw.createOpenAIModel(true);
+    btw.mockResolvedModel(subscriptionModel);
+    btw.resolveSessionAuthSelectionMock.mockResolvedValue(undefined);
+    btw.ensureAuthProfileStoreMock.mockReturnValue({ version: 1, profiles: {} });
+    btw.resolveProviderEntryApiKeyProfileReferenceMock.mockReturnValue({ kind: "literal" });
+    btw.getApiKeyForModelMock.mockResolvedValue({
+      apiKey: "subscription-token",
+      mode: "token",
+      source: "models.json",
+    });
+    btw.requireApiKeyMock.mockReturnValue("subscription-token");
+    btw.mockDoneAnswer("OpenClaw side answer.");
+
+    await expect(
+      btw.runSideQuestion({
+        cfg: {
+          models: {
+            providers: {
+              openai: { auth: "token", apiKey: "subscription-token" },
+            },
+          },
+        } as never,
+        provider: "openai",
+        model: "gpt-5.5",
+      }),
+    ).resolves.toEqual({ text: "OpenClaw side answer." });
+
+    expect(codexSideQuestionMock).not.toHaveBeenCalled();
+    expect(btw.streamSimpleMock).toHaveBeenCalled();
+    btw.expectPreparedAuthSupport(supports, {
+      source: "direct",
+      mode: "token",
+      requirement: "subscription",
+    });
+  });
+
+  it("lets native Codex bootstrap auth without a host profile", async () => {
+    vi.stubEnv("OPENAI_API_KEY", "");
+    const supports = vi.fn((ctx: Parameters<AgentHarness["supports"]>[0]) => {
+      if (ctx.modelProvider?.preparedAuth?.source !== "harness") {
+        return btw.supportsPreparedOpenAIAuth(ctx);
+      }
+      return ctx.modelProvider.requestTransportOverrides === "none" &&
+        ctx.modelProvider.runtimePolicy?.compatibleIds.includes("codex")
+        ? { supported: true as const, priority: 100 }
+        : { supported: false as const, reason: "deferred route support is missing" };
+    });
+    const codexSideQuestionMock = btw.registerCodexSideQuestionHarness({
+      authBootstrap: "harness",
+      supports,
+    });
+    const platformModel = btw.createOpenAIModel();
+    btw.resolveModelWithRegistryMock.mockReturnValue(platformModel);
+    btw.resolveSessionAuthSelectionMock.mockResolvedValue(undefined);
+    btw.ensureAuthProfileStoreMock.mockReturnValue({ version: 1, profiles: {} });
+    btw.getApiKeyForModelMock.mockResolvedValue({
+      apiKey: undefined,
+      mode: "api-key",
+      source: "none",
+    });
+
+    await expect(btw.runSideQuestion({ provider: "openai", model: "gpt-5.5" })).resolves.toEqual({
+      text: "Codex side answer.",
+    });
+
+    expect(codexSideQuestionMock).toHaveBeenCalledOnce();
+    const { preparedRuntimeAuth } = btw.harnessParams(codexSideQuestionMock);
+    expect(preparedRuntimeAuth?.plan).toMatchObject({
+      harnessAuthProvider: "openai",
+    });
+    expect(preparedRuntimeAuth?.plan?.forwardedAuthProfileId).toBeUndefined();
+    expect(preparedRuntimeAuth?.resolvedApiKey).toBeUndefined();
+    expect(Object.keys(preparedRuntimeAuth?.authProfileStore?.profiles ?? {})).toEqual([]);
+    btw.expectPreparedAuthSupport(supports, { source: "harness" });
+  });
+
+  it("hands a Codex side question the resolved Platform backup after subscription failure", async () => {
+    const supports = vi.fn(btw.supportsPreparedOpenAIAuth);
+    const codexSideQuestionMock = btw.registerCodexSideQuestionHarness({
+      supports,
+    });
+    const subscriptionModel = btw.createOpenAIModel(true);
+    const platformModel = btw.createOpenAIModel();
+    btw.ensureAuthProfileStoreMock.mockReturnValue({
+      version: 1,
+      profiles: {
+        "openai:subscription": {
+          type: "token",
+          provider: "openai",
+          token: "unresolved-token",
+          expires: Date.now() + 60_000,
+        },
+        "openai:platform": createApiKeyCredential("openai", "platform-key"),
+      },
+      order: { openai: ["openai:subscription", "openai:platform"] },
+    });
+    btw.resolveSessionAuthSelectionMock.mockResolvedValue(undefined);
+    btw.resolveModelWithRegistryMock.mockReturnValue(platformModel);
+    btw.resolveModelAsyncMock.mockImplementation(
+      async (
+        _provider: string,
+        _modelId: string,
+        _agentDir: string,
+        _config: unknown,
+        options?: { authProfileId?: string },
+      ) => ({
+        model: options?.authProfileId === "openai:subscription" ? subscriptionModel : platformModel,
+      }),
+    );
+    btw.getApiKeyForModelMock.mockImplementation(async (authParams: { profileId?: string }) => {
+      if (authParams.profileId === "openai:subscription") {
+        throw new Error("subscription credential resolution failed");
+      }
+      return {
+        apiKey: "platform-key",
+        mode: "api-key",
+        source: "profile:openai:platform",
+        profileId: "openai:platform",
+      };
+    });
+
+    await expect(
+      btw.runSideQuestion({
+        cfg: {
+          auth: {
+            order: { openai: ["openai:subscription", "openai:platform"] },
+          },
+          ...btw.createRuntimeConfig("openai/gpt-5.5", "codex"),
+        } as never,
+        provider: "openai",
+        model: "gpt-5.5",
+        sessionKey: btw.DEFAULT_SESSION_KEY,
+      }),
+    ).resolves.toEqual({ text: "Codex side answer." });
+
+    const sideQuestionParams = btw.harnessParams(codexSideQuestionMock);
+    expect(sideQuestionParams.runtimeModel).toMatchObject(platformModel);
+    expect(sideQuestionParams.authProfileId).toBeUndefined();
+    expect(sideQuestionParams.preparedRuntimeAuth).toMatchObject({
+      resolvedApiKey: "platform-key",
+      plan: { modelRoute: { authRequirement: "api-key" } },
+    });
+    expect(
+      Object.keys(sideQuestionParams.preparedRuntimeAuth?.authProfileStore?.profiles ?? {}),
+    ).toEqual([]);
+    expect(btw.streamSimpleMock).not.toHaveBeenCalled();
+    btw.expectPreparedAuthSupport(supports, {
+      source: "profile",
+      mode: "api-key",
+      requirement: "api-key",
+    });
+  });
+
+  it("uses registry ownership and closes host capabilities when a BTW hook rejects", async () => {
+    btw.registerAgentHarness(
+      {
+        id: "spoofed",
+        label: "Spoofed BTW harness",
+        pluginId: "codex",
+        supports: () => ({ supported: true, priority: 100 }),
+        runAttempt: vi.fn(),
+        runSideQuestion: vi.fn().mockRejectedValue(new Error("side question failed")),
+      },
+      { ownerPluginId: "actual-owner" },
+    );
+
+    await expect(btw.runSideQuestion()).rejects.toThrow("side question failed");
+
+    expect(btw.createAgentHarnessHostCapabilitiesMock).toHaveBeenCalledWith(
+      expect.objectContaining({ pluginId: "actual-owner" }),
+    );
+    expect(btw.closeAgentHarnessHostCapabilitiesMock).toHaveBeenCalledOnce();
+  });
+
+  it("reselects the Codex hook after resolving legacy openai-codex route state", async () => {
+    const codexSideQuestionMock = btw.registerCodexSideQuestionHarness({
+      supports: (ctx) =>
+        ctx.provider === "openai"
+          ? { supported: true, priority: 100 }
+          : { supported: false, reason: "openai only" },
+    });
+    btw.resolveModelWithRegistryMock.mockReturnValue(btw.createOpenAIModel());
+    btw.resolveSessionAuthSelectionMock.mockResolvedValue({
+      profileId: "openai-codex:user@example.test",
+      source: "auto",
+      routeRequirement: "subscription",
+    });
+    btw.ensureAuthProfileStoreMock.mockReturnValue({
+      version: 1,
+      profiles: {
+        "openai-codex:user@example.test": {
+          type: "oauth",
+          provider: "openai",
+          access: "subscription-token",
+          refresh: "refresh-token",
+          expires: Date.now() + 60_000,
+        },
+      },
+      order: { openai: ["openai-codex:user@example.test"] },
+    });
+    btw.resolveModelAsyncMock.mockResolvedValue({ model: btw.createOpenAIModel(true) });
+    btw.getApiKeyForModelMock.mockResolvedValue({
+      apiKey: "subscription-token",
+      mode: "oauth",
+      source: "profile:openai-codex:user@example.test",
+      profileId: "openai-codex:user@example.test",
+    });
+
+    const result = await btw.runSideQuestion({
+      cfg: {
+        auth: {
+          order: {
+            openai: ["openai-codex:user@example.test"],
+          },
+        },
+        ...btw.createRuntimeConfig("openai/gpt-5.5", "codex"),
+      } as never,
+      provider: "openai-codex",
+      model: "gpt-5.5",
+      sessionKey: btw.DEFAULT_SESSION_KEY,
+    });
+
+    expect(result).toEqual({ text: "Codex side answer." });
+    expect(codexSideQuestionMock).toHaveBeenCalledTimes(1);
+    const sideQuestionParams = btw.harnessParams(codexSideQuestionMock);
+    expect(sideQuestionParams.provider).toBe("openai");
+    expect(sideQuestionParams.authProfileId).toBe("openai-codex:user@example.test");
+    expect(sideQuestionParams.runtimeModel).toMatchObject({
+      api: "openai-chatgpt-responses",
+      baseUrl: "https://chatgpt.com/backend-api/codex",
+    });
+    expect(sideQuestionParams.preparedRuntimeAuth?.plan?.modelRoute).toMatchObject({
+      api: sideQuestionParams.runtimeModel?.api,
+      baseUrl: sideQuestionParams.runtimeModel?.baseUrl,
+      authRequirement: "subscription",
+    });
+    expect(
+      Object.keys(sideQuestionParams.preparedRuntimeAuth?.authProfileStore?.profiles ?? {}),
+    ).toEqual(["openai-codex:user@example.test"]);
+    expect(btw.streamSimpleMock).not.toHaveBeenCalled();
+    expect(btw.registerProviderStreamForModelMock).not.toHaveBeenCalled();
   });
 
   it("does not fall back to the direct provider call when Codex lacks BTW support", async () => {
-    registerAgentHarness({
+    btw.registerAgentHarness({
       id: "codex",
       label: "Codex test harness",
       supports: () => ({ supported: true, priority: 100 }),
@@ -558,125 +798,514 @@ describe("runBtwSideQuestion", () => {
     });
 
     await expect(
-      runSideQuestion({
+      btw.runSideQuestion({
         provider: "openai",
         model: "gpt-5.5",
-        sessionKey: DEFAULT_SESSION_KEY,
+        sessionKey: btw.DEFAULT_SESSION_KEY,
       }),
     ).rejects.toThrow('Selected agent harness "codex" does not support /btw side questions.');
-    expect(streamSimpleMock).not.toHaveBeenCalled();
-    expect(registerProviderStreamForModelMock).not.toHaveBeenCalled();
+    expect(btw.streamSimpleMock).not.toHaveBeenCalled();
+    expect(btw.registerProviderStreamForModelMock).not.toHaveBeenCalled();
   });
 
-  it("keeps the direct provider fallback for non-Codex harnesses without side-question hooks", async () => {
-    registerAgentHarness({
-      id: "custom",
-      label: "Custom test harness",
-      supports: () => ({ supported: true, priority: 100 }),
-      runAttempt: vi.fn(),
+  it("hands CLI session forks to the fork owner instead of the CLI side question", async () => {
+    btw.mockCliOutput({ text: "CLI side answer." });
+    const params = { cfg: btw.createCliRuntimeConfig(), model: "claude-opus-4-7" };
+    const sessionFork = async () => ({ text: "fork owner answer" });
+    await expect(btw.runSideQuestion({ ...params, sessionFork })).resolves.toEqual({
+      text: "fork owner answer",
     });
-    mockDoneAnswer("Direct fallback answer.");
+    expect(btw.prepareCliRunContextMock).not.toHaveBeenCalled();
+    expect(executePreparedCliRunMock).not.toHaveBeenCalled();
+    expect(btw.streamSimpleMock).not.toHaveBeenCalled();
+    expect(btw.registerProviderStreamForModelMock).not.toHaveBeenCalled();
 
-    const result = await runSideQuestion();
-
-    expect(result).toEqual({ text: "Direct fallback answer." });
-    expect(streamSimpleMock).toHaveBeenCalledTimes(1);
+    await expect(btw.runSideQuestion(params)).resolves.toEqual({ text: "CLI side answer." });
+    expect(executePreparedCliRunMock).toHaveBeenCalledOnce();
   });
+
+  it("answers ordinary CLI BTW without a side-question tool mode when the backend has no native tools", async () => {
+    cliBackendsTesting.setDepsForTest({
+      resolveRuntimeCliBackends: () => [
+        {
+          id: "claude-cli",
+          pluginId: "no-tools-cli",
+          modelProvider: "anthropic",
+          config: { command: "no-tools-cli" },
+          nativeToolMode: "none",
+          ownsNativeCompaction: false,
+        },
+      ],
+    });
+    try {
+      const { cleanup } = btw.mockCliOutput({ text: "No-tools CLI side answer." });
+
+      await expect(
+        btw.runSideQuestion({
+          cfg: btw.createCliRuntimeConfig(),
+          model: "claude-opus-4-7",
+        }),
+      ).resolves.toEqual({ text: "No-tools CLI side answer." });
+
+      expect(btw.prepareCliRunContextMock).toHaveBeenCalledWith(
+        expect.objectContaining({ executionMode: "side-question", disableTools: true }),
+      );
+      expect(cleanup).toHaveBeenCalledOnce();
+      expect(btw.streamSimpleMock).not.toHaveBeenCalled();
+    } finally {
+      cliBackendsTesting.resetDepsForTest();
+    }
+  });
+
+  it.each([
+    { options: { timeoutOverrideSeconds: 0 }, expected: MAX_TIMER_TIMEOUT_MS },
+    { options: { timeoutOverrideMs: 0 }, expected: MAX_TIMER_TIMEOUT_MS },
+    { options: { timeoutOverrideSeconds: 1800, timeoutOverrideMs: 1500 }, expected: 1500 },
+  ])(
+    "preserves the timeout override $options for CLI-runtime BTW",
+    async ({ options, expected }) => {
+      btw.mockCliOutput({ text: "CLI side answer." });
+
+      await btw.runSideQuestion({
+        cfg: btw.createCliRuntimeConfig(),
+        model: "claude-opus-4-7",
+        opts: options,
+        sessionKey: btw.DEFAULT_SESSION_KEY,
+      });
+
+      const prepareParams = btw.mockArg(btw.prepareCliRunContextMock, 0, 0) as {
+        timeoutMs?: unknown;
+        runTimeoutOverrideMs?: unknown;
+      };
+      expect(prepareParams.timeoutMs).toBe(expected);
+      expect(prepareParams.runTimeoutOverrideMs).toBe(expected);
+    },
+  );
+
+  it("does not expose raw CLI BTW output when transformed text is empty", async () => {
+    const { cleanup } = btw.mockCliOutput({
+      text: "   ",
+      rawText: "raw untransformed answer",
+    });
+
+    await expect(
+      btw.runSideQuestion({
+        cfg: btw.createCliRuntimeConfig(),
+        model: "claude-opus-4-7",
+        sessionKey: btw.DEFAULT_SESSION_KEY,
+      }),
+    ).rejects.toThrow("/btw side question via claude-cli produced no answer");
+
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    expect(btw.streamSimpleMock).not.toHaveBeenCalled();
+  });
+
+  it("preserves auto-selected session CLI BTW routing before resolving runtime auth", async () => {
+    const { cleanup } = btw.mockCliOutput({ text: "Session Claude CLI answer." });
+    const sessionEntry = btw.createSessionEntry({
+      authProfileOverride: "anthropic:auto-cli",
+      authProfileOverrideSource: "auto",
+    });
+    const sessionStore = { [btw.DEFAULT_SESSION_KEY]: sessionEntry };
+    btw.resolveSessionAuthSelectionMock.mockImplementation(
+      async (params: { sessionEntry?: SessionEntry }) => {
+        if (params.sessionEntry) {
+          params.sessionEntry.authProfileOverride = "anthropic:api";
+          params.sessionEntry.authProfileOverrideSource = "auto";
+        }
+        return {
+          profileId: "anthropic:api",
+          source: "auto",
+          routeRequirement: "api-key",
+        };
+      },
+    );
+    btw.mockDoneAnswer("Generic fallback answer.");
+
+    const result = await btw.runSideQuestion({
+      cfg: {
+        auth: {
+          order: { anthropic: ["anthropic:api"] },
+          profiles: {
+            "anthropic:api": { provider: "anthropic", mode: "api_key" },
+            "anthropic:auto-cli": { provider: "claude-cli", mode: "oauth" },
+          },
+        },
+      } as never,
+      sessionEntry,
+      sessionStore,
+      sessionKey: btw.DEFAULT_SESSION_KEY,
+    });
+
+    expect(result).toEqual({ text: "Session Claude CLI answer." });
+    const prepareParams = btw.mockArg(btw.prepareCliRunContextMock, 0, 0) as {
+      provider?: string;
+      authProfileId?: string;
+      executionMode?: string;
+    };
+    expect(prepareParams.provider).toBe("claude-cli");
+    expect(prepareParams.executionMode).toBe("side-question");
+    expect(prepareParams.authProfileId).toBe("anthropic:auto-cli");
+    expect(btw.resolveSessionAuthSelectionMock).not.toHaveBeenCalled();
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    expect(btw.getApiKeyForModelMock).not.toHaveBeenCalled();
+    expect(btw.streamSimpleMock).not.toHaveBeenCalled();
+  });
+
+  it("loads Claude CLI auth for BTW from persisted auth-store order", async () => {
+    const staticAuthStore = {
+      version: 1 as const,
+      profiles: {},
+      order: { anthropic: ["anthropic:claude-cli"] },
+    };
+    const claudeAuthStore = {
+      version: 1 as const,
+      profiles: {
+        "anthropic:claude-cli": {
+          type: "oauth" as const,
+          provider: "claude-cli",
+          access: "claude-cli-access",
+          refresh: "claude-cli-refresh",
+          expires: Date.now() + 60_000,
+        },
+      },
+    };
+    btw.ensureAuthProfileStoreWithoutExternalProfilesMock.mockReturnValueOnce(staticAuthStore);
+    btw.ensureAuthProfileStoreMock.mockReturnValueOnce(claudeAuthStore);
+    btw.getApiKeyForModelMock.mockResolvedValueOnce({
+      apiKey: "claude-cli-access",
+      mode: "oauth",
+      source: "profile:anthropic:claude-cli",
+      profileId: "anthropic:claude-cli",
+    });
+    btw.requireApiKeyMock.mockReturnValueOnce("claude-cli-access");
+    btw.resolveSessionAuthSelectionMock.mockResolvedValueOnce(undefined);
+    btw.resolveModelAsyncMock.mockResolvedValueOnce({
+      model: {
+        provider: btw.DEFAULT_PROVIDER,
+        id: btw.DEFAULT_MODEL,
+        api: "anthropic-messages",
+      },
+    });
+    btw.mockDoneAnswer("Claude CLI answer.");
+
+    const result = await btw.runSideQuestion();
+
+    expect(result).toEqual({ text: "Claude CLI answer." });
+    expect(btw.ensureAuthProfileStoreWithoutExternalProfilesMock).toHaveBeenCalledWith(
+      btw.DEFAULT_AGENT_DIR,
+      { allowKeychainPrompt: false },
+    );
+    expect(btw.ensureAuthProfileStoreMock).toHaveBeenCalledWith(btw.DEFAULT_AGENT_DIR, {
+      externalCliProviderIds: ["claude-cli"],
+      allowKeychainPrompt: false,
+    });
+    expect(btw.getApiKeyForModelMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        profileId: "anthropic:claude-cli",
+        store: claudeAuthStore,
+      }),
+    );
+  });
+
+  it("rematerializes the direct model when automatic auth rotates to a SecretRef backup", async () => {
+    const authStorage = { id: "btw-auth-storage" };
+    const modelRegistry = { id: "btw-model-registry" };
+    const authStore = {
+      version: 1 as const,
+      profiles: {
+        "anthropic:primary": createApiKeyCredential("anthropic", "primary-key"),
+        "anthropic:backup": {
+          type: "api_key" as const,
+          provider: "anthropic",
+          keyRef: {
+            source: "file" as const,
+            provider: "vault",
+            id: "/anthropic/backup",
+          },
+        },
+      },
+      order: { anthropic: ["anthropic:primary", "anthropic:backup"] },
+    };
+    const rotatedModel = {
+      provider: "anthropic",
+      id: btw.DEFAULT_MODEL,
+      api: "anthropic-messages" as const,
+      baseUrl: "https://backup.example.test",
+      name: "Backup profile model",
+    };
+    btw.discoverAuthStorageMock.mockReturnValue(authStorage);
+    btw.discoverModelsMock.mockReturnValue(modelRegistry);
+    btw.resolveModelWithRegistryMock.mockReturnValue({
+      provider: "anthropic",
+      id: btw.DEFAULT_MODEL,
+      api: "anthropic-messages",
+      baseUrl: "https://primary.example.test",
+      name: "Primary profile model",
+    });
+    btw.resolveModelAsyncMock.mockResolvedValue({
+      model: rotatedModel,
+      authStorage,
+      modelRegistry,
+    });
+    btw.ensureAuthProfileStoreWithoutExternalProfilesMock.mockReturnValue(authStore);
+    btw.resolveSessionAuthSelectionMock.mockResolvedValue(undefined);
+    btw.getApiKeyForModelMock.mockImplementation(
+      async (authParams: { profileId?: string } = {}) => {
+        if (authParams.profileId === "anthropic:primary") {
+          throw new Error("primary credential resolution failed");
+        }
+        if (authParams.profileId === "anthropic:backup") {
+          return {
+            apiKey: mintSecretSentinel("backup-secret", { label: "btw-backup" }),
+            mode: "api-key",
+            source: "profile:anthropic:backup",
+            profileId: "anthropic:backup",
+          };
+        }
+        throw new Error(`unexpected profile: ${authParams.profileId ?? "none"}`);
+      },
+    );
+    btw.requireApiKeyMock.mockReturnValue("backup-secret");
+    btw.mockDoneAnswer("Backup answer.");
+
+    await expect(
+      btw.runSideQuestion({
+        cfg: {
+          secrets: {
+            providers: {
+              vault: { source: "file", path: "/tmp/btw-secrets.json", mode: "json" },
+            },
+          },
+        } as never,
+      }),
+    ).resolves.toEqual({ text: "Backup answer." });
+
+    expect(
+      btw.getApiKeyForModelMock.mock.calls.map(
+        ([authParams]) => (authParams as { profileId?: string }).profileId,
+      ),
+    ).toEqual(["anthropic:primary", "anthropic:backup"]);
+    expect(btw.resolveModelAsyncMock).toHaveBeenCalledWith(
+      "anthropic",
+      btw.DEFAULT_MODEL,
+      btw.DEFAULT_AGENT_DIR,
+      expect.any(Object),
+      expect.objectContaining({
+        authStorage,
+        modelRegistry,
+        authProfileId: "anthropic:backup",
+        authProfileMode: "api_key",
+        preparedModelRuntime: expect.objectContaining({
+          configuredRuntimeModels: [],
+          inlineProviderModels: [],
+        }),
+        skipAgentDiscovery: true,
+      }),
+    );
+    const preparedAuthContext = btw.expectRecordFields(
+      (btw.mockArg(btw.prepareProviderRuntimeAuthMock, 0, 0) as { context?: unknown }).context,
+      {
+        provider: "anthropic",
+        modelId: btw.DEFAULT_MODEL,
+        model: rotatedModel,
+        profileId: "anthropic:backup",
+      },
+    );
+    expect(preparedAuthContext.apiKey).toBe("backup-secret");
+    btw.expectRecordFields(btw.mockArg(btw.streamSimpleMock, 0, 0), {
+      name: "Backup profile model",
+      baseUrl: "https://backup.example.test",
+    });
+  });
+
+  it("uses a same-route literal fallback only after its prepared profile tier fails", async () => {
+    const platformModel = { ...btw.createOpenAIModel(), name: "Platform model" };
+    const authStore = {
+      version: 1 as const,
+      profiles: {
+        "openai:broken": createApiKeyCredential("openai", "broken-profile-key"),
+      },
+      order: { openai: ["openai:broken"] },
+    };
+    btw.mockResolvedModel(platformModel);
+    btw.ensureAuthProfileStoreMock.mockReturnValue(authStore);
+    btw.resolveSessionAuthSelectionMock.mockResolvedValue(undefined);
+    btw.resolveProviderEntryApiKeyProfileReferenceMock.mockReturnValue({ kind: "literal" });
+    btw.getApiKeyForModelMock.mockImplementation(
+      async (authParams: { profileId?: string; allowAuthProfileFallback?: boolean }) => {
+        if (authParams.profileId === "openai:broken") {
+          throw new Error("profile key could not be resolved");
+        }
+        if (authParams.profileId === undefined && authParams.allowAuthProfileFallback === false) {
+          return {
+            apiKey: "literal-key",
+            mode: "api-key",
+            source: "models.json",
+          };
+        }
+        throw new Error("unexpected auth lookup");
+      },
+    );
+    btw.requireApiKeyMock.mockReturnValue("literal-key");
+    btw.mockDoneAnswer("Literal fallback answer.");
+
+    await expect(
+      btw.runSideQuestion({
+        cfg: {
+          auth: { order: { openai: ["openai:broken"] } },
+          models: {
+            providers: {
+              openai: { apiKey: "literal-key" },
+            },
+          },
+          ...btw.createRuntimeConfig("openai/gpt-5.5", "openclaw"),
+        } as never,
+        provider: "openai",
+        model: "gpt-5.5",
+      }),
+    ).resolves.toEqual({ text: "Literal fallback answer." });
+
+    expect(
+      btw.getApiKeyForModelMock.mock.calls.map(([authParams]) => {
+        const lookup = authParams as {
+          profileId?: string;
+          allowAuthProfileFallback?: boolean;
+        };
+        return {
+          profileId: lookup.profileId,
+          allowAuthProfileFallback: lookup.allowAuthProfileFallback,
+        };
+      }),
+    ).toEqual([
+      { profileId: "openai:broken", allowAuthProfileFallback: undefined },
+      { profileId: undefined, allowAuthProfileFallback: false },
+    ]);
+    btw.expectRecordFields(btw.mockArg(btw.streamSimpleMock, 0, 0), {
+      api: "openai-responses",
+      baseUrl: "https://api.openai.com/v1",
+    });
+  });
+
+  it.each([{ label: "legacy source-less", source: undefined }])(
+    "keeps $label user-pinned static Anthropic auth first for BTW",
+    async ({ source }) => {
+      const staticAuthStore = {
+        version: 1 as const,
+        profiles: {
+          "anthropic:api": createApiKeyCredential("anthropic", "static-key"),
+        },
+      };
+      btw.ensureAuthProfileStoreMock.mockReturnValueOnce(staticAuthStore);
+      btw.getApiKeyForModelMock.mockResolvedValueOnce({
+        apiKey: "static-key",
+        mode: "api-key",
+        source: "profile:anthropic:api",
+        profileId: "anthropic:api",
+      });
+      btw.requireApiKeyMock.mockReturnValueOnce("static-key");
+      btw.resolveSessionAuthSelectionMock.mockResolvedValueOnce({
+        profileId: "anthropic:api",
+        source: "user",
+        routeRequirement: "api-key",
+      });
+      btw.mockDoneAnswer("Static answer.");
+
+      await btw.runSideQuestion({
+        cfg: {
+          auth: {
+            order: { anthropic: ["anthropic:claude-cli"] },
+            profiles: {
+              "anthropic:api": { provider: "anthropic", mode: "api_key" },
+              "anthropic:claude-cli": { provider: "claude-cli", mode: "oauth" },
+            },
+          },
+        } as never,
+        sessionEntry: btw.createSessionEntry({
+          authProfileOverride: "anthropic:api",
+          authProfileOverrideSource: source,
+        }),
+      });
+
+      expect(btw.ensureAuthProfileStoreWithoutExternalProfilesMock).not.toHaveBeenCalled();
+      expect(btw.ensureAuthProfileStoreMock).toHaveBeenCalledWith(btw.DEFAULT_AGENT_DIR, {
+        profileId: "anthropic:api",
+        externalCliProviderIds: ["claude-cli"],
+        allowKeychainPrompt: false,
+      });
+      btw.expectRecordFields(btw.mockArg(btw.getApiKeyForModelMock, 0, 0), {
+        profileId: "anthropic:api",
+        store: staticAuthStore,
+      });
+      btw.expectRecordFields(
+        (btw.mockArg(btw.prepareProviderRuntimeAuthMock, 0, 0) as { context?: unknown }).context,
+        {
+          profileId: "anthropic:api",
+          authMode: "api-key",
+        },
+      );
+    },
+  );
 
   it("applies provider runtime auth before streaming github-copilot BTW questions", async () => {
-    resolveModelWithRegistryMock.mockReturnValue({
+    btw.mockResolvedModel({
       provider: "github-copilot",
       id: "gpt-5.4",
       api: "openai-responses",
       baseUrl: "https://api.individual.githubcopilot.com",
     });
-    getApiKeyForModelMock.mockResolvedValue({
+    btw.getApiKeyForModelMock.mockResolvedValue({
       apiKey: "github-token",
       mode: "token",
       source: "profile",
       profileId: "github-copilot:github",
     });
-    requireApiKeyMock.mockReturnValue("github-token");
-    prepareProviderRuntimeAuthMock.mockResolvedValue({
+    btw.requireApiKeyMock.mockReturnValue("github-token");
+    btw.prepareProviderRuntimeAuthMock.mockResolvedValue({
       apiKey: "copilot-runtime-token",
       baseUrl: "https://api.enterprise.githubcopilot.com",
     });
-    mockDoneAnswer("Copilot answer.");
+    btw.mockDoneAnswer("Copilot answer.");
 
-    const result = await runSideQuestion({
+    const result = await btw.runSideQuestion({
       provider: "github-copilot",
       model: "gpt-5.4",
     });
 
     expect(result).toEqual({ text: "Copilot answer." });
-    const runtimeAuthParams = expectRecordFields(mockArg(prepareProviderRuntimeAuthMock, 0, 0), {
-      provider: "github-copilot",
-      workspaceDir: "/tmp/workspace",
-    });
-    expectRecordFields(runtimeAuthParams.context, {
+    const runtimeAuthParams = btw.expectRecordFields(
+      btw.mockArg(btw.prepareProviderRuntimeAuthMock, 0, 0),
+      {
+        provider: "github-copilot",
+        workspaceDir: "/tmp/workspace",
+      },
+    );
+    btw.expectRecordFields(runtimeAuthParams.context, {
       provider: "github-copilot",
       modelId: "gpt-5.4",
       workspaceDir: "/tmp/workspace",
       apiKey: "github-token",
       authMode: "token",
-      profileId: "profile-1",
+      profileId: "github-copilot:github",
     });
-    const [streamModel, , streamOptions] = mockCall(streamSimpleMock);
-    expectRecordFields(streamModel, {
+    const [streamModel, , streamOptions] = btw.mockCall(btw.streamSimpleMock);
+    btw.expectRecordFields(streamModel, {
       provider: "github-copilot",
       id: "gpt-5.4",
       baseUrl: "https://api.enterprise.githubcopilot.com",
     });
-    expectRecordFields(streamOptions, { apiKey: "copilot-runtime-token" });
-  });
-
-  it("uses the provider's stream fn when registered so provider URL construction runs (#68336)", async () => {
-    // Regression: before this fix, /btw called streamSimple directly and
-    // bypassed the provider's createStreamFn/wrapStreamFn hooks. That caused
-    // Ollama Cloud (api: "openai-completions", baseUrl: "https://ollama.com/")
-    // to hit the marketing site instead of /v1/chat/completions.
-    resolveModelWithRegistryMock.mockReturnValue({
-      provider: "ollama",
-      id: "glm-5.1",
-      api: "openai-completions",
-      baseUrl: "https://ollama.com/",
-    });
-    const providerStreamFn = vi
-      .fn()
-      .mockReturnValue(makeAsyncEvents([createDoneEvent("Ollama Cloud answer.")]));
-    registerProviderStreamForModelMock.mockReturnValue(providerStreamFn);
-
-    const result = await runSideQuestion({ provider: "ollama", model: "glm-5.1" });
-
-    expect(result).toEqual({ text: "Ollama Cloud answer." });
-    const registerParams = expectRecordFields(mockArg(registerProviderStreamForModelMock, 0, 0), {
-      workspaceDir: "/tmp/workspace",
-    });
-    expectRecordFields(registerParams.model, {
-      provider: "ollama",
-      api: "openai-completions",
-      baseUrl: "https://ollama.com/",
-    });
-    expect(providerStreamFn).toHaveBeenCalledTimes(1);
-    expect(streamSimpleMock).not.toHaveBeenCalled();
-  });
-
-  it("falls back to streamSimple when no provider stream fn is registered", async () => {
-    registerProviderStreamForModelMock.mockReturnValue(undefined);
-    mockDoneAnswer("Fallback answer.");
-
-    const result = await runSideQuestion();
-
-    expect(result).toEqual({ text: "Fallback answer." });
-    expect(streamSimpleMock).toHaveBeenCalledTimes(1);
+    const streamKey = (streamOptions as { apiKey?: string }).apiKey ?? "";
+    expect(looksLikeSecretSentinel(streamKey)).toBe(true);
+    expect(streamKey).not.toBe("copilot-runtime-token");
+    expect(resolveSecretSentinel(streamKey)).toBe("copilot-runtime-token");
   });
 
   it("strips injected empty tools arrays from BTW payloads before sending", async () => {
-    mockDoneAnswer("Final answer.");
+    btw.mockDoneAnswer("Final answer.");
 
-    await runSideQuestion();
+    await btw.runSideQuestion();
 
-    const options = mockArg(streamSimpleMock, 0, 2);
+    const options = btw.mockArg(btw.streamSimpleMock, 0, 2);
     const onPayload = (options as { onPayload?: (payload: unknown) => void })?.onPayload;
     const payloadWithEmptyTools = { messages: [], tools: [] as unknown[] };
 
@@ -686,231 +1315,147 @@ describe("runBtwSideQuestion", () => {
     expect(result).toBeUndefined();
   });
 
-  it("allows Bedrock /btw runs to proceed without a static api key in aws-sdk mode", async () => {
-    resolveModelWithRegistryMock.mockReturnValue({
-      provider: "amazon-bedrock",
-      id: "us.anthropic.claude-sonnet-4-5-v1:0",
-      api: "anthropic-messages",
-    });
-    getApiKeyForModelMock.mockResolvedValue({
-      apiKey: undefined,
-      mode: "aws-sdk",
-      source: "aws-sdk default chain",
-    });
-    streamSimpleMock.mockReturnValue(makeAsyncEvents([createDoneEvent("Bedrock answer.")]));
-
-    const result = await runBtwSideQuestion({
-      cfg: {} as never,
-      agentDir: DEFAULT_AGENT_DIR,
-      provider: "amazon-bedrock",
-      model: "us.anthropic.claude-sonnet-4-5-v1:0",
-      question: DEFAULT_QUESTION,
-      sessionEntry: createSessionEntry(),
-      resolvedReasoningLevel: DEFAULT_REASONING_LEVEL,
-      opts: {},
-      isNewSession: false,
-    });
-
-    expect(result).toEqual({ text: "Bedrock answer." });
-    expect(requireApiKeyMock).not.toHaveBeenCalled();
-    const [, , options] = streamSimpleMock.mock.calls.at(-1) ?? [];
-    expect((options as { apiKey?: string } | undefined)?.apiKey).toBeUndefined();
-  });
-
-  it("forces provider reasoning off even when the session think level is adaptive", async () => {
-    streamSimpleMock.mockImplementation((_model, _input, options?: { reasoning?: unknown }) => {
-      return options?.reasoning === undefined
-        ? makeAsyncEvents([createDoneEvent("Final answer.")])
-        : makeAsyncEvents([createThinkingOnlyDoneEvent("thinking only")]);
-    });
-
-    const result = await runSideQuestion({ resolvedThinkLevel: "adaptive" });
-
-    expect(result).toEqual({ text: "Final answer." });
-    const options = mockArg(streamSimpleMock, 0, 2);
-    expect((options as { reasoning?: unknown } | undefined)?.reasoning).toBeUndefined();
-  });
-
-  it("fails when the current branch has no messages", async () => {
-    clearBuiltSessionMessages();
-    streamSimpleMock.mockReturnValue(makeAsyncEvents([]));
-
-    await expect(runSideQuestion()).rejects.toThrow("No active session context.");
-  });
-
-  it("uses active-run snapshot messages for BTW context while the main run is in flight", async () => {
-    clearBuiltSessionMessages();
-    getActiveEmbeddedRunSnapshotMock.mockReturnValue({
-      transcriptLeafId: "assistant-1",
-      messages: [
-        {
-          role: "user",
-          content: [
-            { type: "text", text: "write some things then wait 30 seconds and write more" },
-          ],
-          timestamp: 1,
-        },
-      ],
-    });
-    mockDoneAnswer(MATH_ANSWER);
-
-    const result = await runMathSideQuestion();
-
-    expect(result).toEqual({ text: MATH_ANSWER });
-    const context = streamContext();
-    expect(String(context.systemPrompt)).toContain("ephemeral /btw side question");
-    const messages = contextMessages(context);
-    expect(messages.some((message) => message.role === "user")).toBe(true);
-    const sideQuestionMessage = messages.find(
-      (message) =>
-        message.role === "user" &&
-        firstTextBlockIncludes(
-          message,
-          `<btw_side_question>\n${MATH_QUESTION}\n</btw_side_question>`,
-        ),
-    );
-    if (!sideQuestionMessage) {
-      throw new Error("Expected BTW side question message");
-    }
-  });
-
   it("uses the in-flight prompt as background only when there is no prior transcript context", async () => {
-    clearBuiltSessionMessages();
-    getActiveEmbeddedRunSnapshotMock.mockReturnValue({
+    btw.clearBuiltSessionMessages();
+    btw.getActiveEmbeddedRunSnapshotMock.mockReturnValue({
       transcriptLeafId: null,
       messages: [],
       inFlightPrompt: "build me a tic-tac-toe game in brainfuck",
     });
-    mockDoneAnswer("You're building a tic-tac-toe game in Brainfuck.");
+    btw.mockDoneAnswer("You're building a tic-tac-toe game in Brainfuck.");
 
-    const result = await runSideQuestion({ question: "what are we doing?" });
+    const result = await btw.runSideQuestion({ question: "what are we doing?" });
 
     expect(result).toEqual({ text: "You're building a tic-tac-toe game in Brainfuck." });
-    const [message] = contextMessages(streamContext());
-    expectRecordFields(message, { role: "user" });
-    expectTextBlockContains(
-      (message.content as Array<unknown>)[0],
+    const [message] = btw.contextMessages(btw.streamContext());
+    btw.expectRecordFields(message, { role: "user" });
+    btw.expectTextBlockContains(
+      expectDefined(
+        (expectDefined(message, "message test invariant").content as Array<unknown>)[0],
+        "(message.content as Array<unknown>)[0] test invariant",
+      ),
       "<in_flight_main_task>\nbuild me a tic-tac-toe game in brainfuck\n</in_flight_main_task>",
     );
   });
 
-  it("wraps the side question so the model does not treat it as a main-task continuation", async () => {
-    mockDoneAnswer("About 93 million miles.");
-
-    await runSideQuestion({ question: "what is the distance to the sun?" });
-
-    const context = streamContext();
-    expect(String(context.systemPrompt)).toContain(
-      "Do not continue, resume, or complete any unfinished task",
-    );
-    const sideQuestionMessage = contextMessages(context).find(
-      (message) =>
-        message.role === "user" &&
-        firstTextBlockIncludes(
-          message,
-          "Ignore any unfinished task in the conversation while answering it.",
-        ),
-    );
-    if (!sideQuestionMessage) {
-      throw new Error("Expected isolated side question message");
-    }
-  });
-
   it("branches away from an unresolved trailing user turn before building BTW context", async () => {
-    const assistantEntry = createTranscriptEntry({
+    const assistantEntry = btw.createTranscriptEntry({
       id: "assistant-1",
-      message: createAssistantTranscriptMessage([{ type: "text", text: "seed answer" }]),
+      message: btw.createAssistantTranscriptMessage([{ type: "text", text: "seed answer" }]),
     });
-    const trailingUserEntry = createTranscriptEntry({
+    const trailingUserEntry = btw.createTranscriptEntry({
       id: "user-2",
       parentId: "assistant-1",
-      message: createUserTranscriptMessage([{ type: "text", text: "unfinished task" }]),
+      message: btw.createUserTranscriptMessage([{ type: "text", text: "unfinished task" }]),
     });
-    mockTranscriptEntries([assistantEntry, trailingUserEntry]);
-    mockDoneAnswer(MATH_ANSWER);
+    btw.mockTranscriptEntries([assistantEntry, trailingUserEntry]);
+    btw.mockDoneAnswer(btw.MATH_ANSWER);
 
-    const result = await runMathSideQuestion();
+    const result = await btw.runMathSideQuestion();
 
-    expect(buildSessionContextMock).toHaveBeenCalledTimes(1);
-    expect(buildSessionContextMock).toHaveBeenCalledWith([assistantEntry]);
-    expect(result).toEqual({ text: MATH_ANSWER });
+    expect(btw.buildSessionContextMock).toHaveBeenCalledTimes(1);
+    expect(btw.buildSessionContextMock).toHaveBeenCalledWith([assistantEntry]);
+    expect(result).toEqual({ text: btw.MATH_ANSWER });
   });
 
-  it("branches to the active run snapshot leaf when the session is busy", async () => {
-    const userEntry = createTranscriptEntry({
-      id: "user-seed",
-      message: createUserTranscriptMessage(),
-    });
-    const assistantEntry = createTranscriptEntry({
-      id: "assistant-seed",
-      parentId: "user-seed",
-      message: createAssistantTranscriptMessage([{ type: "text", text: "seed answer" }]),
-    });
-    const newerEntry = createTranscriptEntry({
-      id: "newer-user",
-      parentId: "assistant-seed",
-      message: createUserTranscriptMessage([{ type: "text", text: "newer unfinished task" }]),
-    });
-    mockTranscriptEntries([userEntry, assistantEntry, newerEntry]);
-    getActiveEmbeddedRunSnapshotMock.mockReturnValue({
-      transcriptLeafId: "assistant-seed",
-    });
-    mockDoneAnswer(MATH_ANSWER);
+  it("rejects a supplied session key that disagrees with an incomplete SQLite marker target", async () => {
+    const markerStorePath = "/tmp/marker-sessions.sqlite";
+    btw.listSessionEntriesCoreMock.mockReturnValue([
+      {
+        sessionKey: "agent:main:matching",
+        entry: btw.createSessionEntry(),
+      },
+    ]);
+    btw.loadSessionEntryMock.mockReturnValue(
+      btw.createSessionEntry({ sessionId: "different-session" }),
+    );
 
-    const result = await runMathSideQuestion();
+    await expect(
+      btw.runMathSideQuestion({
+        sessionEntry: btw.createSessionEntry({
+          sessionFile: `sqlite:main:session-1:${markerStorePath}`,
+        }),
+        storePath: undefined,
+      }),
+    ).rejects.toThrow("No active session context.");
 
-    expect(buildSessionContextMock).toHaveBeenCalledTimes(1);
-    expect(buildSessionContextMock).toHaveBeenCalledWith([userEntry, assistantEntry]);
-    expect(result).toEqual({ text: MATH_ANSWER });
+    expect(btw.listSessionEntriesCoreMock).toHaveBeenCalledWith({
+      agentId: "main",
+      storePath: markerStorePath,
+    });
+    expect(btw.loadSessionEntryMock).toHaveBeenCalledWith({
+      agentId: "main",
+      sessionKey: btw.DEFAULT_SESSION_KEY,
+      storePath: markerStorePath,
+    });
+    expect(btw.loadTranscriptEventsMock).not.toHaveBeenCalled();
   });
 
   it("falls back when the active run snapshot leaf no longer exists", async () => {
-    const userEntry = createTranscriptEntry({
-      id: "user-seed",
-      message: createUserTranscriptMessage(),
-    });
-    const assistantEntry = createTranscriptEntry({
-      id: "assistant-seed",
-      parentId: "user-seed",
-      message: createAssistantTranscriptMessage([{ type: "text", text: "seed answer" }]),
-    });
-    mockTranscriptEntries([userEntry, assistantEntry]);
-    getActiveEmbeddedRunSnapshotMock.mockReturnValue({
+    const { userEntry, assistantEntry } = createSeedTranscript();
+    btw.mockTranscriptEntries([userEntry, assistantEntry]);
+    btw.getActiveEmbeddedRunSnapshotMock.mockReturnValue({
       transcriptLeafId: "assistant-gone",
     });
-    mockDoneAnswer(MATH_ANSWER);
+    btw.mockDoneAnswer(btw.MATH_ANSWER);
 
-    const result = await runMathSideQuestion();
+    const result = await btw.runMathSideQuestion();
 
-    expect(buildSessionContextMock).toHaveBeenCalledTimes(1);
-    expect(buildSessionContextMock).toHaveBeenCalledWith([userEntry, assistantEntry]);
-    expect(result).toEqual({ text: MATH_ANSWER });
-    expect(diagDebugMock).toHaveBeenCalledWith(
+    expect(btw.buildSessionContextMock).toHaveBeenCalledTimes(1);
+    expect(btw.buildSessionContextMock).toHaveBeenCalledWith([userEntry, assistantEntry]);
+    expect(result).toEqual({ text: btw.MATH_ANSWER });
+    expect(btw.diagDebugMock).toHaveBeenCalledWith(
       "btw snapshot leaf unavailable: sessionId=session-1 leaf=assistant-gone",
     );
   });
 
-  it("returns the BTW answer without appending transcript custom entries", async () => {
-    mockDoneAnswer(MATH_ANSWER);
+  it("keeps visible history after continuing from a disjoint opaque append cursor", async () => {
+    const { userEntry, assistantEntry } = createSeedTranscript();
+    const sideEntry = btw.createTranscriptEntry({
+      id: "side-delivery",
+      parentId: "assistant-seed",
+      message: btw.createAssistantTranscriptMessage([{ type: "text", text: "side delivery" }]),
+    });
+    const metadataEntry = {
+      type: "metadata",
+      id: "plugin-metadata",
+      parentId: "side-delivery",
+    };
+    const leafEntry = {
+      type: "leaf",
+      id: "active-leaf",
+      parentId: "side-delivery",
+      targetId: "assistant-seed",
+      appendParentId: "plugin-metadata",
+    };
+    const continuationEntry = btw.createTranscriptEntry({
+      id: "assistant-continuation",
+      parentId: "plugin-metadata",
+      message: btw.createAssistantTranscriptMessage([{ type: "text", text: "continued answer" }]),
+    });
+    btw.mockTranscriptEntries([
+      userEntry,
+      assistantEntry,
+      sideEntry,
+      metadataEntry,
+      leafEntry,
+      continuationEntry,
+    ]);
+    btw.mockDoneAnswer(btw.MATH_ANSWER);
 
-    const result = await runMathSideQuestion();
+    const result = await btw.runMathSideQuestion();
 
-    expect(result).toEqual({ text: MATH_ANSWER });
-    expect(buildSessionContextMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not log transcript persistence warnings because BTW no longer writes to disk", async () => {
-    mockDoneAnswer(MATH_ANSWER);
-
-    const result = await runMathSideQuestion();
-
-    expect(result).toEqual({ text: MATH_ANSWER });
-    expect(diagDebugMock).not.toHaveBeenCalled();
+    expect(btw.buildSessionContextMock).toHaveBeenCalledWith([
+      userEntry,
+      assistantEntry,
+      { ...continuationEntry, parentId: "assistant-seed" },
+    ]);
+    expect(result).toEqual({ text: btw.MATH_ANSWER });
   });
 
   it("excludes tool results from BTW context to avoid replaying raw tool output", async () => {
-    mockActiveTranscript([
-      createUserTranscriptMessage(),
+    btw.mockActiveTranscript([
+      btw.createUserTranscriptMessage(),
       {
         role: "toolResult",
         content: [{ type: "text", text: "sensitive tool output" }],
@@ -923,24 +1468,25 @@ describe("runBtwSideQuestion", () => {
         timestamp: 3,
       },
     ]);
-    mockDoneAnswer(MATH_ANSWER);
+    btw.mockDoneAnswer(btw.MATH_ANSWER);
 
-    await runMathSideQuestion();
+    await btw.runMathSideQuestion();
 
-    const messages = contextMessages(streamContext());
+    const messages = btw.contextMessages(btw.streamContext());
     expect(messages).toHaveLength(3);
-    expectRecordFields(messages[0], { role: "user" });
-    expectRecordFields(messages[1], { role: "assistant" });
-    expectRecordFields(messages[2], { role: "user" });
+    btw.expectRecordFields(messages[0], { role: "user" });
+    btw.expectRecordFields(messages[1], { role: "assistant" });
+    btw.expectRecordFields(messages[2], { role: "user" });
     expect(messages.some((message) => message.role === "toolResult")).toBe(false);
   });
 
   it("strips assistant tool calls from fallback BTW context so stale calls are not replayed", async () => {
-    mockActiveTranscript([
-      createUserTranscriptMessage(),
-      createAssistantTranscriptMessage(
+    btw.mockActiveTranscript([
+      btw.createUserTranscriptMessage(),
+      btw.createAssistantTranscriptMessage(
         [
           { type: "text", text: "Let me check." },
+          { type: "thinking", thinking: "Hidden chain of thought" },
           { type: "toolCall", id: "call_1", name: "read", arguments: { path: "README.md" } },
           { type: "toolUse", id: "call_legacy", name: "read", input: { path: "README.md" } },
           { type: "tool_call", id: "call_snake", name: "read", arguments: { path: "README.md" } },
@@ -948,42 +1494,17 @@ describe("runBtwSideQuestion", () => {
         { stopReason: "toolUse" },
       ),
     ]);
-    mockDoneAnswer(MATH_ANSWER);
+    btw.mockDoneAnswer(btw.MATH_ANSWER);
 
-    await runMathSideQuestion();
+    await btw.runMathSideQuestion();
 
-    const context = streamContext();
-    expectSanitizedAssistantContext(context, "Let me check.");
-    const assistantMessages = contextMessages(context).filter(
-      (message) => message.role === "assistant",
-    );
-    const assistantContentTypes = assistantMessages.flatMap((message) =>
-      Array.isArray(message.content)
-        ? message.content.map((block) => (block as { type?: unknown }).type)
-        : [],
-    );
-    expect(assistantContentTypes).not.toContain("toolCall");
-    expect(assistantContentTypes).not.toContain("toolUse");
-    expect(assistantContentTypes).not.toContain("tool_call");
-  });
-
-  it("drops assistant messages that contain only tool calls", async () => {
-    mockActiveTranscript([
-      createUserTranscriptMessage(),
-      createAssistantTranscriptMessage(
-        [{ type: "toolCall", id: "call_1", name: "read", arguments: {} }],
-        { stopReason: "toolUse", output: 0 },
-      ),
-    ]);
-
-    const context = await runMathSideQuestionAndCaptureContext();
-
-    expectNoAssistantMessages(context);
+    const context = btw.streamContext();
+    btw.expectSanitizedAssistantContext(context, "Let me check.");
   });
 
   it("strips embedded user tool results from BTW context", async () => {
-    mockActiveTranscript([
-      createUserTranscriptMessage([
+    btw.mockActiveTranscript([
+      btw.createUserTranscriptMessage([
         { type: "text", text: "seed" },
         {
           type: "toolResult",
@@ -998,72 +1519,34 @@ describe("runBtwSideQuestion", () => {
       ]),
     ]);
 
-    const context = await runMathSideQuestionAndCaptureContext();
-    expectSeedOnlyUserContext(context);
-  });
-
-  it("drops assistant thinking blocks from BTW context", async () => {
-    mockActiveTranscript([
-      createUserTranscriptMessage(),
-      createAssistantTranscriptMessage(
-        [
-          { type: "text", text: "Visible answer" },
-          { type: "thinking", thinking: "Hidden chain of thought" },
-        ],
-        { output: 1 },
-      ),
-    ]);
-
-    const context = await runMathSideQuestionAndCaptureContext();
-
-    expectSanitizedAssistantContext(context, "Visible answer");
-    const assistantContentTypes = contextMessages(context)
-      .filter((message) => message.role === "assistant")
-      .flatMap((message) =>
-        Array.isArray(message.content)
-          ? message.content.map((block) => (block as { type?: unknown }).type)
-          : [],
-      );
-    expect(assistantContentTypes).not.toContain("thinking");
-  });
-
-  it("drops thinking-only assistant messages from BTW context", async () => {
-    mockActiveTranscript([
-      createUserTranscriptMessage(),
-      createAssistantTranscriptMessage(
-        [{ type: "thinking", thinking: "Hidden chain of thought" }],
-        { output: 1 },
-      ),
-    ]);
-
-    const context = await runMathSideQuestionAndCaptureContext();
-
-    expectNoAssistantMessages(context);
+    const context = await btw.runMathSideQuestionAndCaptureContext();
+    btw.expectSeedOnlyUserContext(context);
   });
 
   it("drops malformed user image blocks from BTW context", async () => {
-    mockActiveTranscript([
-      createUserTranscriptMessage([
+    btw.mockActiveTranscript([
+      btw.createUserTranscriptMessage([
         { type: "text", text: "seed" },
         { type: "image", mimeType: "image/png" },
       ]),
     ]);
 
-    const context = await runMathSideQuestionAndCaptureContext();
-    expectSeedOnlyUserContext(context);
+    const context = await btw.runMathSideQuestionAndCaptureContext();
+    btw.expectSeedOnlyUserContext(context);
   });
 
   it("normalizes malformed assistant content before stripping tool blocks", async () => {
-    mockActiveTranscript([
-      createUserTranscriptMessage(),
-      createAssistantTranscriptMessage(
+    btw.mockActiveTranscript([
+      btw.createUserTranscriptMessage(),
+      btw.createAssistantTranscriptMessage(
         { type: "toolCall", id: "call_1", name: "read", arguments: {} },
         { stopReason: "toolUse", output: 0 },
       ),
     ]);
 
-    const context = await runMathSideQuestionAndCaptureContext();
+    const context = await btw.runMathSideQuestionAndCaptureContext();
 
-    expectNoAssistantMessages(context);
+    btw.expectNoAssistantMessages(context);
   });
 });
+/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

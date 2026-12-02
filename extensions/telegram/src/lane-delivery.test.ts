@@ -1,724 +1,232 @@
-import type { ReplyPayload } from "openclaw/plugin-sdk/reply-runtime";
 import { describe, expect, it, vi } from "vitest";
+import { createTelegramDraftStream } from "./draft-stream.js";
 import { createTestDraftStream } from "./draft-stream.test-helpers.js";
+import { renderTelegramHtmlText, telegramHtmlToPlainTextFallback } from "./format.js";
+import type { LaneDeliveryResult } from "./lane-delivery-text-deliverer.js";
 import {
-  createLaneTextDeliverer,
-  type DraftLaneState,
-  type LaneDeliveryResult,
-  type LaneName,
-} from "./lane-delivery.js";
+  createHarness,
+  deliver,
+  deliverProjectedFinalAnswer,
+  expectPreviewFinalized,
+  expectRecordedPreview,
+  expectSentPayload,
+} from "./lane-delivery.test-support.js";
 
 const HELLO_FINAL = "Hello final";
-
-function createHarness(params?: {
-  answerMessageId?: number;
-  answerStream?: DraftLaneState["stream"] | null;
-  draftMaxChars?: number;
-  splitFinalTextForStream?: (text: string) => readonly string[];
-  resolveFinalTextCandidate?: (params: {
-    finalText: string;
-    laneName: LaneName;
-  }) => string | undefined;
-}) {
-  const answer =
-    params?.answerStream === null
-      ? undefined
-      : (params?.answerStream ?? createTestDraftStream({ messageId: params?.answerMessageId }));
-  const reasoning = createTestDraftStream();
-  const lanes: Record<LaneName, DraftLaneState> = {
-    answer: {
-      stream: answer,
-      lastPartialText: "",
-      hasStreamedMessage: false,
-      finalized: false,
-    },
-    reasoning: {
-      stream: reasoning,
-      lastPartialText: "",
-      hasStreamedMessage: false,
-      finalized: false,
-    },
-  };
-  const sendPayload = vi.fn().mockResolvedValue(true);
-  const flushDraftLane = vi.fn().mockImplementation(async (lane: DraftLaneState) => {
-    await lane.stream?.flush();
-  });
-  const stopDraftLane = vi.fn().mockImplementation(async (lane: DraftLaneState) => {
-    await lane.stream?.stop();
-  });
-  const clearDraftLane = vi.fn().mockImplementation(async (lane: DraftLaneState) => {
-    await lane.stream?.clear();
-  });
-  const editStreamMessage = vi.fn().mockResolvedValue(undefined);
-  const log = vi.fn();
-  const markDelivered = vi.fn();
-
-  const deliverLaneText = createLaneTextDeliverer({
-    lanes,
-    draftMaxChars: params?.draftMaxChars ?? 4_096,
-    applyTextToPayload: (payload: ReplyPayload, text: string) => ({ ...payload, text }),
-    splitFinalTextForStream: params?.splitFinalTextForStream,
-    sendPayload,
-    flushDraftLane,
-    stopDraftLane,
-    clearDraftLane,
-    editStreamMessage,
-    resolveFinalTextCandidate: params?.resolveFinalTextCandidate,
-    log,
-    markDelivered,
-  });
-
-  return {
-    deliverLaneText,
-    lanes,
-    answer,
-    reasoning,
-    sendPayload,
-    flushDraftLane,
-    stopDraftLane,
-    clearDraftLane,
-    editStreamMessage,
-    log,
-    markDelivered,
-  };
+const buttons = [[{ text: "OK", callback_data: "ok" }]];
+const photoPayload = {
+  text: "photo",
+  mediaUrl: "https://example.com/a.png",
+  channelData: { telegram: { buttons, effect: "spark" }, other: true },
+};
+type Harness = ReturnType<typeof createHarness>;
+function streamedHarness(answerStream?: Harness["answer"]) {
+  const harness = createHarness({ answerMessageId: 999, answerStream });
+  harness.lanes.answer.hasStreamedMessage = true;
+  return harness;
 }
-
-async function deliverFinalAnswer(harness: ReturnType<typeof createHarness>, text: string) {
-  return harness.deliverLaneText({
-    laneName: "answer",
-    text,
-    payload: { text },
-    infoKind: "final",
-  });
+function expectFinal(harness: Harness, result: LaneDeliveryResult, content: string) {
+  expect(expectPreviewFinalized(result)).toMatchObject({ messageId: 999, content });
+  expect(harness.sendPayload).not.toHaveBeenCalled();
 }
-
-function expectPreviewFinalized(
-  result: LaneDeliveryResult,
-): Extract<LaneDeliveryResult, { kind: "preview-finalized" }>["delivery"] {
-  expect(result.kind).toBe("preview-finalized");
-  if (result.kind !== "preview-finalized") {
-    throw new Error(`expected preview-finalized, got ${result.kind}`);
-  }
-  return result.delivery;
-}
-
 describe("createLaneTextDeliverer", () => {
-  it("finalizes text-only replies in the active stream message", async () => {
+  it("replaces a raw trailing-token preview with the prepared final answer", async () => {
+    const harness = streamedHarness();
+    harness.answer?.update("answer\n\nNO_REPLY");
+    expectFinal(harness, await deliver(harness, "answer"), "answer");
+    expect(harness.answer?.lastDeliveredText()).toBe("answer");
+  });
+
+  it("preserves a finalized preview receipt when the final history write fails", async () => {
     const harness = createHarness({ answerMessageId: 999 });
+    const historyFailure = new Error("retained Telegram history write failed");
+    harness.recordPromptContextPreview.mockRejectedValueOnce(historyFailure);
 
-    const result = await deliverFinalAnswer(harness, HELLO_FINAL);
-
-    const delivery = expectPreviewFinalized(result);
-    expect(delivery.content).toBe(HELLO_FINAL);
-    expect(delivery.messageId).toBe(999);
-    expect(delivery.receipt?.primaryPlatformMessageId).toBe("999");
-    expect(harness.answer?.update).toHaveBeenCalledWith(HELLO_FINAL);
-    expect(harness.stopDraftLane).toHaveBeenCalledTimes(1);
-    expect(harness.sendPayload).not.toHaveBeenCalled();
-    expect(harness.markDelivered).toHaveBeenCalledTimes(1);
-    expect(harness.lanes.answer.finalized).toBe(true);
-  });
-
-  it("streams block and final text through the same lane", async () => {
-    const harness = createHarness({ answerMessageId: 999 });
-
-    const blockResult = await harness.deliverLaneText({
-      laneName: "answer",
-      text: "working",
-      payload: { text: "working" },
-      infoKind: "block",
-    });
-    const finalResult = await deliverFinalAnswer(harness, "done");
-
-    expect(blockResult.kind).toBe("preview-updated");
-    const delivery = expectPreviewFinalized(finalResult);
-    expect(delivery.content).toBe("done");
-    expect(delivery.messageId).toBe(999);
-    expect(harness.answer?.update).toHaveBeenNthCalledWith(1, "working");
-    expect(harness.answer?.update).toHaveBeenNthCalledWith(2, "done");
-    expect(harness.flushDraftLane).toHaveBeenCalledTimes(1);
-    expect(harness.stopDraftLane).toHaveBeenCalledTimes(1);
-    expect(harness.sendPayload).not.toHaveBeenCalled();
-  });
-
-  it("uses normal final delivery when the stream edit leaves stale text", async () => {
-    const answer = createTestDraftStream({ messageId: 999 });
-    answer.lastDeliveredText.mockReturnValue("working");
-    const harness = createHarness({ answerStream: answer });
-
-    const result = await deliverFinalAnswer(harness, "done");
-
-    expect(result.kind).toBe("sent");
-    expect(answer.update).toHaveBeenCalledWith("done");
-    expect(harness.clearDraftLane).toHaveBeenCalledTimes(1);
-    expect(harness.sendPayload).toHaveBeenCalledWith({ text: "done" }, { durable: true });
-    expect(harness.markDelivered).not.toHaveBeenCalled();
-    expect(harness.lanes.answer.finalized).toBe(true);
-  });
-
-  it("keeps a longer partial preview when the final payload is an ellipsis-truncated snapshot", async () => {
-    const fullAnswer =
-      "Ja. Hier nochmal sauber Schritt fuer Schritt. Einen API Key kopiert man aus der Google Cloud Console. Danach pruefst du die Projekt- und API-Einstellungen.";
-    const truncatedFinal =
-      "Ja. Hier nochmal sauber Schritt fuer Schritt. Einen API Key kopiert man...";
-    const answer = createTestDraftStream({ messageId: 999 });
-    answer.lastDeliveredText.mockReturnValue(fullAnswer);
-    const harness = createHarness({
-      answerStream: answer,
-      resolveFinalTextCandidate: () => fullAnswer,
-    });
-
-    const result = await deliverFinalAnswer(harness, truncatedFinal);
-
-    const delivery = expectPreviewFinalized(result);
-    expect(delivery.content).toBe(fullAnswer);
-    expect(delivery.messageId).toBe(999);
-    expect(answer.update).not.toHaveBeenCalledWith(truncatedFinal);
-    expect(harness.stopDraftLane).toHaveBeenCalledTimes(1);
-    expect(harness.sendPayload).not.toHaveBeenCalled();
-    expect(harness.markDelivered).toHaveBeenCalledTimes(1);
-    expect(harness.lanes.answer.finalized).toBe(true);
-  });
-
-  it("keeps a longer delivered stream preview when transcript lookup misses", async () => {
-    const fullAnswer =
-      "Ja. Hier nochmal sauber Schritt fuer Schritt. Einen API Key kopiert man aus der Google Cloud Console. Danach pruefst du die Projekt- und API-Einstellungen.";
-    const truncatedFinal =
-      "Ja. Hier nochmal sauber Schritt fuer Schritt. Einen API Key kopiert man...";
-    const answer = createTestDraftStream({ messageId: 999 });
-    answer.lastDeliveredText.mockReturnValue(fullAnswer);
-    const harness = createHarness({ answerStream: answer });
-    harness.lanes.answer.lastPartialText = fullAnswer;
-    harness.lanes.answer.hasStreamedMessage = true;
-
-    const result = await deliverFinalAnswer(harness, truncatedFinal);
-
-    const delivery = expectPreviewFinalized(result);
-    expect(delivery.content).toBe(fullAnswer);
-    expect(answer.update).not.toHaveBeenCalledWith(truncatedFinal);
-    expect(harness.sendPayload).not.toHaveBeenCalled();
-    expect(harness.markDelivered).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps a longer pending partial preview before it is delivered", async () => {
-    const fullAnswer =
-      "Ja. Hier nochmal sauber Schritt fuer Schritt. Einen API Key kopiert man aus der Google Cloud Console. Danach pruefst du die Projekt- und API-Einstellungen.";
-    const truncatedFinal =
-      "Ja. Hier nochmal sauber Schritt fuer Schritt. Einen API Key kopiert man...";
-    let deliveredText = "";
-    const answer = createTestDraftStream({
-      messageId: 999,
-      onStop: () => {
-        deliveredText = fullAnswer;
-      },
-    });
-    answer.lastDeliveredText.mockImplementation(() => deliveredText);
-    const harness = createHarness({
-      answerStream: answer,
-      resolveFinalTextCandidate: () => fullAnswer,
-    });
-
-    answer.update(fullAnswer);
-    harness.lanes.answer.lastPartialText = fullAnswer;
-    harness.lanes.answer.hasStreamedMessage = true;
-    const result = await deliverFinalAnswer(harness, truncatedFinal);
-
-    const delivery = expectPreviewFinalized(result);
-    expect(delivery.content).toBe(fullAnswer);
-    expect(answer.update).not.toHaveBeenCalledWith(truncatedFinal);
-    expect(harness.stopDraftLane).toHaveBeenCalledTimes(1);
-    expect(harness.markDelivered).toHaveBeenCalledTimes(1);
-  });
-
-  it("materializes a pending retained preview before reading the message id", async () => {
-    const fullAnswer =
-      "Ja. Hier nochmal sauber Schritt fuer Schritt. Einen API Key kopiert man aus der Google Cloud Console. Danach pruefst du die Projekt- und API-Einstellungen.";
-    const truncatedFinal =
-      "Ja. Hier nochmal sauber Schritt fuer Schritt. Einen API Key kopiert man...";
-    let answer: ReturnType<typeof createTestDraftStream>;
-    let deliveredText = "";
-    answer = createTestDraftStream({
-      onStop: () => {
-        answer.setMessageId(999);
-        deliveredText = fullAnswer;
-      },
-    });
-    answer.lastDeliveredText.mockImplementation(() => deliveredText);
-    const harness = createHarness({
-      answerStream: answer,
-      resolveFinalTextCandidate: () => fullAnswer,
-    });
-
-    answer.update(fullAnswer);
-    harness.lanes.answer.lastPartialText = fullAnswer;
-    harness.lanes.answer.hasStreamedMessage = true;
-    const result = await deliverFinalAnswer(harness, truncatedFinal);
-
-    const delivery = expectPreviewFinalized(result);
-    expect(delivery.content).toBe(fullAnswer);
-    expect(delivery.messageId).toBe(999);
-    expect(answer.update).not.toHaveBeenCalledWith(truncatedFinal);
-    expect(harness.sendPayload).not.toHaveBeenCalled();
-    expect(harness.markDelivered).toHaveBeenCalledTimes(1);
-  });
-
-  it("falls back when the retained pending preview does not land", async () => {
-    const fullAnswer =
-      "Ja. Hier nochmal sauber Schritt fuer Schritt. Einen API Key kopiert man aus der Google Cloud Console.";
-    const truncatedFinal = "Ja. Hier nochmal sauber Schritt fuer Schritt...";
-    const answer = createTestDraftStream({ messageId: 999 });
-    answer.lastDeliveredText.mockReturnValue("older preview");
-    const harness = createHarness({
-      answerStream: answer,
-      resolveFinalTextCandidate: () => fullAnswer,
-    });
-    harness.lanes.answer.lastPartialText = fullAnswer;
-    harness.lanes.answer.hasStreamedMessage = true;
-
-    const result = await deliverFinalAnswer(harness, truncatedFinal);
-
-    expect(result.kind).toBe("sent");
-    expect(harness.clearDraftLane).toHaveBeenCalledTimes(1);
-    expect(harness.sendPayload).toHaveBeenCalledWith({ text: truncatedFinal }, { durable: true });
-  });
-
-  it("uses the canonical final when the shorter final has no truncation marker", async () => {
-    const answer = createTestDraftStream({ messageId: 999 });
-    answer.lastDeliveredText.mockReturnValue("Hello world");
-    const harness = createHarness({ answerStream: answer });
-
-    const result = await deliverFinalAnswer(harness, "Hello");
-
-    expect(result.kind).toBe("sent");
-    expect(answer.update).toHaveBeenCalledWith("Hello");
-    expect(harness.sendPayload).toHaveBeenCalledWith({ text: "Hello" }, { durable: true });
-  });
-
-  it("uses the canonical final when the shorter final intentionally ends with ellipsis", async () => {
-    const answer = createTestDraftStream({ messageId: 999 });
-    answer.lastDeliveredText.mockReturnValue("Let's leave it... and continue");
-    const harness = createHarness({ answerStream: answer });
-
-    const result = await deliverFinalAnswer(harness, "Let's leave it...");
-
-    expect(result.kind).toBe("sent");
-    expect(answer.update).toHaveBeenCalledWith("Let's leave it...");
-    expect(harness.sendPayload).toHaveBeenCalledWith(
-      { text: "Let's leave it..." },
-      { durable: true },
-    );
-  });
-
-  it("uses the canonical final when an intentional ellipsis replaces a longer draft", async () => {
-    const answer = createTestDraftStream({ messageId: 999 });
-    answer.lastDeliveredText.mockReturnValue("I don't know the answer");
-    const harness = createHarness({ answerStream: answer });
-
-    const result = await deliverFinalAnswer(harness, "I don't know...");
-
-    expect(result.kind).toBe("sent");
-    expect(answer.update).toHaveBeenCalledWith("I don't know...");
-    expect(harness.sendPayload).toHaveBeenCalledWith(
-      { text: "I don't know..." },
-      { durable: true },
-    );
-  });
-
-  it("uses the canonical split final when only the first chunk ends with ellipsis", async () => {
-    const buttons = [[{ text: "OK", callback_data: "ok" }]];
-    const answer = createTestDraftStream({ messageId: 999 });
-    const harness = createHarness({
-      answerStream: answer,
-      draftMaxChars: 10,
-      splitFinalTextForStream: () => ["Hello...", " world"],
-    });
-    harness.lanes.answer.lastPartialText = "Hello retained preview";
-
-    const result = await harness.deliverLaneText({
-      laneName: "answer",
-      text: "Hello... world",
-      payload: { text: "Hello... world" },
-      infoKind: "final",
-      buttons,
-    });
-
-    const delivery = expectPreviewFinalized(result);
-    expect(delivery.content).toBe("Hello... world");
-    expect(answer.update).toHaveBeenCalledWith("Hello...");
-    expect(harness.editStreamMessage).toHaveBeenCalledWith({
-      laneName: "answer",
-      messageId: 999,
-      text: "Hello...",
-      buttons,
-    });
-    expect(harness.sendPayload).toHaveBeenCalledWith({ text: " world" });
-    expect(harness.markDelivered).toHaveBeenCalledTimes(1);
-  });
-
-  it("uses normal final delivery when retained preview is too long for button edit", async () => {
-    const buttons = [[{ text: "OK", callback_data: "ok" }]];
-    const answer = createTestDraftStream({ messageId: 999 });
-    answer.lastDeliveredText.mockReturnValue("Hello retained preview");
-    const harness = createHarness({
-      answerStream: answer,
-      draftMaxChars: 10,
-      resolveFinalTextCandidate: () => "Hello retained preview",
-    });
-
-    const result = await harness.deliverLaneText({
-      laneName: "answer",
-      text: "Hello...",
-      payload: { text: "Hello..." },
-      infoKind: "final",
-      buttons,
-    });
-
-    expect(result.kind).toBe("sent");
-    expect(answer.update).toHaveBeenCalledWith("Hello...");
-    expect(harness.editStreamMessage).not.toHaveBeenCalled();
-    expect(harness.sendPayload).toHaveBeenCalledWith({ text: "Hello..." }, { durable: true });
-  });
-
-  it("falls back to normal delivery when no stream exists", async () => {
-    const harness = createHarness({ answerStream: null });
-
-    const result = await deliverFinalAnswer(harness, HELLO_FINAL);
-
-    expect(result.kind).toBe("sent");
-    expect(harness.sendPayload).toHaveBeenCalledWith({ text: HELLO_FINAL }, { durable: true });
-    expect(harness.clearDraftLane).not.toHaveBeenCalled();
-    expect(harness.lanes.answer.finalized).toBe(true);
-  });
-
-  it("keeps streamed final text in place when late media arrives", async () => {
-    const harness = createHarness({ answerMessageId: 999 });
-    harness.lanes.answer.hasStreamedMessage = true;
-
-    const result = await harness.deliverLaneText({
-      laneName: "answer",
-      text: "photo",
-      payload: { text: "photo", mediaUrl: "https://example.com/a.png" },
-      infoKind: "final",
-    });
-
-    const delivery = expectPreviewFinalized(result);
-    expect(delivery.content).toBe("photo");
-    expect(delivery.messageId).toBe(999);
-    expect(harness.clearDraftLane).not.toHaveBeenCalled();
-    expect(harness.answer?.clear).not.toHaveBeenCalled();
-    expect(harness.answer?.update).toHaveBeenCalledWith("photo");
-    expect(harness.stopDraftLane).toHaveBeenCalledTimes(1);
-    expect(harness.sendPayload).toHaveBeenCalledWith(
-      {
-        mediaUrl: "https://example.com/a.png",
-      },
-      { durable: true },
-    );
-  });
-
-  it("uses normal media final delivery when no preview has streamed", async () => {
-    const harness = createHarness({ answerMessageId: 999 });
-
-    const result = await harness.deliverLaneText({
-      laneName: "answer",
-      text: "photo",
-      payload: { text: "photo", mediaUrl: "https://example.com/a.png" },
-      infoKind: "final",
-    });
-
-    expect(result.kind).toBe("sent");
-    expect(harness.clearDraftLane).toHaveBeenCalledTimes(1);
-    expect(harness.sendPayload).toHaveBeenCalledWith(
-      {
-        text: "photo",
-        mediaUrl: "https://example.com/a.png",
-      },
-      { durable: true },
-    );
-  });
-
-  it("uses normal media final delivery when no stream exists", async () => {
-    const harness = createHarness({ answerStream: null });
-
-    const result = await harness.deliverLaneText({
-      laneName: "answer",
-      text: "photo",
-      payload: { text: "photo", mediaUrl: "https://example.com/a.png" },
-      infoKind: "final",
-    });
-
-    expect(result.kind).toBe("sent");
-    expect(harness.clearDraftLane).not.toHaveBeenCalled();
-    expect(harness.sendPayload).toHaveBeenCalledWith(
-      {
-        text: "photo",
-        mediaUrl: "https://example.com/a.png",
-      },
-      { durable: true },
-    );
-  });
-
-  it("strips rich fallback content from late media follow-up", async () => {
-    const harness = createHarness({ answerMessageId: 999 });
-    harness.lanes.answer.hasStreamedMessage = true;
-
-    const result = await harness.deliverLaneText({
-      laneName: "answer",
-      text: "photo",
-      payload: {
-        text: "photo",
-        mediaUrl: "https://example.com/a.png",
-        presentation: {
-          title: "Photo",
-          blocks: [{ type: "text", text: "Visible fallback" }],
+    expect(await deliverProjectedFinalAnswer(harness, HELLO_FINAL)).toMatchObject({
+      kind: "preview-finalized-partial",
+      delivery: {
+        content: HELLO_FINAL,
+        messageId: 999,
+        receipt: {
+          primaryPlatformMessageId: "999",
+          platformMessageIds: ["999"],
         },
-        interactive: {
-          blocks: [{ type: "buttons", buttons: [{ label: "OK", value: "ok" }] }],
-        },
-        btw: { question: "side question" },
       },
-      infoKind: "final",
+      error: historyFailure,
+    });
+    expect(harness.sendPayload).not.toHaveBeenCalled();
+  });
+
+  it("claims an equal visible preview and survives a cleanup-only crash", async () => {
+    const events: string[] = [];
+    const answer = createTestDraftStream({ messageId: 999 });
+    answer.update(HELLO_FINAL);
+    answer.update.mockClear();
+    const harness = createHarness({ answerStream: answer });
+    answer.stop.mockImplementationOnce(async () => {
+      events.push("finalize");
+      throw new Error("injected finalization crash");
+    });
+    const onPlatformSendDispatch = vi.fn(async () => {
+      events.push("custody");
     });
 
-    expectPreviewFinalized(result);
-    expect(harness.sendPayload).toHaveBeenCalledWith(
-      {
-        mediaUrl: "https://example.com/a.png",
-      },
-      { durable: true },
-    );
+    const result = await deliver(harness, HELLO_FINAL, { onPlatformSendDispatch });
+    expect(events).toEqual(["custody", "finalize"]);
+    expect(answer.update).not.toHaveBeenCalled();
+    expectFinal(harness, result, HELLO_FINAL);
+  });
+
+  it("keeps throwing late media failures without a concrete preview receipt", async () => {
+    const answer = createTestDraftStream();
+    const harness = streamedHarness(answer);
+    const mediaError = new Error("media rejected");
+    answer.sendMayHaveLanded.mockReturnValue(true);
+    harness.sendPayload.mockRejectedValueOnce(mediaError);
+
+    const payload = { text: "photo", mediaUrl: "https://example.com/a.png" };
+    await expect(deliver(harness, "photo", { payload })).rejects.toBe(mediaError);
   });
 
   it("keeps text on late voice media so blocked voice sends can fall back", async () => {
-    const harness = createHarness({ answerMessageId: 999 });
-    harness.lanes.answer.hasStreamedMessage = true;
-
-    const result = await harness.deliverLaneText({
-      laneName: "answer",
-      text: "resolved voice fallback",
-      payload: {
-        text: "stale voice fallback",
-        mediaUrl: "https://example.com/note.ogg",
-        audioAsVoice: true,
-      },
-      infoKind: "final",
-    });
-
-    expectPreviewFinalized(result);
-    expect(harness.sendPayload).toHaveBeenCalledWith(
-      {
-        mediaUrl: "https://example.com/note.ogg",
-        audioAsVoice: true,
-        spokenText: "resolved voice fallback",
-      },
-      { durable: true },
+    const harness = streamedHarness();
+    const voice = { mediaUrl: "https://example.com/note.ogg", audioAsVoice: true };
+    expectPreviewFinalized(
+      await deliver(harness, "resolved voice fallback", {
+        payload: { ...voice, text: "stale voice fallback" },
+      }),
     );
-  });
-
-  it("uses retained final preview text for late voice media fallback", async () => {
-    const fullAnswer =
-      "A longer transcript-backed answer that has enough continuation text to avoid falling back to the truncated snapshot.";
-    const truncatedFinal = "A longer transcript-backed answer that has enough...";
-    const answer = createTestDraftStream({ messageId: 999 });
-    answer.lastDeliveredText.mockReturnValue(fullAnswer);
-    const harness = createHarness({
-      answerStream: answer,
-      resolveFinalTextCandidate: () => fullAnswer,
-    });
-    harness.lanes.answer.hasStreamedMessage = true;
-
-    const result = await harness.deliverLaneText({
-      laneName: "answer",
-      text: truncatedFinal,
-      payload: {
-        text: truncatedFinal,
-        mediaUrl: "https://example.com/note.ogg",
-        audioAsVoice: true,
-      },
-      infoKind: "final",
-    });
-
-    const delivery = expectPreviewFinalized(result);
-    expect(delivery.content).toBe(fullAnswer);
-    expect(harness.sendPayload).toHaveBeenCalledWith(
-      {
-        mediaUrl: "https://example.com/note.ogg",
-        audioAsVoice: true,
-        spokenText: fullAnswer,
-      },
-      { durable: true },
-    );
+    expectSentPayload(harness, { ...voice, spokenText: "resolved voice fallback" }, true);
   });
 
   it("keeps inline buttons on the streamed text instead of late media", async () => {
-    const harness = createHarness({ answerMessageId: 999 });
-    harness.lanes.answer.hasStreamedMessage = true;
-    const buttons = [[{ text: "OK", callback_data: "ok" }]];
-
-    const result = await harness.deliverLaneText({
-      laneName: "answer",
-      text: "photo",
-      payload: {
-        text: "photo",
-        mediaUrl: "https://example.com/a.png",
-        channelData: { telegram: { buttons, effect: "spark" }, other: true },
-      },
-      infoKind: "final",
-      buttons,
-    });
-
-    expectPreviewFinalized(result);
+    const harness = streamedHarness();
+    expectPreviewFinalized(await deliver(harness, "photo", { payload: photoPayload, buttons }));
     expect(harness.editStreamMessage).toHaveBeenCalledWith({
       laneName: "answer",
       messageId: 999,
       text: "photo",
       buttons,
     });
-    expect(harness.sendPayload).toHaveBeenCalledWith(
+    expectSentPayload(
+      harness,
       {
         mediaUrl: "https://example.com/a.png",
         channelData: { telegram: { effect: "spark" }, other: true },
       },
-      { durable: true },
+      true,
     );
   });
 
-  it("keeps inline buttons on late media when the stream button edit fails", async () => {
-    const harness = createHarness({ answerMessageId: 999 });
-    harness.lanes.answer.hasStreamedMessage = true;
+  it("does not retry late media when the stream button edit fails", async () => {
+    const harness = streamedHarness();
     harness.editStreamMessage.mockRejectedValueOnce(new Error("400: button rejected"));
-    const buttons = [[{ text: "OK", callback_data: "ok" }]];
-
-    const result = await harness.deliverLaneText({
-      laneName: "answer",
-      text: "photo",
-      payload: {
-        text: "photo",
-        mediaUrl: "https://example.com/a.png",
-        channelData: { telegram: { buttons, effect: "spark" }, other: true },
-      },
-      infoKind: "final",
-      buttons,
+    const result = await deliver(harness, "photo", { payload: photoPayload, buttons });
+    expect(result).toMatchObject({
+      kind: "preview-finalized-partial",
+      delivery: { messageId: 999, receipt: { primaryPlatformMessageId: "999" } },
+      error: expect.objectContaining({ message: "400: button rejected" }),
     });
-
-    expectPreviewFinalized(result);
-    expect(harness.log).toHaveBeenCalledWith(
-      "telegram: answer stream button edit failed: Error: 400: button rejected",
-    );
-    expect(harness.sendPayload).toHaveBeenCalledWith(
-      {
-        mediaUrl: "https://example.com/a.png",
-        channelData: { telegram: { buttons, effect: "spark" }, other: true },
-      },
-      { durable: true },
-    );
+    expect(harness.sendPayload).not.toHaveBeenCalled();
   });
 
-  it("preserves derived inline buttons on late media when the stream button edit fails", async () => {
-    const harness = createHarness({ answerMessageId: 999 });
-    harness.lanes.answer.hasStreamedMessage = true;
-    harness.editStreamMessage.mockRejectedValueOnce(new Error("400: button rejected"));
-    const buttons = [[{ text: "OK", callback_data: "ok" }]];
-
-    const result = await harness.deliverLaneText({
-      laneName: "answer",
-      text: "photo",
-      payload: {
-        text: "photo",
-        mediaUrl: "https://example.com/a.png",
-        interactive: {
-          blocks: [{ type: "buttons", buttons: [{ label: "OK", value: "ok" }] }],
+  it("falls back with only the unsent suffix after retained pages are rate-limited", async () => {
+    vi.useFakeTimers();
+    try {
+      const attempts: string[] = [];
+      const api = {
+        sendMessage: vi.fn(async (_chatId: string, text: string) => {
+          attempts.push(text);
+          if (attempts.length > 1) {
+            throw Object.assign(new Error("429: retry after 1"), {
+              error_code: 429,
+              parameters: { retry_after: 1 },
+            });
+          }
+          return { message_id: 997 };
+        }),
+        editMessageText: vi.fn().mockResolvedValue(true),
+        deleteMessage: vi.fn().mockResolvedValue(true),
+      };
+      const retainedPages: Array<{ messageId: number; text: string }> = [];
+      const answer = createTelegramDraftStream({
+        api: api as never,
+        chatId: "123",
+        maxChars: 10,
+        throttleMs: 250,
+        renderText: (text) => ({ text: renderTelegramHtmlText(text), parseMode: "HTML" }),
+        onRetainedPage: (page) => {
+          retainedPages.push({ messageId: page.messageId, text: page.textSnapshot });
         },
-      },
-      infoKind: "final",
-      buttons,
-    });
+      });
+      const fullAnswer = "1234567890`<b>x</b>`";
+      const renderedSuffix = "<code>&lt;b&gt;x&lt;/b&gt;</code>";
+      answer.update(fullAnswer);
+      await answer.flush();
 
-    expectPreviewFinalized(result);
-    expect(harness.sendPayload).toHaveBeenCalledWith(
-      {
-        mediaUrl: "https://example.com/a.png",
-        channelData: { telegram: { buttons } },
-      },
-      { durable: true },
-    );
+      const harness = createHarness({ answerStream: answer });
+      harness.lanes.answer.retainedPromptContextPages = retainedPages;
+      harness.sendPayload.mockImplementationOnce(async (fallbackPayload, options) => {
+        await options?.promptContextSequence?.accept({
+          messageId: 998,
+          text: telegramHtmlToPlainTextFallback(fallbackPayload.text ?? ""),
+        });
+        await options?.promptContextSequence?.finish();
+        return { visibleReplySent: true };
+      });
+      // Flood waits belong to the account limiter; this bare API only counts attempts.
+      expect((await deliverProjectedFinalAnswer(harness, fullAnswer)).kind).toBe("sent");
+      expect(attempts).toEqual(["1234567890", renderedSuffix, renderedSuffix, renderedSuffix]);
+      for (const [partIndex, page] of [
+        { messageId: 997, text: "1234567890", finalPart: false },
+        { messageId: 998, text: "<b>x</b>", finalPart: true },
+      ].entries()) {
+        expectRecordedPreview(harness.recordPromptContextPreview, partIndex, {
+          ...page,
+          partIndex,
+        });
+      }
+      expect(harness.recordPromptContextPreview).toHaveBeenCalledTimes(2);
+      expect(harness.sendPayload).toHaveBeenCalledWith(
+        { text: renderedSuffix },
+        expect.objectContaining({ afterAcceptedDraft: true, textMode: "html" }),
+      );
+      expect(api.deleteMessage).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it("streams the first long final chunk and sends follow-up chunks", async () => {
-    const harness = createHarness({
-      answerMessageId: 999,
-      draftMaxChars: 5,
-      splitFinalTextForStream: () => ["Hello", " world", " again"],
-    });
-
-    const result = await deliverFinalAnswer(harness, "Hello world again");
-
-    const delivery = expectPreviewFinalized(result);
-    expect(delivery.content).toBe("Hello world again");
-    expect(delivery.messageId).toBe(999);
-    expect(harness.answer?.update).toHaveBeenCalledWith("Hello");
-    expect(harness.sendPayload).toHaveBeenCalledTimes(2);
-    expect(harness.sendPayload).toHaveBeenNthCalledWith(1, { text: " world" });
-    expect(harness.sendPayload).toHaveBeenNthCalledWith(2, { text: " again" });
-  });
-
-  it("retains the streamed message when stop may have landed without a message id", async () => {
-    const answer = createTestDraftStream();
-    answer.sendMayHaveLanded.mockReturnValue(true);
+  // A lost first send retains the final only when that send carried the final itself.
+  it.each([
+    [HELLO_FINAL, "preview-retained", 0],
+    ["Hello", "sent", 1],
+  ] as const)("after a lost first send of %j the final is %s", async (preview, kind, sends) => {
+    const api = { sendMessage: vi.fn().mockRejectedValue(new Error("socket hang up")) };
+    const answer = createTelegramDraftStream({ api: api as never, chatId: "123", throttleMs: 250 });
+    answer.update(preview);
+    await answer.flush();
     const harness = createHarness({ answerStream: answer });
 
-    const result = await deliverFinalAnswer(harness, HELLO_FINAL);
-
-    expect(result.kind).toBe("preview-retained");
-    expect(answer.update).toHaveBeenCalledWith(HELLO_FINAL);
-    expect(harness.sendPayload).not.toHaveBeenCalled();
-    expect(harness.markDelivered).toHaveBeenCalledTimes(1);
-    expect(harness.lanes.answer.finalized).toBe(true);
+    expect((await deliver(harness, HELLO_FINAL)).kind).toBe(kind);
+    expect(harness.sendPayload).toHaveBeenCalledTimes(sends);
+    expect(api.sendMessage).toHaveBeenCalledOnce();
   });
 
-  it("attaches buttons to the stream message without sending a second reply", async () => {
-    const harness = createHarness({ answerMessageId: 999 });
-    const buttons = [[{ text: "OK", callback_data: "ok" }]];
-
-    const result = await harness.deliverLaneText({
-      laneName: "answer",
-      text: HELLO_FINAL,
+  it("waits for a concrete streamed tool message before attaching buttons", async () => {
+    const answer = createTestDraftStream();
+    answer.waitForInFlight.mockImplementation(async () => answer.setMessageId(999));
+    const harness = createHarness({ answerStream: answer });
+    const result = await deliver(harness, HELLO_FINAL, {
       payload: { text: HELLO_FINAL, channelData: { telegram: { buttons } } },
-      infoKind: "final",
+      infoKind: "tool",
       buttons,
     });
 
-    const delivery = expectPreviewFinalized(result);
-    expect(delivery.content).toBe(HELLO_FINAL);
-    expect(delivery.messageId).toBe(999);
-    expect(harness.editStreamMessage).toHaveBeenCalledWith({
-      laneName: "answer",
-      messageId: 999,
-      text: HELLO_FINAL,
-      buttons,
-    });
-    expect(harness.sendPayload).not.toHaveBeenCalled();
-  });
-
-  it("keeps the stream delivery when button attachment fails", async () => {
-    const harness = createHarness({ answerMessageId: 999 });
-    const buttons = [[{ text: "OK", callback_data: "ok" }]];
-    harness.editStreamMessage.mockRejectedValue(new Error("400: button rejected"));
-
-    const result = await harness.deliverLaneText({
-      laneName: "answer",
-      text: HELLO_FINAL,
-      payload: { text: HELLO_FINAL, channelData: { telegram: { buttons } } },
-      infoKind: "final",
-      buttons,
-    });
-
-    const delivery = expectPreviewFinalized(result);
-    expect(delivery.content).toBe(HELLO_FINAL);
-    expect(delivery.messageId).toBe(999);
-    expect(harness.sendPayload).not.toHaveBeenCalled();
-    expect(harness.log).toHaveBeenCalledWith(
-      "telegram: answer stream button edit failed: Error: 400: button rejected",
+    expect(result.kind).toBe("preview-updated");
+    expect(harness.editStreamMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ messageId: 999, buttons }),
     );
+    expect(harness.sendPayload).not.toHaveBeenCalled();
   });
 });

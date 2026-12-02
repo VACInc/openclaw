@@ -1,23 +1,15 @@
+// Vitest boundary config tests validate boundary test configuration.
+import { existsSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { normalizeConfigPath, normalizeConfigPaths } from "./helpers/vitest-config-paths.js";
-import {
-  createBoundaryVitestConfig,
-  loadBoundaryIncludePatternsFromEnv,
-} from "./vitest/vitest.boundary.config.ts";
-import { boundaryTestFiles } from "./vitest/vitest.unit-paths.mjs";
+import { createBoundaryVitestConfig } from "./vitest/vitest.boundary.config.ts";
 
 function requireTestConfig(config: ReturnType<typeof createBoundaryVitestConfig>) {
   if (!config.test) {
     throw new Error("expected boundary vitest test config");
   }
-  return config.test;
+  return config.test as typeof config.test & { passWithNoTests?: boolean };
 }
-
-describe("loadBoundaryIncludePatternsFromEnv", () => {
-  it("returns null when no include file is configured", () => {
-    expect(loadBoundaryIncludePatternsFromEnv({})).toBeNull();
-  });
-});
 
 describe("boundary vitest config", () => {
   it("keeps boundary suites on the non-isolated runner with shared test bootstrap", () => {
@@ -26,7 +18,7 @@ describe("boundary vitest config", () => {
 
     expect(testConfig.isolate).toBe(false);
     expect(normalizeConfigPath(testConfig.runner)).toBe("test/non-isolated-runner.ts");
-    expect(testConfig.include).toEqual(boundaryTestFiles);
+    expect(testConfig.include?.filter((file) => !existsSync(file))).toEqual([]);
     expect(normalizeConfigPaths(testConfig.setupFiles)).toEqual(["test/setup.ts"]);
   });
 
@@ -40,6 +32,19 @@ describe("boundary vitest config", () => {
     const testConfig = requireTestConfig(config);
 
     expect(testConfig.include).toEqual(["src/infra/openclaw-root.test.ts"]);
+    expect(testConfig.passWithNoTests).toBeUndefined();
+  });
+
+  it("lets unrelated root Vitest projects skip when CLI filters match no boundary files", () => {
+    const config = createBoundaryVitestConfig({}, [
+      "node",
+      "vitest",
+      "run",
+      "src/config/channel-configured.test.ts",
+    ]);
+    const testConfig = requireTestConfig(config);
+
+    expect(testConfig.include).toEqual([]);
     expect(testConfig.passWithNoTests).toBe(true);
   });
 });

@@ -1,282 +1,177 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import {
+  clearRuntimeConfigSnapshot,
+  setRuntimeConfigSnapshot,
+} from "../config/runtime-snapshot.js";
 import type { SessionEntry } from "../config/sessions/types.js";
-import { ErrorCodes } from "./protocol/index.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import * as facadeRuntime from "../plugin-sdk/facade-runtime.js";
+import { setActivePluginRegistry } from "../plugins/runtime.js";
+import { createSessionConversationTestRegistry } from "../test-utils/session-conversation-registry.js";
+import { createSessionRowProjectionFixture } from "./session-row-projection.test-support.js";
 
-const hoisted = vi.hoisted(() => ({
-  loadSessionStoreMock: vi.fn(),
-  updateSessionStoreMock: vi.fn(),
-  listSessionsFromStoreMock: vi.fn(),
-  migrateAndPruneGatewaySessionStoreKeyMock: vi.fn(),
-  resolveGatewaySessionStoreTargetMock: vi.fn(),
-  loadCombinedSessionStoreForGatewayMock: vi.fn(),
-  listAgentIdsMock: vi.fn(),
-}));
+const { resolveSessionKeyFromResolveParams: resolveWithClient } =
+  await import("./sessions-resolve.js");
 
-vi.mock("../agents/agent-scope.js", async () => {
-  const actual = await vi.importActual<typeof import("../agents/agent-scope.js")>(
-    "../agents/agent-scope.js",
-  );
-  return {
-    ...actual,
-    listAgentIds: hoisted.listAgentIdsMock,
-  };
+type ResolveParams = Parameters<typeof resolveWithClient>[0];
+type Fixture = Parameters<typeof createSessionRowProjectionFixture>[0];
+const session = (sessionId: string, fields: Partial<SessionEntry> = {}): SessionEntry => ({
+  sessionId,
+  updatedAt: 1,
+  ...fields,
 });
-
-vi.mock("../config/sessions.js", async () => {
-  const actual =
-    await vi.importActual<typeof import("../config/sessions.js")>("../config/sessions.js");
-  return {
-    ...actual,
-    loadSessionStore: hoisted.loadSessionStoreMock,
-    updateSessionStore: hoisted.updateSessionStoreMock,
-  };
-});
-
-vi.mock("./session-utils.js", async () => {
-  const actual = await vi.importActual<typeof import("./session-utils.js")>("./session-utils.js");
-  return {
-    ...actual,
-    listSessionsFromStore: hoisted.listSessionsFromStoreMock,
-    migrateAndPruneGatewaySessionStoreKey: hoisted.migrateAndPruneGatewaySessionStoreKeyMock,
-    resolveGatewaySessionStoreTarget: hoisted.resolveGatewaySessionStoreTargetMock,
-    loadCombinedSessionStoreForGateway: hoisted.loadCombinedSessionStoreForGatewayMock,
-  };
-});
-
-const { resolveSessionKeyFromResolveParams } = await import("./sessions-resolve.js");
+const resolved = (key: string, fields = {}) => ({ ok: true, key, agentId: "main", ...fields });
+let selectedStore: Omit<Fixture, "cfg">;
+let projections: ReturnType<typeof createSessionRowProjectionFixture>[];
+const resolve = (p: ResolveParams["p"], cfg: OpenClawConfig = {}) => {
+  setRuntimeConfigSnapshot(cfg);
+  const projection = createSessionRowProjectionFixture({
+    ...selectedStore,
+    cfg,
+    agentId: p.agentId ?? "main",
+  });
+  projections.push(projection);
+  return resolveWithClient({ client: null, p, projection });
+};
 
 describe("resolveSessionKeyFromResolveParams", () => {
-  const canonicalKey = "agent:main:canon";
-  const legacyKey = "agent:main:legacy";
-  const storePath = "/tmp/sessions.json";
+  const storePath = "sessions-resolve";
+
+  function setStore(store: Record<string, SessionEntry>, owners?: Record<string, string>) {
+    selectedStore = {
+      store,
+      storePath,
+      targetsBySessionKey:
+        owners &&
+        new Map(
+          Object.entries(owners).map(([key, agentId]) => [
+            key,
+            {
+              agentId,
+              storeTarget: { agentId, storePath },
+              entry: store[key],
+              readSourceEntry: (parentKey: string) => store[parentKey],
+              resolveSourceKey: (parentKey: string) => parentKey,
+            },
+          ]),
+        ),
+    };
+  }
 
   beforeEach(() => {
-    hoisted.loadSessionStoreMock.mockReset();
-    hoisted.updateSessionStoreMock.mockReset();
-    hoisted.listSessionsFromStoreMock.mockReset();
-    hoisted.migrateAndPruneGatewaySessionStoreKeyMock.mockReset();
-    hoisted.resolveGatewaySessionStoreTargetMock.mockReset();
-    hoisted.loadCombinedSessionStoreForGatewayMock.mockReset();
-    hoisted.listAgentIdsMock.mockReset();
-    // Default: all agents are known (main is always present).
-    hoisted.listAgentIdsMock.mockReturnValue(["main"]);
-    hoisted.resolveGatewaySessionStoreTargetMock.mockReturnValue({
-      canonicalKey,
-      storeKeys: [canonicalKey, legacyKey],
-      storePath,
+    setActivePluginRegistry(createSessionConversationTestRegistry());
+    setStore({});
+    projections = [];
+    onTestFinished(() => {
+      for (const projection of projections) {
+        projection.dispose();
+      }
+      clearRuntimeConfigSnapshot();
     });
-    hoisted.migrateAndPruneGatewaySessionStoreKeyMock.mockReturnValue({ primaryKey: canonicalKey });
-    hoisted.updateSessionStoreMock.mockImplementation(
-      async (_path: string, updater: (store: Record<string, SessionEntry>) => void) => {
-        const store = hoisted.loadSessionStoreMock.mock.results[0]?.value as
-          | Record<string, SessionEntry>
-          | undefined;
-        if (store) {
-          updater(store);
-        }
-      },
+  });
+
+  it("ignores a deleted-agent short-id collision before resolving a unique match", () => {
+    const survivingKey = "agent:main:thread:12345678-0aaa-4000-8000-000000000001";
+    const deletedKey = "agent:deleted-agent:thread:12345678-0bbb-4000-8000-000000000002";
+    setStore({
+      [deletedKey]: session(deletedKey, { updatedAt: 2, displayName: "Deleted session" }),
+      [survivingKey]: session(survivingKey, {
+        archivedAt: 20,
+        displayName: "Original session",
+        label: "Surviving session",
+        boardFace: "dashboard",
+        boardPresentation: "expanded",
+      }),
+    });
+
+    expect(resolve({ shortId: "12345678", slugHint: "deleted-session" })).toEqual(
+      resolved(survivingKey, {
+        displayName: "Surviving session",
+        boardFace: "dashboard",
+        boardPresentation: "expanded",
+      }),
     );
   });
 
-  it("hides canonical keys that fail the spawnedBy visibility filter", async () => {
-    hoisted.loadSessionStoreMock.mockReturnValue({
-      [canonicalKey]: { sessionId: "sess-1", updatedAt: 1 },
-    });
-    hoisted.listSessionsFromStoreMock.mockReturnValue({ sessions: [] });
-
-    await expect(
-      resolveSessionKeyFromResolveParams({
-        cfg: {},
-        p: { key: canonicalKey, spawnedBy: "controller-1" },
-      }),
-    ).resolves.toEqual({
-      ok: false,
-      error: {
-        code: ErrorCodes.INVALID_REQUEST,
-        message: `No session found: ${canonicalKey}`,
+  it("resolves a shared title to the remaining agent's session", () => {
+    const liveKey = "agent:main:thread:12345678-0aaa-4000-8000-000000000001";
+    const retiredKey = "agent:retired:thread:12345678-0bbb-4000-8000-000000000002";
+    const displayName = "Shared dashboard";
+    setStore(
+      {
+        [liveKey]: session(liveKey, { displayName }),
+        [retiredKey]: session(retiredKey, { displayName, updatedAt: 2 }),
       },
+      { [liveKey]: "main", [retiredKey]: "main" },
+    );
+
+    const query = { reference: { key: "agent:main:missing", slug: "shared-dashboard" } };
+    expect(resolve(query, { agents: { entries: { main: {}, retired: {} } } })).toMatchObject({
+      ambiguous: true,
     });
+    expect(resolve(query)).toEqual(resolved(liveKey, { displayName }));
   });
 
-  it("does not page-limit exact key spawnedBy visibility checks", async () => {
-    const now = Date.now();
-    const store: Record<string, SessionEntry> = {
-      [canonicalKey]: {
-        sessionId: "sess-target",
-        spawnedBy: "controller-1",
-        updatedAt: now - 10_000,
-      },
-    };
-    for (let i = 0; i < 120; i += 1) {
-      store[`agent:main:sibling-${i}`] = {
-        sessionId: `sess-sibling-${i}`,
-        spawnedBy: "controller-1",
-        updatedAt: now - i,
-      };
-    }
-    hoisted.loadSessionStoreMock.mockReturnValue(store);
+  it("applies agent scoping to short-id matches", () => {
+    const mainKey = "agent:main:thread:feedface-0000-4000-8000-000000000001";
+    const workKey = "agent:work:thread:feedface-0000-4000-8000-000000000002";
+    setStore({
+      [mainKey]: session(mainKey),
+      [workKey]: session(workKey, { updatedAt: 2 }),
+    });
 
-    await expect(
-      resolveSessionKeyFromResolveParams({
-        cfg: {},
-        p: { key: canonicalKey, spawnedBy: "controller-1" },
-      }),
-    ).resolves.toEqual({
+    expect(
+      resolve(
+        { shortId: "feedface", agentId: "main" },
+        { agents: { entries: { main: {}, work: {} } } },
+      ),
+    ).toEqual(resolved(mainKey));
+  });
+
+  it("resolves a configured global alias with its stored non-default owner", () => {
+    setStore(
+      {
+        global: session("work-global", { displayName: "Work dashboard", boardFace: "dashboard" }),
+      },
+      { global: "work" },
+    );
+    expect(
+      resolve(
+        { reference: { key: "agent:work:primary" }, agentId: "work", includeGlobal: true },
+        {
+          agents: { entries: { main: {}, work: {} } },
+          session: { scope: "global", mainKey: "primary" },
+        },
+      ),
+    ).toEqual({
       ok: true,
-      key: canonicalKey,
-    });
-    expect(hoisted.listSessionsFromStoreMock).not.toHaveBeenCalled();
-  });
-
-  it("re-checks migrated legacy keys through the same visibility filter", async () => {
-    const store = {
-      [legacyKey]: { sessionId: "sess-legacy", spawnedBy: "controller-1", updatedAt: Date.now() },
-    } satisfies Record<string, SessionEntry>;
-    hoisted.loadSessionStoreMock.mockImplementation(() => store);
-
-    await expect(
-      resolveSessionKeyFromResolveParams({
-        cfg: {},
-        p: { key: canonicalKey, spawnedBy: "controller-1" },
-      }),
-    ).resolves.toEqual({
-      ok: true,
-      key: canonicalKey,
-    });
-
-    expect(hoisted.updateSessionStoreMock).toHaveBeenCalledTimes(1);
-    const updateSessionStoreCall = hoisted.updateSessionStoreMock.mock.calls[0];
-    expect(updateSessionStoreCall?.[0]).toBe(storePath);
-    expect(typeof updateSessionStoreCall?.[1]).toBe("function");
-    expect(hoisted.listSessionsFromStoreMock).not.toHaveBeenCalled();
-  });
-
-  it("rejects sessions belonging to a deleted agent (key-based lookup)", async () => {
-    const deletedAgentKey = "agent:deleted-agent:main";
-    hoisted.resolveGatewaySessionStoreTargetMock.mockReturnValue({
-      canonicalKey: deletedAgentKey,
-      storeKeys: [deletedAgentKey],
-      storePath,
-    });
-    hoisted.loadSessionStoreMock.mockReturnValue({
-      [deletedAgentKey]: { sessionId: "sess-orphan", updatedAt: 1 },
-    });
-    // "deleted-agent" is not in the known agents list.
-    hoisted.listAgentIdsMock.mockReturnValue(["main"]);
-
-    const result = await resolveSessionKeyFromResolveParams({
-      cfg: {},
-      p: { key: deletedAgentKey },
-    });
-
-    expect(result).toEqual({
-      ok: false,
-      error: {
-        code: ErrorCodes.INVALID_REQUEST,
-        message: 'Agent "deleted-agent" no longer exists in configuration',
-      },
+      key: "global",
+      agentId: "work",
+      displayName: "Work dashboard",
+      boardFace: "dashboard",
     });
   });
 
-  it("rejects non-alias agent:main sessions when main is no longer configured", async () => {
-    const staleMainKey = "agent:main:guildchat:direct:u1";
-    hoisted.resolveGatewaySessionStoreTargetMock.mockReturnValue({
-      canonicalKey: staleMainKey,
-      storeKeys: [staleMainKey],
-      storePath,
-    });
-    hoisted.loadSessionStoreMock.mockReturnValue({
-      [staleMainKey]: { sessionId: "sess-stale-main", updatedAt: 1 },
-    });
-    hoisted.listAgentIdsMock.mockReturnValue(["ops"]);
-
-    const result = await resolveSessionKeyFromResolveParams({
-      cfg: { agents: { list: [{ id: "ops", default: true }] } },
-      p: { key: staleMainKey },
-    });
-
-    expect(result).toEqual({
-      ok: false,
-      error: {
-        code: ErrorCodes.INVALID_REQUEST,
-        message: 'Agent "main" no longer exists in configuration',
-      },
-    });
-  });
-
-  it("rejects sessions belonging to a deleted agent (sessionId-based lookup)", async () => {
-    const deletedAgentKey = "agent:deleted-agent:main";
-    hoisted.loadCombinedSessionStoreForGatewayMock.mockReturnValue({
-      storePath,
-      store: { [deletedAgentKey]: { sessionId: "sess-orphan", updatedAt: 1 } },
-    });
-    hoisted.listAgentIdsMock.mockReturnValue(["main"]);
-
-    const result = await resolveSessionKeyFromResolveParams({
-      cfg: {},
-      p: { sessionId: "sess-orphan" },
-    });
-
-    expect(result).toEqual({
-      ok: false,
-      error: {
-        code: ErrorCodes.INVALID_REQUEST,
-        message: 'Agent "deleted-agent" no longer exists in configuration',
-      },
-    });
-  });
-
-  it("resolves sessionId matches from raw store metadata without hydrating session rows", async () => {
-    hoisted.loadCombinedSessionStoreForGatewayMock.mockReturnValue({
-      storePath,
-      store: {
-        "agent:main:noisy": { sessionId: "sess-noisy", updatedAt: 2 },
-        "agent:main:target": { sessionId: "sess-target", updatedAt: 1 },
-      },
-    });
-    hoisted.listSessionsFromStoreMock.mockImplementation(() => {
-      throw new Error("session rows should not be materialized for exact sessionId lookup");
-    });
-
-    const cfg = {};
-    const result = await resolveSessionKeyFromResolveParams({
-      cfg,
-      p: { sessionId: "sess-target", agentId: "main" },
-    });
-
-    expect(result).toEqual({ ok: true, key: "agent:main:target" });
-    expect(hoisted.loadCombinedSessionStoreForGatewayMock).toHaveBeenCalledWith(cfg, {
-      agentId: "main",
-    });
-    expect(hoisted.listSessionsFromStoreMock).not.toHaveBeenCalled();
-  });
-
-  it("rejects sessions belonging to a deleted agent (label-based lookup)", async () => {
-    const deletedAgentKey = "agent:deleted-agent:main";
-    hoisted.loadCombinedSessionStoreForGatewayMock.mockReturnValue({
-      storePath,
-      store: { [deletedAgentKey]: { sessionId: "sess-orphan", updatedAt: 1, label: "my-label" } },
-    });
-    hoisted.listSessionsFromStoreMock.mockReturnValue({
-      sessions: [{ key: deletedAgentKey, sessionId: "sess-orphan", label: "my-label" }],
-    });
-    hoisted.listAgentIdsMock.mockReturnValue(["main"]);
-
-    const cfg = {};
-    const result = await resolveSessionKeyFromResolveParams({
-      cfg,
-      p: { label: "my-label", agentId: "main" },
-    });
-
-    expect(hoisted.loadCombinedSessionStoreForGatewayMock).toHaveBeenCalledWith(cfg, {
-      agentId: "main",
-    });
-    expect(result).toEqual({
-      ok: false,
-      error: {
-        code: ErrorCodes.INVALID_REQUEST,
-        message: 'Agent "deleted-agent" no longer exists in configuration',
-      },
-    });
-  });
+  it.each(["!Room:example.org", "!room:example.org"])(
+    "preserves opaque reference key casing: %s",
+    (room) => {
+      const bundledFallback = vi
+        .spyOn(facadeRuntime, "tryLoadActivatedBundledPluginPublicSurfaceModuleSync")
+        .mockReturnValue(null);
+      onTestFinished(() => bundledFallback.mockRestore());
+      const key = "agent:main:matrix:channel:!Room:example.org";
+      setStore({ [key]: session(key, { displayName: "Room" }) }, { [key]: "main" });
+      const result = resolve({
+        reference: { key: `agent:main:matrix:channel:${room}` },
+        agentId: "main",
+        allowMissing: true,
+      });
+      expect(result).toEqual(
+        room.startsWith("!Room")
+          ? resolved(key, { displayName: "Room" })
+          : { ok: true, missing: true },
+      );
+      expect(bundledFallback).not.toHaveBeenCalled();
+    },
+  );
 });

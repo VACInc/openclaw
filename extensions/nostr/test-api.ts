@@ -1,1 +1,1 @@
-export { nostrPlugin } from "./src/channel.js";
+export { nostrIngressIdentity } from "./src/ingress-identity.js";

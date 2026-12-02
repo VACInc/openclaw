@@ -1,789 +1,328 @@
-import { readFile, rm, writeFile } from "node:fs/promises";
 import type { Message } from "grammy/types";
-import { describe, expect, it } from "vitest";
+import type { PluginStateKeyedStore } from "openclaw/plugin-sdk/plugin-state-runtime";
 import {
-  buildTelegramConversationContext,
-  buildTelegramReplyChain,
-  createTelegramMessageCache,
-  resetTelegramMessageCacheBucketsForTest,
-  resolveTelegramMessageCachePath,
-} from "./message-cache.js";
-
-type PersistedCacheEntry = {
-  key: string;
-  node: {
-    sourceMessage: Message;
-  };
+  importPluginStateEntriesForDoctorForTests,
+  resetPluginStateStoreForTests,
+} from "openclaw/plugin-sdk/plugin-state-test-runtime";
+import { beforeEach, describe, expect, it } from "vitest";
+import {
+  resolveTelegramMessageCachePersistentScopeKey,
+  type PersistedTelegramMessageCacheValue,
+} from "./message-cache-persistence.js";
+import { buildTelegramReplyChain, createTelegramMessageCache } from "./message-cache.js";
+import { photo, useMessageCacheFixture } from "./message-cache.test-support.js";
+import { resetTelegramMessageCacheForTest as resetCache } from "./runtime.test-support.js";
+type Cache = ReturnType<typeof createTelegramMessageCache>;
+type PersistedValue = Omit<
+  PersistedTelegramMessageCacheValue,
+  "version" | "threadBinding" | "promptContextProjection"
+> & {
+  version?: number;
+  threadBinding?: unknown;
+  promptContextProjection?: unknown;
 };
 
-function persistedCacheEntry(messageId: number, text: string): PersistedCacheEntry {
+const sender = (id: number, first_name: string, is_bot = false) => ({ id, is_bot, first_name });
+const accountId = "default";
+const chatId = 7;
+
+function message(message_id: number, firstName: string, overrides: Record<string, unknown> = {}) {
+  const { chat, date, from, ...rest } = overrides;
   return {
-    key: `default:7:${messageId}`,
-    node: {
-      sourceMessage: {
-        chat: { id: 7, type: "group", title: "Ops" },
-        message_id: messageId,
-        date: 1736380000 + messageId,
-        text,
-        from: { id: messageId, is_bot: false, first_name: `User ${messageId}` },
-      } as Message,
-    },
-  };
+    chat: chat ?? { id: 7, type: "private", first_name: firstName },
+    message_id,
+    date: date ?? 1_736_371_600 + message_id,
+    from: from ?? sender(1, firstName),
+    ...rest,
+  } as Message;
 }
 
+const botMessage = (messageId: number, text: string, overrides: Record<string, unknown> = {}) =>
+  message(messageId, "OpenClaw", {
+    text,
+    from: sender(999, "OpenClaw", true),
+    ...overrides,
+  });
+
+function expectProjection(
+  node: Awaited<ReturnType<Cache["get"]>>,
+  marker: ReturnType<typeof projection>,
+  kind: "valid" | "invalid" = "valid",
+) {
+  expect(node?.promptContextProjectionMarker).toEqual(
+    kind === "valid"
+      ? { kind, projection: marker }
+      : { kind, transcriptMessageId: marker.transcriptMessageId },
+  );
+}
+
+const reply = (id: number, name: string, reply_to_message: Message, fields = {}) =>
+  message(id, name, { reply_to_message, ...fields });
+
+const projection = (transcriptMessageId: string) => ({
+  transcriptMessageId,
+  partIndex: 0,
+  finalPart: true,
+});
+
 describe("telegram message cache", () => {
-  it("hydrates reply chains from persisted cached messages", async () => {
-    const storePath = `/tmp/openclaw-telegram-message-cache-${process.pid}-${Date.now()}.json`;
-    const persistedPath = resolveTelegramMessageCachePath(storePath);
-    await rm(persistedPath, { force: true });
-    try {
-      const firstCache = createTelegramMessageCache({ persistedPath });
-      firstCache.record({
-        accountId: "default",
-        chatId: 7,
-        msg: {
-          chat: { id: 7, type: "private", first_name: "Kesava" },
-          message_id: 9000,
-          date: 1736380700,
-          from: { id: 1, is_bot: false, first_name: "Kesava" },
-          photo: [
-            { file_id: "photo-1", file_unique_id: "photo-unique-1", width: 640, height: 480 },
-          ],
-        } as Message,
-      });
-      firstCache.record({
-        accountId: "default",
-        chatId: 7,
-        msg: {
-          chat: { id: 7, type: "private", first_name: "Ada" },
-          message_id: 9001,
-          date: 1736380750,
-          text: "The cache warmer is the piece I meant",
-          from: { id: 2, is_bot: false, first_name: "Ada" },
-          reply_to_message: {
-            chat: { id: 7, type: "private", first_name: "Kesava" },
-            message_id: 9000,
-            date: 1736380700,
-            from: { id: 1, is_bot: false, first_name: "Kesava" },
-            photo: [
-              { file_id: "photo-1", file_unique_id: "photo-unique-1", width: 640, height: 480 },
-            ],
-          } as Message["reply_to_message"],
-        } as Message,
-      });
+  const fixture = useMessageCacheFixture("telegram-cache-");
+  let store: PluginStateKeyedStore<PersistedValue>;
+  let cache: Cache;
+  const scopeKey = resolveTelegramMessageCachePersistentScopeKey("default");
+  const key = (messageId: string) => `${scopeKey}:default:7:${messageId}`;
+  const record = (msg: Message, overrides: Partial<Parameters<Cache["record"]>[0]> = {}) =>
+    cache.record({ accountId, chatId, msg, ...overrides });
+  const get = (messageId: string) => cache.get({ accountId, chatId, messageId });
+  const replyChain = (msg: Message, targetChat = chatId) =>
+    buildTelegramReplyChain({ cache, accountId, chatId: targetChat, msg });
+  function reopen(resetStore = false) {
+    resetCache();
+    if (resetStore) {
+      resetPluginStateStoreForTests();
+    }
+    cache = createTelegramMessageCache();
+  }
+  function reloadGet(id: string) {
+    reopen(true);
+    return get(id);
+  }
+  async function updateRow(id: string, fields: Partial<PersistedValue>) {
+    await store.register(key(id), { ...(await store.lookup(key(id)))!, ...fields });
+  }
 
-      resetTelegramMessageCacheBucketsForTest();
-      const secondCache = createTelegramMessageCache({ persistedPath });
-      const chain = buildTelegramReplyChain({
-        cache: secondCache,
-        accountId: "default",
-        chatId: 7,
-        msg: {
-          chat: { id: 7, type: "private", first_name: "Grace" },
-          message_id: 9002,
-          text: "Please explain what this reply was about",
-          from: { id: 3, is_bot: false, first_name: "Grace" },
-          reply_to_message: {
-            chat: { id: 7, type: "private", first_name: "Ada" },
-            message_id: 9001,
-            date: 1736380750,
-            text: "The cache warmer is the piece I meant",
-            from: { id: 2, is_bot: false, first_name: "Ada" },
-          } as Message["reply_to_message"],
-        } as Message,
-      });
+  beforeEach(() => {
+    store = fixture.store<PersistedValue>();
+    cache = createTelegramMessageCache();
+  });
 
-      expect(chain).toEqual([
-        {
-          messageId: "9001",
-          sender: "Ada",
-          senderId: "2",
-          timestamp: 1736380750000,
-          body: "The cache warmer is the piece I meant",
-          replyToId: "9000",
-          sourceMessage: {
-            chat: { id: 7, type: "private", first_name: "Ada" },
-            message_id: 9001,
-            date: 1736380750,
-            text: "The cache warmer is the piece I meant",
-            from: { id: 2, is_bot: false, first_name: "Ada" },
-            reply_to_message: {
-              chat: { id: 7, type: "private", first_name: "Kesava" },
-              message_id: 9000,
-              date: 1736380700,
-              from: { id: 1, is_bot: false, first_name: "Kesava" },
-              photo: [
-                { file_id: "photo-1", file_unique_id: "photo-unique-1", width: 640, height: 480 },
-              ],
-            },
+  it("persists resolved media with its source message and drops it when the media changes", async () => {
+    await record(message(9000, "Kesava", { photo: photo("photo-1") }));
+    const media = {
+      id: "saved-photo.png",
+      fileUniqueId: "photo-1-unique",
+      size: 4,
+      savedAt: 1_736_380_700_000,
+      kind: "image" as const,
+      contentType: "image/png",
+    };
+    await cache.recordResolvedMedia({
+      accountId,
+      chatId,
+      messageId: "9000",
+      media,
+    });
+    expect((await reloadGet("9000"))?.resolvedMedia).toMatchObject(media);
+
+    await record(message(9000, "Kesava", { photo: photo("photo-2") }));
+    expect((await get("9000"))?.resolvedMedia).toBeUndefined();
+  });
+
+  it("resolves external reply references only from the same chat without inventing message bodies", async () => {
+    const chat = { id: -1001, type: "supergroup", title: "Local group" };
+    await record(message(9, "Ada", { chat, text: "Local body" }), { chatId: chat.id });
+    const reference = (peerId: number, messageId: number) =>
+      message(11, "Ada", {
+        chat,
+        external_reply: {
+          origin: {
+            type: "chat",
+            date: 1_736_371_609,
+            sender_chat: { ...chat, id: peerId },
           },
+          chat: { ...chat, id: peerId },
+          message_id: messageId,
         },
-        {
-          messageId: "9000",
-          sender: "Kesava",
-          senderId: "1",
-          timestamp: 1736380700000,
-          mediaRef: "telegram:file/photo-1",
-          mediaType: "image",
-          body: "<media:image>",
-          sourceMessage: {
-            chat: { id: 7, type: "private", first_name: "Kesava" },
-            message_id: 9000,
-            date: 1736380700,
-            from: { id: 1, is_bot: false, first_name: "Kesava" },
-            photo: [
-              { file_id: "photo-1", file_unique_id: "photo-unique-1", width: 640, height: 480 },
-            ],
-          },
-        },
-      ]);
-    } finally {
-      await rm(persistedPath, { force: true });
-    }
-  });
-
-  it("records embedded reply targets as normal cached messages", async () => {
-    const storePath = `/tmp/openclaw-telegram-message-cache-reply-target-${process.pid}-${Date.now()}.json`;
-    const persistedPath = resolveTelegramMessageCachePath(storePath);
-    const chat = { id: 7, type: "group", title: "Ops" } as const;
-    await rm(persistedPath, { force: true });
-    try {
-      const firstCache = createTelegramMessageCache({ persistedPath });
-      firstCache.record({
-        accountId: "default",
-        chatId: 7,
-        msg: {
-          chat,
-          message_id: 102,
-          date: 1736380750,
-          text: "Why is there a 4th person?",
-          from: { id: 2, is_bot: false, first_name: "UserB" },
-          reply_to_message: {
-            chat,
-            message_id: 101,
-            date: 1736380700,
-            text: "Done, here is the image",
-            from: { id: 999, is_bot: true, first_name: "Bot" },
-            photo: [
-              {
-                file_id: "generated-photo-1",
-                file_unique_id: "generated-photo-unique-1",
-                width: 640,
-                height: 480,
-              },
-            ],
-          } as Message["reply_to_message"],
-        } as Message,
       });
 
-      resetTelegramMessageCacheBucketsForTest();
-      const secondCache = createTelegramMessageCache({ persistedPath });
-      const current = {
-        chat,
-        message_id: 103,
-        date: 1736380800,
-        text: "Explain what went wrong",
-        from: { id: 1, is_bot: false, first_name: "UserA" },
-        reply_to_message: {
-          chat,
-          message_id: 102,
-          date: 1736380750,
-          text: "Why is there a 4th person?",
-          from: { id: 2, is_bot: false, first_name: "UserB" },
-        } as Message["reply_to_message"],
-      } as Message;
-      const chain = buildTelegramReplyChain({
-        cache: secondCache,
-        accountId: "default",
-        chatId: 7,
-        msg: current,
-      });
-      const context = buildTelegramConversationContext({
-        cache: secondCache,
-        accountId: "default",
-        chatId: 7,
-        messageId: "103",
-        replyChainNodes: chain,
-        recentLimit: 10,
-        replyTargetWindowSize: 2,
-      });
-
-      expect(chain.map((entry) => entry.messageId)).toEqual(["102", "101"]);
-      expect(chain[1]).toMatchObject({
-        sender: "Bot",
-        body: "Done, here is the image",
-        mediaRef: "telegram:file/generated-photo-1",
-      });
-      expect(context.map((entry) => entry.node.messageId)).toEqual(["101", "102"]);
-      expect(context.find((entry) => entry.node.messageId === "101")?.isReplyTarget).toBe(true);
-    } finally {
-      await rm(persistedPath, { force: true });
-    }
-  });
-
-  it("replaces authoritative edited message fields without stale caption carryover", () => {
-    const cache = createTelegramMessageCache();
-    const chat = { id: 7, type: "group", title: "Ops" } as const;
-    cache.record({
-      accountId: "default",
-      chatId: 7,
-      msg: {
-        chat,
-        message_id: 104,
-        date: 1736380900,
-        caption: "old caption",
-        from: { id: 999, is_bot: true, first_name: "Bot" },
-        photo: [
-          {
-            file_id: "generated-photo-2",
-            file_unique_id: "generated-photo-unique-2",
-            width: 640,
-            height: 480,
-          },
-        ],
-      } as Message,
-    });
-
-    const updated = cache.record({
-      accountId: "default",
-      chatId: 7,
-      msg: {
-        chat,
-        message_id: 104,
-        date: 1736380900,
-        edit_date: 1736380910,
-        from: { id: 999, is_bot: true, first_name: "Bot" },
-        photo: [
-          {
-            file_id: "generated-photo-2",
-            file_unique_id: "generated-photo-unique-2",
-            width: 640,
-            height: 480,
-          },
-        ],
-      } as Message,
-    });
-
-    expect(updated).toMatchObject({
-      messageId: "104",
-      body: "<media:image>",
-      mediaRef: "telegram:file/generated-photo-2",
-    });
-    expect(updated?.body).not.toBe("old caption");
-  });
-
-  it("shares one persisted bucket across live cache instances", async () => {
-    const storePath = `/tmp/openclaw-telegram-message-cache-shared-${process.pid}-${Date.now()}.json`;
-    const persistedPath = resolveTelegramMessageCachePath(storePath);
-    await rm(persistedPath, { force: true });
-    try {
-      const firstCache = createTelegramMessageCache({ persistedPath });
-      const secondCache = createTelegramMessageCache({ persistedPath });
-      firstCache.record({
-        accountId: "default",
-        chatId: 7,
-        msg: {
-          chat: { id: 7, type: "private", first_name: "Nora" },
-          message_id: 9100,
-          date: 1736380700,
-          text: "Architecture sketch for the cache warmer",
-          from: { id: 1, is_bot: false, first_name: "Nora" },
-        } as Message,
-      });
-      secondCache.record({
-        accountId: "default",
-        chatId: 7,
-        msg: {
-          chat: { id: 7, type: "private", first_name: "Ira" },
-          message_id: 9101,
-          date: 1736380750,
-          text: "The cache warmer is the piece I meant",
-          from: { id: 2, is_bot: false, first_name: "Ira" },
-          reply_to_message: {
-            chat: { id: 7, type: "private", first_name: "Nora" },
-            message_id: 9100,
-            date: 1736380700,
-            text: "Architecture sketch for the cache warmer",
-            from: { id: 1, is_bot: false, first_name: "Nora" },
-          } as Message["reply_to_message"],
-        } as Message,
-      });
-
-      const reloadedCache = createTelegramMessageCache({ persistedPath });
-      const chain = buildTelegramReplyChain({
-        cache: reloadedCache,
-        accountId: "default",
-        chatId: 7,
-        msg: {
-          chat: { id: 7, type: "private", first_name: "Mina" },
-          message_id: 9102,
-          text: "Please explain what this reply was about",
-          from: { id: 3, is_bot: false, first_name: "Mina" },
-          reply_to_message: {
-            chat: { id: 7, type: "private", first_name: "Ira" },
-            message_id: 9101,
-            date: 1736380750,
-            text: "The cache warmer is the piece I meant",
-            from: { id: 2, is_bot: false, first_name: "Ira" },
-          } as Message["reply_to_message"],
-        } as Message,
-      });
-
-      expect(chain.map((entry) => entry.messageId)).toEqual(["9101", "9100"]);
-    } finally {
-      await rm(persistedPath, { force: true });
-    }
-  });
-
-  it("appends cached records between compactions and reloads the bounded cache window", async () => {
-    const storePath = `/tmp/openclaw-telegram-message-cache-append-${process.pid}-${Date.now()}.json`;
-    const persistedPath = resolveTelegramMessageCachePath(storePath);
-    await rm(persistedPath, { force: true });
-    try {
-      const cache = createTelegramMessageCache({ persistedPath, maxMessages: 4 });
-      for (let index = 0; index < 5; index++) {
-        cache.record({
-          accountId: "default",
-          chatId: 7,
-          msg: {
-            chat: { id: 7, type: "private", first_name: "Nora" },
-            message_id: 9150 + index,
-            date: 1736380700 + index,
-            text: `Message ${index}`,
-            from: { id: 1, is_bot: false, first_name: "Nora" },
-          } as Message,
-        });
-      }
-
-      const lines = (await readFile(persistedPath, "utf-8")).trim().split("\n");
-      expect(lines).toHaveLength(5);
-
-      resetTelegramMessageCacheBucketsForTest();
-      const reloadedCache = createTelegramMessageCache({ persistedPath, maxMessages: 4 });
-      expect(reloadedCache.get({ accountId: "default", chatId: 7, messageId: "9150" })).toBeNull();
-      expect(
-        reloadedCache.get({ accountId: "default", chatId: 7, messageId: "9151" })?.messageId,
-      ).toBe("9151");
-    } finally {
-      await rm(persistedPath, { force: true });
-    }
-  });
-
-  it("keeps the persisted log bounded by compacting cached records", async () => {
-    const storePath = `/tmp/openclaw-telegram-message-cache-compact-${process.pid}-${Date.now()}.json`;
-    const persistedPath = resolveTelegramMessageCachePath(storePath);
-    await rm(persistedPath, { force: true });
-    try {
-      const cache = createTelegramMessageCache({ persistedPath, maxMessages: 3 });
-      for (let index = 0; index < 7; index++) {
-        cache.record({
-          accountId: "default",
-          chatId: 7,
-          msg: {
-            chat: { id: 7, type: "private", first_name: "Nora" },
-            message_id: 9200 + index,
-            date: 1736380700 + index,
-            text: `Message ${index}`,
-            from: { id: 1, is_bot: false, first_name: "Nora" },
-          } as Message,
-        });
-      }
-
-      const lines = (await readFile(persistedPath, "utf-8")).trim().split("\n");
-      expect(lines).toHaveLength(3);
-      expect(
-        lines.map((line) => {
-          const entry = JSON.parse(line) as {
-            node: { sourceMessage: { message_id: number } };
-          };
-          return entry.node.sourceMessage.message_id;
-        }),
-      ).toEqual([9204, 9205, 9206]);
-    } finally {
-      await rm(persistedPath, { force: true });
-    }
-  });
-
-  it("loads mixed legacy array caches and rewrites them as line-delimited entries", async () => {
-    const storePath = `/tmp/openclaw-telegram-message-cache-legacy-${process.pid}-${Date.now()}.json`;
-    const persistedPath = resolveTelegramMessageCachePath(storePath);
-    await rm(persistedPath, { force: true });
-    try {
-      const legacyEntries = [
-        persistedCacheEntry(35033, "ocdbg-5818 one"),
-        persistedCacheEntry(35034, "ocdbg-5818 two"),
-        persistedCacheEntry(35035, "ocdbg-5818 three"),
-      ];
-      const appendedEntries = [
-        persistedCacheEntry(35036, "ocdbg-5818 four"),
-        persistedCacheEntry(35037, "ocdbg-5818 five"),
-      ];
-      await writeFile(
-        persistedPath,
-        `${JSON.stringify(legacyEntries)}${appendedEntries.map((entry) => JSON.stringify(entry)).join("\n")}\n`,
-      );
-
-      const cache = createTelegramMessageCache({ persistedPath });
-
-      expect(
-        cache
-          .around({
-            accountId: "default",
-            chatId: 7,
-            messageId: "35035",
-            before: 2,
-            after: 2,
-          })
-          .map((entry) => entry.messageId),
-      ).toEqual(["35033", "35034", "35035", "35036", "35037"]);
-
-      const canonical = await readFile(persistedPath, "utf-8");
-      expect(canonical.startsWith("[")).toBe(false);
-      const lines = canonical.trim().split("\n");
-      expect(lines).toHaveLength(5);
-      expect(
-        lines.map((line) => {
-          const entry = JSON.parse(line) as PersistedCacheEntry;
-          return entry.node.sourceMessage.message_id;
-        }),
-      ).toEqual([35033, 35034, 35035, 35036, 35037]);
-    } finally {
-      await rm(persistedPath, { force: true });
-    }
-  });
-
-  it("returns recent chat messages before the current message", () => {
-    const cache = createTelegramMessageCache();
-    for (const id of [41, 42, 43, 44]) {
-      cache.record({
-        accountId: "default",
-        chatId: 7,
-        threadId: 100,
-        msg: {
-          chat: { id: 7, type: "supergroup", title: "Ops" },
-          message_thread_id: 100,
-          message_id: id,
-          date: 1736380700 + id,
-          text: `live message ${id}`,
-          from: { id, is_bot: false, first_name: `User ${id}` },
-        } as Message,
-      });
-    }
-    cache.record({
-      accountId: "default",
-      chatId: 7,
-      threadId: 200,
-      msg: {
-        chat: { id: 7, type: "supergroup", title: "Ops" },
-        message_thread_id: 200,
-        message_id: 142,
-        date: 1736380743,
-        text: "different topic",
-        from: { id: 99, is_bot: false, first_name: "Other" },
-      } as Message,
-    });
-
-    expect(
-      cache
-        .recentBefore({
-          accountId: "default",
-          chatId: 7,
-          threadId: 100,
-          messageId: "44",
-          limit: 2,
-        })
-        .map((entry) => entry.messageId),
-    ).toEqual(["42", "43"]);
-  });
-
-  it("returns nearby messages around a stale reply target", () => {
-    const cache = createTelegramMessageCache();
-    for (const id of [100, 101, 102, 200, 201]) {
-      cache.record({
-        accountId: "default",
-        chatId: 7,
-        msg: {
-          chat: { id: 7, type: "group", title: "Ops" },
-          message_id: id,
-          date: 1736380700 + id,
-          text: `message ${id}`,
-          from: { id, is_bot: false, first_name: `User ${id}` },
-        } as Message,
-      });
-    }
-
-    expect(
-      cache
-        .around({
-          accountId: "default",
-          chatId: 7,
-          messageId: "101",
-          before: 1,
-          after: 1,
-        })
-        .map((entry) => entry.messageId),
-    ).toEqual(["100", "101", "102"]);
-  });
-
-  it("selects reply targets referenced by the current local window", () => {
-    const cache = createTelegramMessageCache();
-    for (const id of [33867, 33868, 33869]) {
-      cache.record({
-        accountId: "default",
-        chatId: 7,
-        msg: {
-          chat: { id: 7, type: "group", title: "Ops" },
-          message_id: id,
-          date: 1736380000 + id,
-          text: `old context ${id}`,
-          from: { id, is_bot: false, first_name: `Old ${id}` },
-        } as Message,
-      });
-    }
-    for (let id = 34460; id <= 34475; id++) {
-      cache.record({
-        accountId: "default",
-        chatId: 7,
-        msg: {
-          chat: { id: 7, type: "group", title: "Ops" },
-          message_id: id,
-          date: 1736380000 + id,
-          text: `recent context ${id}`,
-          from: { id, is_bot: false, first_name: `Recent ${id}` },
-        } as Message,
-      });
-    }
-    cache.record({
-      accountId: "default",
-      chatId: 7,
-      msg: {
-        chat: { id: 7, type: "group", title: "Ops" },
-        message_id: 34476,
-        date: 1736380000 + 34476,
-        text: "@HamVerBot what about now",
-        from: { id: 34476, is_bot: false, first_name: "Ayaan" },
-        reply_to_message: {
-          chat: { id: 7, type: "group", title: "Ops" },
-          message_id: 33868,
-          date: 1736380000 + 33868,
-          text: "old context 33868",
-          from: { id: 33868, is_bot: false, first_name: "Old 33868" },
-        } as Message["reply_to_message"],
-      } as Message,
-    });
-    cache.record({
-      accountId: "default",
-      chatId: 7,
-      msg: {
-        chat: { id: 7, type: "group", title: "Ops" },
-        message_id: 34477,
-        date: 1736380000 + 34477,
-        text: "Show me raw input",
-        from: { id: 34477, is_bot: false, first_name: "Ayaan" },
-      } as Message,
-    });
-
-    const context = buildTelegramConversationContext({
-      cache,
-      accountId: "default",
-      chatId: 7,
-      messageId: "34477",
-      replyChainNodes: [],
-      recentLimit: 10,
-      replyTargetWindowSize: 1,
-    });
-
-    expect(context.map((entry) => entry.node.messageId)).toEqual([
-      "33867",
-      "33868",
-      "33869",
-      "34467",
-      "34468",
-      "34469",
-      "34470",
-      "34471",
-      "34472",
-      "34473",
-      "34474",
-      "34475",
-      "34476",
+    expect(await replyChain(reference(-1002, 9), chat.id)).toEqual([]);
+    expect(await replyChain(reference(chat.id, 8), chat.id)).toEqual([]);
+    expect(await replyChain(reference(chat.id, 9), chat.id)).toMatchObject([
+      { messageId: "9", body: "Local body" },
     ]);
-    expect(context.find((entry) => entry.node.messageId === "33868")?.isReplyTarget).toBe(true);
-    expect(context.find((entry) => entry.node.messageId === "34477")).toBeUndefined();
   });
 
-  it("does not select messages before the latest session reset command", () => {
-    const cache = createTelegramMessageCache();
-    const beforeSession = Date.parse("2026-05-10T12:40:00.000Z");
-    const sessionStartedAt = Date.parse("2026-05-10T17:30:43.980Z");
-    const afterSession = Date.parse("2026-05-11T23:36:00.000Z");
-    const staleInstruction = "okay so we just flip in openclaw? if yes do it up";
-    const record = (params: {
-      id: number;
-      text: string;
-      timestampMs: number;
-      replyTo?: { id: number; text: string; timestampMs: number };
-    }) =>
-      cache.record({
-        accountId: "default",
-        chatId: 7,
-        threadId: 22534,
-        msg: {
-          chat: { id: 7, type: "supergroup", title: "Ops", is_forum: true },
-          message_thread_id: 22534,
-          message_id: params.id,
-          date: Math.floor(params.timestampMs / 1000),
-          text: params.text,
-          from: { id: params.id, is_bot: false, first_name: "Requester" },
-          ...(params.replyTo
-            ? {
-                reply_to_message: {
-                  chat: { id: 7, type: "supergroup", title: "Ops", is_forum: true },
-                  message_thread_id: 22534,
-                  message_id: params.replyTo.id,
-                  date: Math.floor(params.replyTo.timestampMs / 1000),
-                  text: params.replyTo.text,
-                  from: { id: params.replyTo.id, is_bot: false, first_name: "Requester" },
-                } as Message["reply_to_message"],
-              }
-            : {}),
-        } as Message,
-      });
-
-    record({ id: 84669, text: "earlier topic setup", timestampMs: beforeSession - 1000 });
-    record({ id: 84670, text: staleInstruction, timestampMs: beforeSession });
-    record({ id: 84671, text: "old reply context", timestampMs: beforeSession + 1000 });
-    record({ id: 85000, text: "/new", timestampMs: sessionStartedAt });
-    record({
-      id: 87183,
-      text: "post-reset context",
-      timestampMs: afterSession - 60_000,
-      replyTo: { id: 84670, text: staleInstruction, timestampMs: beforeSession },
+  it("prefers exact stored ancestors over stale embedded content and topic metadata", async () => {
+    await record(
+      message(8, "Ada", {
+        caption: "Corrected photo",
+        photo: photo("photo-2"),
+        edit_date: 1_736_380_720,
+      }),
+      { providerObservedThread: { scope: "none" } },
+    );
+    const stale = reply(8, "Ada", message(7, "Lin", { text: "Stale ancestry" }), {
+      caption: "Stale photo",
+      photo: photo("photo-1"),
+      message_thread_id: 77,
     });
-    record({ id: 87184, text: "how does this determine stability?", timestampMs: afterSession });
-
-    const replyChainNodes = buildTelegramReplyChain({
-      cache,
-      accountId: "default",
-      chatId: 7,
-      msg: {
-        chat: { id: 7, type: "supergroup", title: "Ops", is_forum: true },
-        message_thread_id: 22534,
-        message_id: 87185,
-        date: Math.floor(afterSession / 1000) + 30,
-        text: "follow up",
-        from: { id: 87185, is_bot: false, first_name: "Requester" },
-        reply_to_message: {
-          chat: { id: 7, type: "supergroup", title: "Ops", is_forum: true },
-          message_thread_id: 22534,
-          message_id: 84670,
-          date: Math.floor(beforeSession / 1000),
-          text: staleInstruction,
-          from: { id: 84670, is_bot: false, first_name: "Requester" },
-        } as Message["reply_to_message"],
-      } as Message,
+    const chain = await replyChain(
+      reply(10, "Grace", reply(9, "Lin", stale), { message_thread_id: 77 }),
+    );
+    expect(chain.map((node) => node.messageId)).toEqual(["9", "8"]);
+    expect(chain[1]).toMatchObject({
+      body: "Corrected photo",
+      mediaRef: "telegram:file/photo-2",
     });
-
-    const context = buildTelegramConversationContext({
-      cache,
-      accountId: "default",
-      chatId: 7,
-      messageId: "87185",
-      threadId: 22534,
-      replyChainNodes,
-      recentLimit: 10,
-      replyTargetWindowSize: 1,
-    });
-
-    expect(context.map((entry) => entry.node.messageId)).toEqual(["87183", "87184"]);
-    expect(context.map((entry) => entry.node.body)).not.toContain(staleInstruction);
+    expect(chain[1]?.threadId).toBeUndefined();
+    expect(chain[1]?.replyToId).toBeUndefined();
   });
 
-  it("does not select messages before the persisted session start when the reset command is absent", () => {
-    const cache = createTelegramMessageCache();
-    const beforeSession = Date.parse("2026-05-10T12:40:00.000Z");
-    const sessionStartedAt = Date.parse("2026-05-10T17:30:43.127Z");
-    const afterSession = Date.parse("2026-05-11T23:36:00.000Z");
-    const staleInstruction = "okay so we just flip in openclaw? if yes do it up";
-    const record = (params: {
-      id: number;
-      text: string;
-      timestampMs: number;
-      replyTo?: { id: number; text: string; timestampMs: number };
-    }) =>
-      cache.record({
-        accountId: "default",
-        chatId: -1001234567890,
-        threadId: 22534,
-        msg: {
-          chat: {
-            id: -1001234567890,
-            type: "supergroup",
-            title: "Ops",
-            is_forum: true,
-          },
-          message_thread_id: 22534,
-          message_id: params.id,
-          date: Math.floor(params.timestampMs / 1000),
-          text: params.text,
-          from: { id: 101, is_bot: false, first_name: "Requester" },
-          ...(params.replyTo
-            ? {
-                reply_to_message: {
-                  chat: {
-                    id: -1001234567890,
-                    type: "supergroup",
-                    title: "Ops",
-                    is_forum: true,
-                  },
-                  message_thread_id: 22534,
-                  message_id: params.replyTo.id,
-                  date: Math.floor(params.replyTo.timestampMs / 1000),
-                  text: params.replyTo.text,
-                  from: { id: 101, is_bot: false, first_name: "Requester" },
-                } as Message["reply_to_message"],
-              }
-            : {}),
-        } as Message,
+  it("does not borrow local message identities from cross-chat embedded replies", async () => {
+    await record(message(8, "Ada", { text: "Unrelated local message" }));
+    const foreign = message(8, "Ada", {
+      chat: { id: -1002, type: "supergroup", title: "Other chat" },
+      text: "Foreign snapshot",
+    });
+    const chain = await replyChain(reply(10, "Grace", reply(9, "Lin", foreign)));
+    expect(chain.map((node) => node.messageId)).toEqual(["9"]);
+  });
+
+  it("treats the forum topic service link as no reply and stops ancestry before it", async () => {
+    const forum = { id: -1003, type: "supergroup", title: "Forum", is_forum: true };
+    const topicRoot = message(202, "Ada", {
+      chat: forum,
+      message_thread_id: 202,
+      forum_topic_created: { name: "Models", icon_color: 7_322_096 },
+    });
+    const inTopic = (id: number, fields: Record<string, unknown>) =>
+      message(id, "Ada", {
+        chat: forum,
+        message_thread_id: 202,
+        is_topic_message: true,
+        ...fields,
       });
-
-    record({
-      id: 84649,
-      text: "tools.toolSearch: true",
-      timestampMs: beforeSession - 5 * 60_000,
-    });
-    record({ id: 84670, text: staleInstruction, timestampMs: beforeSession });
-    record({ id: 87184, text: "how does this determine stability?", timestampMs: afterSession });
-    const current = record({
-      id: 87227,
-      text: "what config change?",
-      timestampMs: afterSession + 2 * 60 * 60_000,
-      replyTo: { id: 84670, text: staleInstruction, timestampMs: beforeSession },
-    })?.sourceMessage;
-    if (!current) {
-      throw new Error("expected current Telegram message");
-    }
-
-    const replyChainNodes = buildTelegramReplyChain({
-      cache,
-      accountId: "default",
-      chatId: -1001234567890,
-      msg: current,
-    });
-    const context = buildTelegramConversationContext({
-      cache,
-      accountId: "default",
-      chatId: -1001234567890,
-      messageId: "87227",
-      threadId: 22534,
-      replyChainNodes,
-      recentLimit: 10,
-      replyTargetWindowSize: 1,
-      minTimestampMs: sessionStartedAt,
+    const earlier = botMessage(250, "Earlier answer", {
+      chat: forum,
+      message_thread_id: 202,
+      is_topic_message: true,
+      reply_to_message: topicRoot,
     });
 
-    expect(context.map((entry) => entry.node.messageId)).toEqual(["87184"]);
-    expect(context.map((entry) => entry.node.body)).not.toContain(staleInstruction);
-    expect(context.map((entry) => entry.node.body)).not.toContain("tools.toolSearch: true");
+    expect(
+      await replyChain(inTopic(300, { text: "Plain", reply_to_message: topicRoot }), forum.id),
+    ).toEqual([]);
+    const chain = await replyChain(
+      inTopic(301, { text: "About that", reply_to_message: earlier }),
+      forum.id,
+    );
+    expect(chain.map((node) => node.messageId)).toEqual(["250"]);
+  });
+
+  it("persists prompt-context projection provenance across cache restart", async () => {
+    const marker = projection("assistant-projection-restart");
+    const text = "  indented\nnext  \n";
+    const live = await record(botMessage(9125, text), {
+      botUserId: 999,
+      promptContextProjection: marker,
+    });
+    expect(live.body).toBe(text);
+
+    reopen();
+    const reloaded = await get("9125");
+    expect(reloaded?.body).toBe(text);
+    expectProjection(reloaded, marker);
+
+    const editedText = "Edited projection";
+    const edited = await record(botMessage(9125, editedText, { edit_date: 1_736_380_730 }));
+    const expected = {
+      body: editedText,
+      promptContextProjectionMarker: { kind: "valid", projection: marker },
+    };
+    expect(edited).toMatchObject(expected);
+    expect(await reloadGet("9125")).toMatchObject(expected);
+    await updateRow("9125", { promptContextProjection: { ...marker, partIndex: -1 } });
+    reopen();
+    expectProjection(await get("9125"), marker, "invalid");
+
+    await record(botMessage(9125, "Edited malformed projection", { edit_date: 1_736_380_731 }));
+    expect((await store.lookup(key("9125")))?.promptContextProjection).toEqual({
+      transcriptMessageId: marker.transcriptMessageId,
+    });
+
+    expectProjection(await reloadGet("9125"), marker, "invalid");
+  });
+
+  it("recognizes projected messages sent on behalf of a Telegram Business account", async () => {
+    const marker = projection("assistant-business-projection");
+    const businessMessage = message(9128, "Business User", {
+      text: "Business reply",
+      from: sender(700, "Business User"),
+      sender_business_bot: sender(42, "OpenClaw", true),
+    });
+    expectProjection(
+      await record(businessMessage, { botUserId: 42, promptContextProjection: marker }),
+      marker,
+    );
+    expectProjection(await reloadGet("9128"), marker);
+
+    await updateRow("9128", { botUserId: 99 });
+    expect((await reloadGet("9128"))?.promptContextProjectionMarker).toBeUndefined();
+  });
+
+  it.each([
+    ["projected row first", ["projected", "parent"]],
+    ["embedding parent first", ["parent", "projected"]],
+  ])("keeps projected bot provenance when hydrating $0", async (_name, order) => {
+    const marker = projection("assistant-embedded-order");
+    const bot = botMessage(9130, "Projected answer");
+    const values: Record<string, PersistedValue> = {
+      projected: { version: 1, sourceMessage: bot, promptContextProjection: marker },
+      parent: { version: 1, sourceMessage: reply(9131, "Nora", bot) },
+    };
+    importPluginStateEntriesForDoctorForTests(
+      "telegram",
+      fixture.options(),
+      order.map((name, index) => {
+        const value = values[name]!;
+        return { key: key(String(value.sourceMessage.message_id)), value, createdAt: 1000 + index };
+      }),
+    );
+
+    expectProjection(await get("9130"), marker);
+  });
+
+  it("ignores persisted projection metadata on inbound messages", async () => {
+    await store.register(key("9140"), {
+      version: 1,
+      sourceMessage: message(9140, "Nora", { text: "Inbound text" }),
+      promptContextProjection: projection("must-not-be-trusted"),
+    });
+
+    expect((await get("9140"))?.promptContextProjectionMarker).toBeUndefined();
+  });
+
+  it("ignores unversioned cache rows without rewriting them", async () => {
+    const persisted = {
+      sourceMessage: botMessage(9126, "Pre-projection state message"),
+      promptContextProjection: projection("must-not-be-inferred"),
+      threadBinding: { kind: "provider-observed-v1", threadId: "77" },
+      threadId: "77",
+    };
+    await store.register(key("9126"), persisted);
+
+    reopen();
+    await expect(get("9126")).resolves.toBeNull();
+    await expect(store.lookup(key("9126"))).resolves.toEqual(persisted);
+  });
+
+  it("does not partially parse malformed persisted thread ids", async () => {
+    await record(message(9126, "Nora", { date: 1_736_389_126, text: "State topic message" }), {
+      threadId: 100,
+    });
+
+    await updateRow("9126", { threadId: "0x64" });
+
+    reopen();
+    expect(
+      await cache.recentBefore({ accountId, chatId, messageId: "9127", threadId: 100, limit: 10 }),
+    ).toEqual([]);
+  });
+
+  it("does not use unsafe message ids as recent-before cutoffs", async () => {
+    await record(message(9124, "Nora", { date: 1_736_380_700, text: "State message" }));
+    expect(
+      await cache.recentBefore({ accountId, chatId, messageId: "9007199254740992", limit: 10 }),
+    ).toEqual([]);
   });
 });

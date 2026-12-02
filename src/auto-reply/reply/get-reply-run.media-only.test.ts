@@ -1,53 +1,277 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { importFreshModule } from "openclaw/plugin-sdk/test-fixtures";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  clearActiveEmbeddedRun,
-  setActiveEmbeddedRun,
-} from "../../agents/pi-embedded-runner/runs.js";
+  executeQueuedFollowupTurnForTest,
+  getFollowupTurnTestState,
+  resetFollowupTurnTestState,
+} from "./followup-turn-execution.test-support.js";
+import "./get-reply-run.runtime-mocks.test-support.js";
+
+// Queue admission and channel policy have their own coverage; this seam exercises cron custody through ingress and drain.
+vi.mock("./reply-tool-authority.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./reply-tool-authority.js")>()),
+  prepareReplyRunToolAuthority: () => ({
+    fingerprint: async () => "isolated-channel-owner",
+    release: () => {},
+  }),
+}));
+import { expectDefined } from "@openclaw/normalization-core";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import * as runFixtures from "../../agents/admitted-run-context.test-support.js";
+import { splitExtraSystemPrompt } from "../../agents/internal-runtime-context.js";
+import { createCronTool } from "../../agents/tools/cron-tool.js";
+import {
+  getGatewayToolCallerIdentity,
+  withGatewayToolCallerIdentity,
+} from "../../agents/tools/gateway-caller-context.js";
+import * as gatewayModule from "../../agents/tools/gateway.js";
+import { clearRuntimeConfigSnapshot, setRuntimeConfigSnapshot } from "../../config/config.js";
 import type { SessionEntry } from "../../config/sessions.js";
-import { createReplyOperation } from "./reply-run-registry.js";
+import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
+import { replaceSessionEntry } from "../../config/sessions/session-accessor.sqlite-entry.js";
+import type { AgentRuntimeIdentity } from "../../gateway/agent-runtime-identity-token.js";
+import {
+  getCronManagementAuthority,
+  getCronManagementChannelRequester,
+  withCronManagementGrant,
+} from "../../gateway/cron-creator-authority-grant.js";
+import {
+  claimAgentRunDelegatedAuthority,
+  releaseAgentRunDelegatedAuthority,
+} from "../../infra/agent-run-registry.js";
+import {
+  enqueueSystemEvent,
+  peekSystemEventEntries,
+  resetSystemEventsForTest,
+} from "../../infra/system-events.js";
+import { MESSAGE_TOOL_ONLY_DELIVERY_HINT } from "../../plugin-sdk/message-tool-delivery-hints.js";
+import { createReplyOperation } from "../../sessions/session-controller.js";
+import {
+  beginSessionEffect,
+  captureSessionTarget,
+} from "../../sessions/session-controller.lifecycle.js";
+import { reserveSessionControllerSource } from "../../sessions/session-controller.mailbox.js";
+import * as sessionNativeRuntime from "../../sessions/session-controller.native-runtime.js";
+import * as sessionQueries from "../../sessions/session-controller.queries.js";
+import { testing as controllerTesting } from "../../sessions/session-controller.test-support.js";
+import { prepareSessionParticipantInput } from "../../sessions/session-participant-input.js";
+import { normalizeSessionDeliveryState } from "../../utils/delivery-context.shared.js";
+import { hasControlCommand } from "../command-detection.js";
+import { runReplyAgent } from "./agent-runner-run.js";
+import {
+  loadAgentRunnerRuntime,
+  loadEmbeddedAgentRuntime,
+  loadSessionUpdatesRuntime,
+} from "./get-reply-run-helpers.js";
+import { runPreparedReply } from "./get-reply-run.js";
+import {
+  bindOwnerIngress,
+  createOwnerIngress,
+} from "./get-reply-run.owner-ingress.test-support.js";
+import { registerPendingRequesterAuthorityCases } from "./get-reply-run.requester-authority.test-support.js";
+import { registerSteeringIntentProducerCases } from "./get-reply-run.steering-intent.test-support.js";
+import { registerSystemEventAdmissionCases } from "./get-reply-run.system-event-admission.test-support.js";
+import {
+  activatePreparedRun,
+  baseParams,
+  cleanupPreparedReplyFixtures,
+  createInboundBody,
+  jsonContext,
+  createInboundTurn,
+  createPreparedReplyTurn as turn,
+  createSessionBody,
+  createSessionTurn,
+  createProviderSurface,
+  createTelegramGroupSession,
+  ownerParams,
+  nonReasoningModelState,
+  preparedTarget,
+  resetPreparedReplySessionStore,
+} from "./get-reply-run.test-support.js";
+import { buildGroupIntro, buildSourceConversationContext } from "./groups.js";
+import {
+  buildInboundMetaSystemPrompt,
+  buildInboundUserContextPrefix,
+  resolveInboundUserContextPromptJoiner,
+} from "./inbound-meta.js";
+import { prepareReplyConversation } from "./prompt-session-context.js";
+import { enqueueFollowupRun, scheduleFollowupDrain } from "./queue.js";
+import { getExistingFollowupQueue, clearFollowupQueue } from "./queue/state.js";
+import { resolveFollowupAbortSignal, type FollowupRun } from "./queue/types.js";
+import { bindReplySourceInput } from "./reply-source-binding.js";
+import { drainFormattedSystemEvents } from "./session-system-events.js";
+import {
+  createSourceReplyDeliveryRuntime,
+  readSourceReplyDeliveryRuntime,
+  type SourceReplyDeliveryRuntimeOptions,
+} from "./source-reply-delivery-runtime.js";
+import { buildChannelSourceTurnId } from "./source-turn-id.js";
+import { withReplySystemEventContext } from "./system-event-session-key.js";
 
 vi.mock("../../agents/auth-profiles/session-override.js", () => ({
-  resolveSessionAuthProfileOverride: vi.fn().mockResolvedValue(undefined),
+  resolveSessionAuthSelection: vi.fn().mockResolvedValue(undefined),
 }));
 
-vi.mock("../../agents/pi-embedded.runtime.js", () => ({
-  abortEmbeddedPiRun: vi.fn().mockReturnValue(false),
-  isEmbeddedPiRunActive: vi.fn().mockReturnValue(false),
-  isEmbeddedPiRunStreaming: vi.fn().mockReturnValue(false),
-  resolveActiveEmbeddedRunSessionId: vi.fn().mockReturnValue(undefined),
-  resolveEmbeddedSessionLane: vi.fn().mockReturnValue("session:session-key"),
-  waitForEmbeddedPiRunEnd: vi.fn().mockResolvedValue(true),
+vi.mock("../../agents/embedded-agent.runtime.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../agents/embedded-agent.runtime.js")>()),
+  abortEmbeddedAgentRun: vi.fn().mockReturnValue(false),
+
+  resolveActiveEmbeddedRunSessionIdBySessionFile: vi.fn().mockReturnValue(undefined),
+}));
+
+vi.mock("../../sessions/session-controller.native-runtime.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../sessions/session-controller.native-runtime.js")>()),
+  waitForSessionRunEnd: vi.fn().mockResolvedValue(true),
+}));
+
+vi.mock("../../sessions/session-controller.queries.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../sessions/session-controller.queries.js")>()),
+  isSessionRunActive: vi.fn().mockReturnValue(false),
+  resolveActiveSessionRunId: vi.fn().mockReturnValue(undefined),
+}));
+
+vi.mock("../../agents/harness/hook-helpers.js", () => ({
+  runAgentHarnessBeforeMessageWriteHook: vi.fn((params: { message: unknown }) => params.message),
+}));
+
+// Harness selection and built-in execution are owned by their focused suites. These tests keep
+// the real visible-reply policy resolver while supplying its default delivery metadata.
+const envMockState = vi.hoisted(() => ({ fastTestRuntime: true }));
+
+vi.mock("../../infra/env.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../infra/env.js")>()),
+  isFastTestRuntimeEnv: () => envMockState.fastTestRuntime,
+}));
+
+// Provider profile discovery is owned by thinking.test.ts. Keep the real thinking-policy
+// projection here while preventing an unrelated active-plugin and public-artifact graph load.
+vi.mock("../../plugins/provider-thinking.js", () => ({
+  resolveEffectiveThinkingProfile: () => undefined,
+}));
+
+// mock-isolation: ingress cases provide config policy without loading active channel or subagent state.
+vi.mock("../../agents/agent-tools.policy.js", () => ({
+  resolveEffectiveToolPolicy: (params: {
+    config?: { tools?: { allow?: string[]; deny?: string[] } };
+  }) => ({
+    globalPolicy: params.config?.tools
+      ? { allow: params.config.tools.allow, deny: params.config.tools.deny }
+      : undefined,
+    globalProviderPolicy: undefined,
+    agentPolicy: undefined,
+    agentProviderPolicy: undefined,
+    profile: undefined,
+    providerProfile: undefined,
+    profileAlsoAllow: undefined,
+    providerProfileAlsoAllow: undefined,
+  }),
+  resolveGroupToolPolicy: () => undefined,
+  resolveInheritedToolPolicyForSession: () => undefined,
+  resolveSubagentToolPolicyForSession: () => undefined,
+}));
+
+vi.mock("../../agents/subagents/spawn/subagent-capabilities.js", () => ({
+  isSubagentEnvelopeSession: vi.fn().mockReturnValue(false),
+  resolveSubagentCapabilityStore: vi.fn().mockReturnValue(undefined),
+}));
+
+const resolveAgentHarnessDeliveryDefaultsMock = vi.hoisted(() =>
+  vi.fn((_params: { provider: string; modelId?: string }) => ({})),
+);
+vi.mock("../../agents/harness/selection-decision.js", () => ({
+  resolveAgentHarnessDeliveryDefaults: resolveAgentHarnessDeliveryDefaultsMock,
+}));
+
+// Keep the facade contract for real directive normalization; isolate only
+// the three catalog/selection operations that this run-orchestration suite owns.
+vi.mock("../../agents/model-selection.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../agents/model-selection.js")>()),
+  buildModelAliasIndex: vi.fn(() => ({ byAlias: new Map(), byKey: new Map() })),
+  resolveDefaultModelForAgent: vi.fn(() => ({ provider: "anthropic", model: "claude-opus-4-1" })),
+  resolveModelRefFromString: vi.fn(() => undefined),
+}));
+
+// mock-isolation: fixture runtime overrides must not discover installed host harnesses.
+vi.mock("../../agents/session-runtime-compat.js", () => ({
+  resolveSessionRuntimeOverrideForProvider: vi.fn(() => undefined),
+}));
+
+// Provider policy projection belongs to its adapter and provider-local suites. These tests
+// exercise prepared reply orchestration and supply their own model/thinking facts.
+vi.mock("../../plugins/provider-policy-surface.js", () => ({
+  resolveDirectBundledProviderPolicySurface: () => null,
+  resolveTrustedExternalProviderPolicySurface: () => null,
 }));
 
 vi.mock("../../config/sessions/group.js", () => ({
   resolveGroupSessionKey: vi.fn().mockReturnValue(undefined),
 }));
 
-vi.mock("../../config/sessions/paths.js", () => ({
-  resolveSessionFilePath: vi.fn().mockReturnValue("/tmp/session.jsonl"),
-  resolveSessionFilePathOptions: vi.fn().mockReturnValue({}),
-}));
-
-const storeRuntimeLoads = vi.hoisted(() => vi.fn());
-const updateSessionStore = vi.hoisted(() => vi.fn());
-
-vi.mock("../../config/sessions/store.runtime.js", () => {
-  storeRuntimeLoads();
+vi.mock("../../config/sessions/paths.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../config/sessions/paths.js")>();
   return {
-    updateSessionStore,
+    ...actual,
+    resolveSessionFilePathCore: vi.fn().mockReturnValue("/tmp/session.jsonl"),
+    resolveSessionFilePathOptions: vi.fn().mockReturnValue({}),
+    resolveSessionStorePathCore: vi.fn().mockReturnValue("/tmp/session-store"),
   };
 });
+
+const loadSessionEntryMock = vi.hoisted(() => vi.fn());
+vi.mock("../../gateway/session-sharing-preparation.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../../gateway/session-sharing-preparation.js")>();
+  return {
+    ...actual,
+    prepareSessionMutationFacts: async (params: { sessionKey: string; agentId: string }) => {
+      let active = true;
+      const target = {
+        agentId: params.agentId,
+        canonicalKey: params.sessionKey,
+        storeKey: params.sessionKey,
+        storeKeys: [params.sessionKey],
+        storePath: "/synthetic/requester.sqlite",
+      };
+      return {
+        storageTarget: target,
+        bindCreation: vi.fn(),
+        readCurrent: () => {
+          if (!active) {
+            throw new Error("Requester session facts retired");
+          }
+          const entry = loadSessionEntryMock();
+          return { target: entry ? { ...target, entry } : null, membership: new Set() };
+        },
+        release: () => {
+          active = false;
+        },
+      };
+    },
+  };
+});
+const updateAmbientTranscriptWatermarkMock = vi.hoisted(() => vi.fn().mockResolvedValue(null));
+
+vi.mock("../../config/sessions/session-accessor.js", () => ({
+  listSessionEntriesCore: vi.fn().mockReturnValue([]),
+  loadSessionEntry: loadSessionEntryMock,
+  loadSessionEntryReadOnly: loadSessionEntryMock,
+  patchSessionEntryCore: vi.fn(),
+  persistSessionTranscriptTurn: vi.fn(),
+}));
+
+vi.mock("../../config/sessions/session-entry-read-runtime.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../config/sessions/session-entry-read-runtime.js")>()),
+  readSessionEntryInWorker: async (...args: unknown[]) => loadSessionEntryMock(...args),
+}));
+
+vi.mock("../../config/sessions/ambient-transcript-watermark.js", () => ({
+  updateAmbientTranscriptWatermark: updateAmbientTranscriptWatermarkMock,
+}));
 
 vi.mock("../../globals.js", () => ({
   logVerbose: vi.fn(),
 }));
 
-vi.mock("../../process/command-queue.js", () => ({
-  clearCommandLane: vi.fn().mockReturnValue(0),
+vi.mock("../../process/command-queue.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../process/command-queue.js")>()),
   getQueueSize: vi.fn().mockReturnValue(0),
 }));
 
@@ -56,7 +280,7 @@ vi.mock(import("../../routing/session-key.js"), async (importOriginal) => {
   return {
     ...actual,
     normalizeMainKey: () => "main",
-    normalizeAgentId: (id: string | undefined | null) => id ?? "default",
+    normalizeAgentId: vi.fn((id: string | undefined | null) => id ?? "default"),
   };
 });
 
@@ -68,38 +292,27 @@ vi.mock("../command-detection.js", () => ({
   hasControlCommand: vi.fn().mockReturnValue(false),
 }));
 
-vi.mock("./agent-runner.runtime.js", () => ({
-  runReplyAgent: vi.fn().mockResolvedValue({ text: "ok" }),
+const resolveCurrentTurnImagesMock = vi.hoisted(() => vi.fn().mockResolvedValue({}));
+vi.mock("./current-turn-images.js", () => ({
+  resolveCurrentTurnImages: resolveCurrentTurnImagesMock,
 }));
 
-vi.mock("./body.js", () => ({
-  applySessionHints: vi.fn().mockImplementation(async ({ baseBody }) => baseBody),
+vi.mock("./get-reply-fast-path.js", () => ({
+  shouldUseReplyFastTestRuntime: vi.fn().mockReturnValue(false),
 }));
 
-vi.mock("./groups.js", () => ({
-  buildDirectChatContext: vi.fn().mockReturnValue(""),
+vi.mock("./groups.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./groups.js")>()),
+  buildSourceConversationContext: vi.fn().mockReturnValue(""),
   buildGroupIntro: vi.fn().mockReturnValue(""),
-  buildGroupChatContext: vi.fn().mockReturnValue(""),
-  resolveGroupSilentReplyBehavior: vi.fn(
-    (params: {
-      sessionEntry?: SessionEntry;
-      defaultActivation: "always" | "mention";
-      silentReplyPolicy?: "allow" | "disallow";
-    }) => {
-      const activation = params.sessionEntry?.groupActivation ?? params.defaultActivation;
-      const canUseSilentReply = params.silentReplyPolicy !== "disallow";
-      return {
-        activation,
-        canUseSilentReply,
-        allowEmptyAssistantReplyAsSilent: params.silentReplyPolicy === "allow",
-      };
-    },
-  ),
 }));
 
-vi.mock("./inbound-meta.js", () => ({
+vi.mock("./inbound-meta.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./inbound-meta.js")>()),
   buildInboundMetaSystemPrompt: vi.fn().mockReturnValue(""),
   buildInboundUserContextPrefix: vi.fn().mockReturnValue(""),
+  formatActiveGoalContext: vi.fn().mockReturnValue(undefined),
+  refreshActiveGoalContext: (context: unknown) => context,
   resolveInboundUserContextPromptJoiner: vi.fn().mockReturnValue(undefined),
 }));
 
@@ -107,215 +320,495 @@ vi.mock("./queue/settings-runtime.js", () => ({
   resolveQueueSettings: vi.fn().mockReturnValue({ mode: "steer" }),
 }));
 
-vi.mock("./route-reply.runtime.js", () => ({
-  routeReply: vi.fn(),
-}));
-
-vi.mock("./session-updates.runtime.js", () => ({
-  ensureSkillSnapshot: vi.fn().mockImplementation(async ({ sessionEntry, systemSent }) => ({
-    sessionEntry,
-    systemSent,
-    skillsSnapshot: undefined,
-  })),
-}));
-
 vi.mock("./session-system-events.js", () => ({
   drainFormattedSystemEvents: vi.fn().mockResolvedValue(undefined),
-  drainFormattedSystemEventBlock: vi.fn().mockResolvedValue(undefined),
 }));
 
-vi.mock("./typing-mode.js", () => ({
+// mock-isolation: reply orchestration uses fixture model overrides without opening host session stores.
+vi.mock("../../sessions/stored-model-overrides.js", () => {
+  return {
+    resolveStoredModelOverride: vi.fn(() => null),
+    resolveStoredModelOverrideAsync: async () => null,
+  };
+});
+
+vi.mock("./session-reset-prompt.js", () => ({
+  resolveBareResetBootstrapFileAccess: vi.fn().mockReturnValue(false),
+  resolveBareSessionResetPromptState: vi.fn().mockResolvedValue({
+    bootstrapMode: "none",
+    prompt: "A new session was started via /new or /reset.",
+    shouldPrependStartupContext: true,
+  }),
+}));
+
+vi.mock("./typing-mode.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./typing-mode.js")>()),
   resolveTypingMode: vi.fn().mockReturnValue("off"),
 }));
 
-let runPreparedReply: typeof import("./get-reply-run.js").runPreparedReply;
-let runReplyAgent: typeof import("./agent-runner.runtime.js").runReplyAgent;
-let routeReply: typeof import("./route-reply.runtime.js").routeReply;
-let drainFormattedSystemEventBlock: typeof import("./session-system-events.js").drainFormattedSystemEventBlock;
-let resolveTypingMode: typeof import("./typing-mode.js").resolveTypingMode;
-let buildDirectChatContext: typeof import("./groups.js").buildDirectChatContext;
-let buildGroupChatContext: typeof import("./groups.js").buildGroupChatContext;
-let buildInboundUserContextPrefix: typeof import("./inbound-meta.js").buildInboundUserContextPrefix;
-let resolveInboundUserContextPromptJoiner: typeof import("./inbound-meta.js").resolveInboundUserContextPromptJoiner;
-let getActiveReplyRunCount: typeof import("./reply-run-registry.js").getActiveReplyRunCount;
-let replyRunTesting: typeof import("./reply-run-registry.js").__testing;
-let loadScopeCounter = 0;
+const ROOM_EVENT_MESSAGE_TOOL_DIRECTIVE =
+  "Treat this message as observed room activity, not a request. You were not explicitly tagged or mentioned in this room event. Default: stay silent. Only respond if you have something useful, substantial, or important to add. A previous mention or reply is not an invitation to keep talking. To respond visibly, use message(action=send); your final text here stays private either way.";
 
-function createGatewayDrainingError(): Error {
-  const error = new Error("Gateway is draining for restart; new tasks are not accepted");
-  error.name = "GatewayDrainingError";
-  return error;
+type ReplyRunParams = Parameters<typeof runPreparedReply>[0];
+
+async function embeddedRuntime() {
+  return vi.mocked(await import("../../agents/embedded-agent.runtime.js"));
 }
 
-async function loadFreshGetReplyRunModuleForTest() {
-  return await importFreshModule<typeof import("./get-reply-run.js")>(
-    import.meta.url,
-    `./get-reply-run.js?scope=media-only-${loadScopeCounter++}`,
-  );
+async function useQueueMode(mode: "steer" | "collect" | "interrupt" | "followup") {
+  const { resolveQueueSettings } = await import("./queue/settings-runtime.js");
+  vi.mocked(resolveQueueSettings).mockReturnValueOnce({ mode });
 }
 
-function baseParams(
-  overrides: Partial<Parameters<typeof runPreparedReply>[0]> = {},
-): Parameters<typeof runPreparedReply>[0] {
-  return {
-    ctx: {
-      Body: "",
-      RawBody: "",
-      CommandBody: "",
-      ThreadHistoryBody: "Earlier message in this thread",
-      OriginatingChannel: "slack",
-      OriginatingTo: "C123",
-      ChatType: "group",
-    },
-    sessionCtx: {
-      Body: "",
-      BodyStripped: "",
-      ThreadHistoryBody: "Earlier message in this thread",
-      MediaPath: "/tmp/input.png",
-      Provider: "slack",
-      ChatType: "group",
-      OriginatingChannel: "slack",
-      OriginatingTo: "C123",
-    },
-    cfg: { session: {}, channels: {}, agents: { defaults: {} } },
-    agentId: "default",
-    agentDir: "/tmp/agent",
-    agentCfg: {},
-    sessionCfg: {},
-    commandAuthorized: true,
-    command: {
-      surface: "slack",
-      channel: "slack",
-      isAuthorizedSender: true,
-      abortKey: "session-key",
-      ownerList: [],
-      senderIsOwner: false,
-      rawBodyNormalized: "",
-      commandBodyNormalized: "",
-    } as never,
-    commandSource: "",
-    allowTextCommands: true,
-    directives: {
-      hasThinkDirective: false,
-      thinkLevel: undefined,
-    } as never,
-    defaultActivation: "always",
-    resolvedThinkLevel: "high",
-    resolvedVerboseLevel: "off",
-    resolvedReasoningLevel: "off",
-    resolvedElevatedLevel: "off",
-    elevatedEnabled: false,
-    elevatedAllowed: false,
-    blockStreamingEnabled: false,
-    resolvedBlockStreamingBreak: "message_end",
-    modelState: {
-      resolveDefaultThinkingLevel: async () => "medium",
-      resolveThinkingCatalog: async () => [],
-    } as never,
-    provider: "anthropic",
-    model: "claude-opus-4-1",
-    typing: {
-      onReplyStart: vi.fn().mockResolvedValue(undefined),
-      cleanup: vi.fn(),
-    } as never,
-    defaultProvider: "anthropic",
-    defaultModel: "claude-opus-4-1",
-    timeoutMs: 30_000,
-    isNewSession: true,
-    resetTriggered: false,
-    systemSent: true,
+function createOperation(
+  sessionId: string,
+  overrides: Partial<Parameters<typeof createReplyOperation>[0]> = {},
+) {
+  return createReplyOperation({
+    sessionId,
     sessionKey: "session-key",
-    workspaceDir: "/tmp/workspace",
-    abortedLastRun: false,
+    resetTriggered: false,
     ...overrides,
-  };
+  });
 }
 
-function ownerParams(): Parameters<typeof runPreparedReply>[0] {
-  const params = baseParams();
-  params.command = {
-    ...(params.command as Record<string, unknown>),
-    senderIsOwner: true,
-  } as never;
-  return params;
-}
-
-type MockCallSource = {
-  mock: {
-    calls: ReadonlyArray<ReadonlyArray<unknown>>;
-  };
-};
-
-function requireMockCallArg(mock: MockCallSource, label: string, index = 0): unknown {
-  const call = mock.mock.calls[index];
-  if (!call) {
-    throw new Error(`${label} call ${index} missing`);
+async function prepareActiveQueue(
+  mode: "steer" | "collect" | "interrupt" | "followup",
+  overrides?: Partial<Parameters<typeof createReplyOperation>[0]>,
+) {
+  const operation = overrides
+    ? createOperation("active-session", overrides)
+    : activatePreparedRun();
+  if (overrides) {
+    operation.setPhase("running");
   }
-  return call[0];
+  const queueSettings = await import("./queue/settings-runtime.js");
+  const runtime = await embeddedRuntime();
+  vi.mocked(queueSettings.resolveQueueSettings).mockReturnValueOnce({
+    mode,
+    debounceMs: 500,
+    cap: 20,
+    dropPolicy: "summarize",
+  });
+  vi.mocked(sessionQueries.resolveActiveSessionRunId)
+    .mockReturnValueOnce("active-session")
+    .mockReturnValueOnce("active-session");
+  vi.mocked(sessionQueries.isSessionRunActive).mockReturnValueOnce(true);
+  return { runtime, operation };
+}
+
+function runPrepared(overrides: Partial<ReplyRunParams> = {}) {
+  return runPreparedReply(baseParams(overrides));
+}
+
+function createConfig(overrides: Partial<ReplyRunParams["cfg"]> = {}): ReplyRunParams["cfg"] {
+  return { session: {}, channels: {}, agents: { defaults: {} }, ...overrides };
+}
+
+async function useActualSystemEventDrain() {
+  const actual = await vi.importActual<typeof import("./session-system-events.js")>(
+    "./session-system-events.js",
+  );
+  vi.mocked(drainFormattedSystemEvents).mockImplementation(actual.drainFormattedSystemEvents);
 }
 
 function requireRunReplyAgentCall(index = 0) {
-  const call = vi.mocked(runReplyAgent).mock.calls[index]?.[0];
-  if (!call) {
-    throw new Error(`runReplyAgent call ${index} missing`);
-  }
-  return call;
+  return expectDefined(
+    vi.mocked(runReplyAgent).mock.calls.at(index)?.[0],
+    `runReplyAgent call ${index}`,
+  );
 }
 
-function requireLastRunReplyAgentCall() {
-  const calls = vi.mocked(runReplyAgent).mock.calls;
-  const call = calls[calls.length - 1]?.[0];
-  if (!call) {
-    throw new Error("last runReplyAgent call missing");
-  }
-  return call;
+function expectTurnText(call: ReturnType<typeof requireRunReplyAgentCall>, text: string) {
+  expect(call).toMatchObject({
+    commandBody: text,
+    transcriptCommandBody: text,
+    followupRun: { prompt: text, transcriptPrompt: text },
+  });
 }
 
 describe("runPreparedReply media-only handling", () => {
-  const cleanupPaths: string[] = [];
+  describe.each(["followup", "collect"] as const)("queued owner authority: %s", (mode) => {
+    it.each([
+      "owner",
+      "telegram-named-account",
+      "owner-overflow",
+      "owner-batch",
+      "mixed-source-authority",
+      "revoked-before-drain",
+      "configured-owner",
+      "configured-owner-revoked",
+      "discord-owner-alias",
+      "discord-promoted-before-drain",
+      "owner-source-replaced",
+      "without-source-factory",
+      "maintenance-copy",
 
+      "room-event",
+      "foreign-defaults",
+      "internal",
+      "replay",
+      "spawned",
+      "non-owner",
+    ] as const)(
+      "retains the actual channel owner ingress through queued execution: %s",
+      async (kind) => {
+        resetFollowupTurnTestState();
+        const promoted = kind === "discord-promoted-before-drain";
+        const refreshOwner = promoted || kind === "owner-source-replaced";
+        const channel = kind === "discord-owner-alias" || promoted ? "discord" : "telegram";
+        const params = createOwnerIngress(
+          kind,
+          channel,
+          "list all automations",
+          "original-ingress",
+        );
+        const key = expectDefined(params.sessionKey, "queued execution session key");
+        const cfg = {
+          commands: { ownerAllowFrom: [`${channel}:${promoted ? "other" : "owner-1"}`] },
+        };
+        setRuntimeConfigSnapshot(cfg);
+        let current = !promoted;
+        let capturedOpts: ReplyRunParams["opts"];
+        let scope: unknown;
+        const scopes: unknown[] = [];
+        let queuedCapability: NonNullable<ReplyRunParams["opts"]>["cronCreatorAuthorityCapability"];
+        let executionError: unknown;
+        const queuedSources: FollowupRun[] = [];
+        const executedPrompts: string[] = [];
+        let completedRuns = 0;
+        vi.mocked(runReplyAgent).mockImplementationOnce(async ({ followupRun, opts }) => {
+          capturedOpts = opts;
+          if (refreshOwner) {
+            // The synthetic queued admission below needs the session a real admission initializes.
+            await replaceSessionEntry(
+              { agentId: "default", sessionKey: key, storePath: resolveSessionStorePathCore() },
+              { sessionId: followupRun.run.sessionId, updatedAt: 1 },
+            );
+          }
+          if (kind === "without-source-factory") {
+            followupRun.createChannelCronAuthority = undefined;
+          }
+          if (kind === "maintenance-copy") {
+            followupRun.run.senderIsOwner = false;
+          }
+          const count =
+            kind === "owner-overflow"
+              ? 3
+              : ["owner-batch", "mixed-source-authority"].includes(kind)
+                ? 2
+                : 1;
+          const settings = {
+            mode,
+            debounceMs: 0,
+            cap: kind === "owner-overflow" ? 1 : 20,
+            dropPolicy: "summarize" as const,
+          };
+          for (let index = 0; index < count; index++) {
+            const source = {
+              ...followupRun,
+              // Each synthetic queued ingress owns a fresh source, not the seed turn's claim.
+              controllerInput: undefined,
+              controllerClaim: undefined,
+              turnAdoptionLifecycle: undefined,
+              sourceTurnId: `source-${index}`,
+              messageId: `source-${index}`,
+            };
+            if (kind === "mixed-source-authority" && index === 1) {
+              source.createChannelCronAuthority = undefined;
+            }
+            expect(enqueueFollowupRun(key, source, settings, "none", undefined, false)).toBe(true);
+            queuedSources.push(source);
+          }
+          return undefined;
+        });
+        getFollowupTurnTestState().execute.mockImplementation(async (queued) => {
+          executedPrompts.push(queued.commandBody);
+          queuedCapability = queued.opts.cronCreatorAuthorityCapability;
+          const instance = { runId: queued.opts.runId, instanceId: "isolated-queued-instance" };
+          const authority = claimAgentRunDelegatedAuthority(instance);
+          const identity: AgentRuntimeIdentity = {
+            kind: "agentRuntime",
+            agentId: "default",
+            sessionKey: "session-key",
+            operationalRunInstance: instance,
+            delegatedAuthority: { kind: "local", ...authority },
+          };
+          try {
+            await withGatewayToolCallerIdentity(
+              { ...identity, approvalAuthority: authority },
+              async () => {
+                using _ = vi
+                  .spyOn(gatewayModule, "callGatewayTool")
+                  .mockImplementation(async <T>(method: string) => {
+                    const grant = getGatewayToolCallerIdentity()?.cronManagementGrant;
+                    return grant
+                      ? withCronManagementGrant(grant, identity, method, async () => {
+                          getCronManagementAuthority(identity)!();
+                          expect(getCronManagementChannelRequester(identity)).toEqual(
+                            channel === "discord" || channel === "telegram"
+                              ? {
+                                  version: 1,
+                                  channel,
+                                  accountId: kind === "telegram-named-account" ? "work" : "default",
+                                  senderId:
+                                    kind === "discord-owner-alias" ? "transport-alias" : "owner-1",
+                                }
+                              : undefined,
+                          );
+                          return { jobs: [], total: 0, hasMore: false } as T;
+                        })
+                      : ({ jobs: [], total: 0, hasMore: false } as T);
+                  });
+                const options = { runId: instance.runId, agentSessionKey: "session-key" };
+                const tool = createCronTool(options);
+                const { details } = await tool.execute("list", { action: "list" });
+                expect(details).toMatchObject({ scope: expect.any(String) });
+                // The cron tool's gateway result includes the scope asserted above.
+                const scopedDetails = details as { scope: string };
+                scope = scopedDetails.scope;
+              },
+            );
+            scopes.push(scope);
+            return {
+              runId: instance.runId,
+              outcome: { kind: "rejected", payload: { text: "done" } },
+            };
+          } finally {
+            releaseAgentRunDelegatedAuthority(authority);
+          }
+        });
+        bindOwnerIngress(params, channel, kind, () => current);
+        try {
+          await runPrepared({ ...params, cfg });
+          if (capturedOpts?.cronCreatorAuthorityCapability) {
+            expect(capturedOpts.cronCreatorAuthorityCapability.active).toBe(false);
+          }
+          if (kind === "owner-overflow") {
+            expect(getExistingFollowupQueue(key)?.items).toHaveLength(1);
+            expect(getExistingFollowupQueue(key)?.summarySources).toHaveLength(2);
+          }
+          if (kind === "revoked-before-drain") {
+            current = false;
+          }
+          if (kind === "configured-owner-revoked") {
+            setRuntimeConfigSnapshot({});
+          }
+          if (refreshOwner) {
+            current = false;
+            setRuntimeConfigSnapshot({ commands: { ownerAllowFrom: [`${channel}:owner-1`] } });
+          }
+          scheduleFollowupDrain(key, async (queued) => {
+            try {
+              await executeQueuedFollowupTurnForTest(queued, {
+                runId: `new-queued-execution-${mode}-${kind}-${completedRuns}`,
+                admit: refreshOwner,
+                opts:
+                  kind === "foreign-defaults"
+                    ? { ...capturedOpts, runId: "unrelated-run" }
+                    : capturedOpts,
+              });
+              if (refreshOwner) {
+                expect(queued.run.senderIsOwner).toBe(!promoted);
+              }
+            } catch (error) {
+              executionError = error;
+            } finally {
+              completedRuns += 1;
+            }
+          });
+          await Promise.all(
+            queuedSources.map(
+              (source) => expectDefined(source.controllerInput, "queued source").settlement.promise,
+            ),
+          );
+          await vi.waitFor(() => expect(getExistingFollowupQueue(key)).toBeUndefined(), {
+            timeout: 10_000,
+          });
+          expect(executionError).toBeUndefined();
+          if (queuedCapability) {
+            expect(queuedCapability.active).toBe(false);
+          }
+          if (kind === "mixed-source-authority") {
+            expect(scopes).toEqual(["gateway", "caller"]);
+          }
+          if (kind === "owner-overflow") {
+            expect(executedPrompts).toEqual([
+              "[Queued messages while agent was busy]\n\n---\nQueued #1 (from owner-1)\nlist all automations\n\n---\nQueued #2 (from owner-1)\nlist all automations",
+              "list all automations",
+            ]);
+            expect(scopes).toEqual(["gateway", "gateway"]);
+          }
+          if (kind === "owner-batch") {
+            expect(scopes).toEqual(mode === "collect" ? ["gateway"] : ["gateway", "gateway"]);
+          }
+          expect(scope).toBe(
+            kind === "owner" ||
+              kind === "telegram-named-account" ||
+              kind === "owner-overflow" ||
+              kind === "owner-batch" ||
+              kind === "foreign-defaults" ||
+              kind === "owner-source-replaced"
+              ? "gateway"
+              : "caller",
+          );
+        } finally {
+          clearFollowupQueue(key, "reset");
+          clearRuntimeConfigSnapshot();
+        }
+      },
+    );
+  });
+
+  registerSteeringIntentProducerCases({
+    runPrepared,
+    requireRunReplyAgentCall,
+    activatePreparedRun,
+  });
+
+  registerPendingRequesterAuthorityCases({
+    runPrepared,
+    loadSessionEntryMock,
+    requireRunReplyAgentCall,
+    turn,
+  });
+  it.each([
+    "owner",
+    "owner-alias",
+    "non-owner",
+
+    "room-event",
+    "spawned",
+    "inter-session",
+    "replay",
+  ] as const)(
+    "admits host-bound Discord owner management through the reply ingress and real automation tool: %s",
+    async (kind) => {
+      const runId = "discord-owner-management";
+      const cfg = { commands: { ownerAllowFrom: ["discord:owner-1"] } };
+      const admitted = kind === "owner";
+      setRuntimeConfigSnapshot(cfg);
+      const { operationalRunInstance } = runFixtures.createTestAdmittedRunContext(runId);
+      const authority = claimAgentRunDelegatedAuthority(operationalRunInstance);
+      const identity: AgentRuntimeIdentity = {
+        kind: "agentRuntime",
+        agentId: "default",
+        sessionKey: "agent:default:discord:channel:123",
+        operationalRunInstance,
+        delegatedAuthority: { kind: "local", ...authority },
+      };
+      const calls: string[] = [];
+      vi.mocked(runReplyAgent).mockImplementationOnce(async ({ opts }) => {
+        await withGatewayToolCallerIdentity(
+          { ...identity, approvalAuthority: authority },
+          async () => {
+            using _ = vi
+              .spyOn(gatewayModule, "callGatewayTool")
+              .mockImplementation(async <T>(method: string) => {
+                const grant = getGatewayToolCallerIdentity()?.cronManagementGrant;
+                if (!admitted) {
+                  expect(grant).toBeUndefined();
+                  calls.push("restricted");
+                  return { jobs: [], total: 0, hasMore: false } as T;
+                }
+                expect(grant, "configured owner must receive a management grant").toBeDefined();
+                return await withCronManagementGrant(grant!, identity, method, async () => {
+                  const assertActive = getCronManagementAuthority(identity)!;
+                  assertActive();
+                  await Promise.resolve();
+                  assertActive();
+                  calls.push(method);
+                  return { jobs: [], total: 0, hasMore: false } as T;
+                });
+              });
+            const options = { runId: opts?.runId, agentSessionKey: identity.sessionKey };
+            const tool = createCronTool(options);
+            await tool.execute("list", { action: "list" });
+          },
+        );
+        return undefined;
+      });
+      const params = createOwnerIngress(kind, "discord", "list automations", runId);
+      bindOwnerIngress(params, "discord", kind);
+      try {
+        await runPrepared({ ...params, cfg });
+        expect(calls).toEqual(admitted ? ["cron.list"] : ["restricted"]);
+      } finally {
+        releaseAgentRunDelegatedAuthority(authority);
+        clearRuntimeConfigSnapshot();
+      }
+    },
+  );
   beforeAll(async () => {
-    ({ runPreparedReply } = await import("./get-reply-run.js"));
-    ({ runReplyAgent } = await import("./agent-runner.runtime.js"));
-    ({ routeReply } = await import("./route-reply.runtime.js"));
-    ({ drainFormattedSystemEventBlock } = await import("./session-system-events.js"));
-    ({ resolveTypingMode } = await import("./typing-mode.js"));
-    ({ buildDirectChatContext, buildGroupChatContext } = await import("./groups.js"));
-    ({ buildInboundUserContextPrefix, resolveInboundUserContextPromptJoiner } =
-      await import("./inbound-meta.js"));
-    ({ __testing: replyRunTesting, getActiveReplyRunCount } =
-      await import("./reply-run-registry.js"));
+    // Preload the runtime seams directly so test setup does not need a synthetic
+    // reply turn with registry and session side effects.
+    await Promise.all([
+      loadEmbeddedAgentRuntime(),
+      loadAgentRunnerRuntime(),
+      loadSessionUpdatesRuntime(),
+    ]);
+  });
+
+  it("loads workspace skills and runs in the visible child's managed worktree", async () => {
+    const params = baseParams({
+      sessionKey: "agent:default:dashboard:worktree-session",
+      workspaceDir: "/tmp/agent-workspace",
+      sessionEntry: {
+        sessionId: "session-1",
+        updatedAt: Date.now(),
+        spawnedBy: "agent:default:main",
+        spawnedCwd: "/tmp/session-worktree",
+        worktree: {
+          id: "worktree-1",
+          branch: "openclaw/worktree-1",
+          repoRoot: "/tmp/project",
+          canonicalWorkspaceDir: "/tmp/project/packages/app",
+        },
+      },
+    });
+    envMockState.fastTestRuntime = false;
+    try {
+      await runPreparedReply(params);
+      const { ensureSkillSnapshot } = await loadSessionUpdatesRuntime();
+      expect(ensureSkillSnapshot).toHaveBeenCalledWith(
+        expect.objectContaining({
+          workspaceDir: "/tmp/agent-workspace",
+          executionWorkspaceDir: "/tmp/session-worktree",
+        }),
+      );
+    } finally {
+      envMockState.fastTestRuntime = true;
+    }
+    expect(requireRunReplyAgentCall().followupRun.run.workspaceDir).toBe("/tmp/session-worktree");
   });
 
   beforeEach(async () => {
-    storeRuntimeLoads.mockClear();
-    updateSessionStore.mockReset();
+    loadSessionEntryMock.mockReset();
     vi.clearAllMocks();
-    replyRunTesting.resetReplyRunRegistry();
+    resetPreparedReplySessionStore();
+    vi.mocked(buildSourceConversationContext).mockReturnValue("");
+    vi.mocked(buildGroupIntro).mockReturnValue("");
+    vi.mocked(buildInboundUserContextPrefix).mockReset().mockReturnValue("");
+    vi.mocked(resolveInboundUserContextPromptJoiner).mockReturnValue(undefined);
+    vi.mocked(hasControlCommand).mockReturnValue(false);
+    resolveCurrentTurnImagesMock.mockReset().mockResolvedValue({});
+    controllerTesting.resetSessionControllerForTest();
   });
 
-  afterEach(() => {
-    const paths = cleanupPaths.splice(0);
-    return Promise.all(paths.map((entry) => rm(entry, { recursive: true, force: true })));
-  });
-
-  it("does not load session store runtime on module import", async () => {
-    await loadFreshGetReplyRunModuleForTest();
-
-    expect(storeRuntimeLoads).not.toHaveBeenCalled();
+  afterEach(async () => {
+    await cleanupPreparedReplyFixtures();
+    vi.useRealTimers();
+    resetSystemEventsForTest();
   });
 
   it("passes approved elevated defaults to the runner", async () => {
-    await runPreparedReply(
-      baseParams({
-        resolvedElevatedLevel: "on",
-        elevatedEnabled: true,
-        elevatedAllowed: true,
-      }),
-    );
+    await runPrepared({
+      resolvedElevatedLevel: "on",
+      elevatedEnabled: true,
+      elevatedAllowed: true,
+    });
 
-    const call = requireRunReplyAgentCall();
-    expect(call.followupRun.run.bashElevated).toEqual({
+    expect(requireRunReplyAgentCall().followupRun.run.bashElevated).toEqual({
       enabled: true,
       allowed: true,
       defaultLevel: "on",
@@ -323,513 +816,360 @@ describe("runPreparedReply media-only handling", () => {
     });
   });
 
-  it("propagates non-visible assistant silence for group runs", async () => {
-    await runPreparedReply(baseParams());
+  it("carries exec state with the current turn and keeps the persistent prompt stable", async () => {
+    const directTurn = turn("hello", {
+      ...createProviderSurface("discord"),
+      ChatType: "direct",
+      GroupSystemPrompt: "Persistent policy.",
+    });
+    await runPrepared({
+      ...directTurn,
+      execOverrides: { host: "gateway", security: "full", ask: "always", node: "worker-1" },
+      resolvedElevatedLevel: "on",
+      elevatedEnabled: true,
+      elevatedAllowed: true,
+    });
+    await runPrepared({ ...directTurn, resolvedElevatedLevel: "off" });
 
-    let call = requireLastRunReplyAgentCall();
-    expect(call?.followupRun.run.allowEmptyAssistantReplyAsSilent).toBe(true);
-
-    await runPreparedReply(
-      baseParams({
-        defaultActivation: "mention",
-      }),
-    );
-
-    call = requireLastRunReplyAgentCall();
-    expect(call?.followupRun.run.allowEmptyAssistantReplyAsSilent).toBe(true);
-  });
-
-  it("keeps empty-assistant silence disabled for direct runs by default", async () => {
-    await runPreparedReply(
-      baseParams({
-        ctx: {
-          Body: "",
-          RawBody: "",
-          CommandBody: "",
-          ThreadHistoryBody: "Earlier direct message",
-          OriginatingChannel: "slack",
-          OriginatingTo: "D123",
-          ChatType: "direct",
-        },
-        sessionCtx: {
-          Body: "",
-          BodyStripped: "",
-          ThreadHistoryBody: "Earlier direct message",
-          MediaPath: "/tmp/input.png",
-          Provider: "slack",
-          ChatType: "direct",
-          OriginatingChannel: "slack",
-          OriginatingTo: "D123",
-        },
-      }),
-    );
-
-    const call = requireLastRunReplyAgentCall();
-    expect(call?.followupRun.run.allowEmptyAssistantReplyAsSilent).toBe(false);
-  });
-
-  it("passes message-tool-only delivery into direct chat prompt context", async () => {
-    await runPreparedReply(
-      baseParams({
-        opts: { sourceReplyDeliveryMode: "message_tool_only" },
-        ctx: {
-          Body: "yo",
-          RawBody: "yo",
-          CommandBody: "yo",
-          ThreadHistoryBody: "Earlier direct message",
-          OriginatingChannel: "telegram",
-          OriginatingTo: "telegram-direct-test-id",
-          ChatType: "direct",
-        },
-        sessionCtx: {
-          Body: "yo",
-          BodyStripped: "yo",
-          ThreadHistoryBody: "Earlier direct message",
-          MediaPath: "/tmp/input.png",
-          Provider: "telegram",
-          ChatType: "direct",
-          OriginatingChannel: "telegram",
-          OriginatingTo: "telegram-direct-test-id",
-        },
-      }),
-    );
-
-    expect(buildDirectChatContext).toHaveBeenCalledTimes(1);
-    const directContextParams = requireMockCallArg(
-      vi.mocked(buildDirectChatContext),
-      "direct chat context",
-    ) as {
-      sessionCtx?: { Provider?: string; ChatType?: string };
-      sourceReplyDeliveryMode?: string;
-    };
-    expect(directContextParams?.sessionCtx?.Provider).toBe("telegram");
-    expect(directContextParams?.sessionCtx?.ChatType).toBe("direct");
-    expect(directContextParams?.sourceReplyDeliveryMode).toBe("message_tool_only");
-    expect(buildInboundUserContextPrefix).toHaveBeenCalledWith(
-      {
-        Body: "yo",
-        BodyStripped: "yo",
-        ThreadHistoryBody: "Earlier direct message",
-        MediaPath: "/tmp/input.png",
-        Provider: "telegram",
-        ChatType: "direct",
-        OriginatingChannel: "telegram",
-        OriginatingTo: "telegram-direct-test-id",
-        InboundHistory: undefined,
-        ThreadStarterBody: undefined,
-      },
-      expect.anything(),
-      { sourceReplyDeliveryMode: "message_tool_only" },
+    const execRun = requireRunReplyAgentCall(0).followupRun.run;
+    const plainRun = requireRunReplyAgentCall(1).followupRun.run;
+    const execPrompt = splitExtraSystemPrompt(execRun);
+    const hint = [
+      "## Current Exec Session State",
+      "Current session exec defaults: host=gateway security=full ask=always node=worker-1.",
+      "Current elevated level: on.",
+      "If the user asks to run a command, use the current exec state above. Do not assume a prior denial still applies after `/exec` or `/elevated` changed.",
+    ].join("\n");
+    expect(execPrompt.turn).toBe(hint);
+    expect(execPrompt.persistent).toBe("Persistent policy.");
+    expect(splitExtraSystemPrompt(plainRun)).toEqual({
+      persistent: "Persistent policy.",
+      turn: undefined,
+    });
+    expect(execRun.cliSessionBindingFacts?.extraSystemPromptStatic).toBe(
+      `Persistent policy.\n\n${hint}`,
     );
   });
 
-  it.each(["direct", "dm"] as const)(
-    "does not propagate empty-assistant silence for %s runs",
-    async (chatType) => {
-      await runPreparedReply(
-        baseParams({
-          ctx: {
-            Body: "",
-            RawBody: "",
-            CommandBody: "",
-            ThreadHistoryBody: "Earlier direct message",
-            OriginatingChannel: "slack",
-            OriginatingTo: "D123",
-            ChatType: chatType,
-          },
-          sessionCtx: {
-            Body: "",
-            BodyStripped: "",
-            ThreadHistoryBody: "Earlier direct message",
-            MediaPath: "/tmp/input.png",
-            Provider: "slack",
-            ChatType: chatType,
-            OriginatingChannel: "slack",
-            OriginatingTo: "D123",
-          },
-          cfg: {
-            session: {},
-            channels: {},
-            agents: {},
-          },
-        }),
-      );
-
-      const call = requireLastRunReplyAgentCall();
-      expect(call?.followupRun.run.allowEmptyAssistantReplyAsSilent).toBe(false);
+  it.each(["explicit", "stored"] as const)(
+    "validates %s thinking while preserving the stored preference",
+    async (source) => {
+      const sessionEntry: SessionEntry = {
+        sessionId: "session-thinking",
+        sessionFile: "/tmp/session-thinking.jsonl",
+        thinkingLevel: "high",
+        updatedAt: 1,
+      };
+      const sessionStore = { "session-key": sessionEntry };
+      const result = await runPrepared({
+        provider: "openai",
+        model: "chat-latest",
+        modelState: nonReasoningModelState(),
+        ...(source === "explicit"
+          ? { resolvedThinkLevel: "xhigh", opts: { thinkingLevelOverride: "xhigh" } }
+          : {
+              resolvedThinkLevel: "high",
+              sessionEntry,
+              sessionStore,
+              storePath: "/tmp/openclaw-sessions.json",
+            }),
+      });
+      if (source === "explicit") {
+        expect(Array.isArray(result) ? undefined : result?.text).toContain(
+          'Thinking level "xhigh" is not supported',
+        );
+        expect(runReplyAgent).not.toHaveBeenCalled();
+      } else {
+        expect(requireRunReplyAgentCall().followupRun.run.thinkLevel).toBe("high");
+        expect(sessionEntry.thinkingLevel).toBe("high");
+        expect(sessionStore["session-key"]?.thinkingLevel).toBe("high");
+      }
     },
   );
 
-  it("does not borrow target-session silence for native commands sent from direct chats", async () => {
-    await runPreparedReply(
-      baseParams({
-        sessionKey: "agent:main:telegram:group:target",
-        ctx: {
-          Body: "",
-          RawBody: "",
-          CommandBody: "",
-          ThreadHistoryBody: "Earlier direct message",
-          OriginatingChannel: "telegram",
-          OriginatingTo: "D123",
-          ChatType: "direct",
-          CommandSource: "native",
-          SessionKey: "agent:main:telegram:direct:source",
-          CommandTargetSessionKey: "agent:main:telegram:group:target",
+  it.each([
+    ["off", "low"],
+    ["low", "low"],
+    ["high", "high"],
+  ] as const)(
+    "resolves Talk preference %s against the selected consult model",
+    async (requested, expected) => {
+      const catalog = [
+        {
+          provider: "anthropic",
+          id: "claude-opus-5-5",
+          name: "Claude Opus",
+          reasoning: true,
+          compat: { thinkingLevels: ["low", "medium", "high"], defaultThinkingLevel: "medium" },
         },
-        sessionCtx: {
-          Body: "",
-          BodyStripped: "",
-          ThreadHistoryBody: "Earlier direct message",
-          MediaPath: "/tmp/input.png",
-          Provider: "telegram",
-          ChatType: "direct",
-          OriginatingChannel: "telegram",
-          OriginatingTo: "D123",
-          CommandSource: "native",
-          SessionKey: "agent:main:telegram:direct:source",
-          CommandTargetSessionKey: "agent:main:telegram:group:target",
+      ];
+      await runPrepared({
+        provider: "anthropic",
+        model: "claude-opus-5-5",
+        modelState: {
+          ...nonReasoningModelState(),
+          allowedModelCatalog: catalog,
+          resolveThinkingCatalog: async () => catalog,
         },
+        resolvedThinkLevel: requested,
+        opts: { thinkingLevelOverride: requested, normalizeThinkingLevelOverride: true },
+      });
+      const run = requireRunReplyAgentCall().followupRun.run;
+      expect(run.thinkLevel).toBe(expected);
+      expect(run.thinkLevelOverride).toBe(requested);
+    },
+  );
+
+  it("does not clamp inherited thinking without a Talk override", async () => {
+    await runPrepared({
+      provider: "openai",
+      model: "chat-latest",
+      modelState: nonReasoningModelState(),
+      resolvedThinkLevel: "high",
+      opts: { normalizeThinkingLevelOverride: true },
+    });
+    const run = requireRunReplyAgentCall().followupRun.run;
+    expect(run.thinkLevel).toBe("high");
+    expect(run.thinkLevelOverride).toBeUndefined();
+  });
+
+  it("projects prepared embedded prompt variants without changing CLI session guidance", async () => {
+    vi.mocked(buildInboundMetaSystemPrompt).mockReturnValueOnce("Inbound metadata.");
+    vi.mocked(buildSourceConversationContext).mockImplementation(
+      ({ sourceReplyDeliveryMode }) => `direct:${sourceReplyDeliveryMode ?? "automatic"}`,
+    );
+    await runPrepared({
+      opts: {
+        sourceReplyDeliveryMode: "message_tool_only",
+        sourceReplyDeliveryModeOrigin: "runtime_default",
+      } as NonNullable<ReplyRunParams["opts"]> & SourceReplyDeliveryRuntimeOptions,
+      ...turn("hello", {
+        ...createProviderSurface("discord"),
+        ChatType: "direct",
+        GroupSystemPrompt: "Persistent policy.",
       }),
+    });
+
+    const { run } = requireRunReplyAgentCall(-1).followupRun;
+    const initialTurnContext = { start: 0, text: "Inbound metadata.\n\ndirect:message_tool_only" };
+    const automaticTurnContext = { start: 0, text: "Inbound metadata.\n\ndirect:automatic" };
+    const staticPrompt = "direct:message_tool_only\n\nPersistent policy.";
+    const persistentSuffix = "\n\nPersistent policy.\n\npost-compaction refresh";
+    const sourceReplyDeliveryRuntime = readSourceReplyDeliveryRuntime(run);
+    expect(run.extraSystemPrompt).toBe(`${initialTurnContext.text}\n\nPersistent policy.`);
+    expect(run.extraSystemPromptTurnContext).toEqual(initialTurnContext);
+    expect(run.extraSystemPromptStatic).toBe(staticPrompt);
+    run.extraSystemPrompt += "\n\npost-compaction refresh";
+    sourceReplyDeliveryRuntime?.applyMode(run, "automatic");
+    expect(run.extraSystemPrompt).toBe(`${initialTurnContext.text}${persistentSuffix}`);
+    expect(run.extraSystemPromptTurnContext).toEqual(initialTurnContext);
+    sourceReplyDeliveryRuntime?.applyPreparedMode(run, "automatic");
+    expect(sourceReplyDeliveryRuntime?.currentMode).toBe("automatic");
+    expect(run.extraSystemPrompt).toBe(`${automaticTurnContext.text}${persistentSuffix}`);
+    expect(run.extraSystemPromptTurnContext).toEqual(automaticTurnContext);
+    expect(run.extraSystemPromptStatic).toBe(staticPrompt);
+    sourceReplyDeliveryRuntime?.applyPreparedMode(run, "message_tool_only");
+    expect(run.extraSystemPrompt).toBe(`${initialTurnContext.text}${persistentSuffix}`);
+    expect(run.extraSystemPromptTurnContext).toEqual(initialTurnContext);
+    expect(run.cliSessionBindingFacts).toEqual({
+      extraSystemPromptStatic: staticPrompt,
+      sourceReplyDeliveryMode: "message_tool_only",
+    });
+  });
+
+  it("replaces only the bound delivery prompt component", () => {
+    const repeatedPrefix = "same guidance\n\nindependent context\n\n";
+    const run = { extraSystemPrompt: `${repeatedPrefix}same guidance\n\nlater context` };
+    const runtime = createSourceReplyDeliveryRuntime({
+      origin: "runtime_default",
+      initialMode: "message_tool_only",
+      projections: [run],
+      promptComponentByMode: {
+        automatic: "automatic guidance",
+        message_tool_only: "same guidance",
+      },
+      promptComponentOffset: repeatedPrefix.length,
+    });
+
+    runtime.applyPreparedMode(run, "automatic");
+    expect(run.extraSystemPrompt).toBe(`${repeatedPrefix}automatic guidance\n\nlater context`);
+
+    const absent = { extraSystemPrompt: "independent context only" };
+    createSourceReplyDeliveryRuntime({
+      origin: "runtime_default",
+      initialMode: "message_tool_only",
+      projections: [absent],
+      promptComponentByMode: {
+        automatic: "automatic guidance",
+        message_tool_only: "missing guidance",
+      },
+      promptComponentOffset: undefined,
+    }).applyPreparedMode(absent, "automatic");
+    expect(absent.extraSystemPrompt).toBe("independent context only");
+
+    const empty = { extraSystemPrompt: "independent context only" };
+    createSourceReplyDeliveryRuntime({
+      origin: "runtime_default",
+      initialMode: "message_tool_only",
+      projections: [empty],
+      promptComponentByMode: { automatic: "", message_tool_only: "" },
+      promptComponentOffset: undefined,
+    }).applyPreparedMode(empty, "automatic");
+    expect(empty.extraSystemPrompt).toBe("independent context only");
+  });
+
+  it("keeps addressed message-tool delivery hints out of persisted transcript rows", async () => {
+    vi.mocked(buildInboundUserContextPrefix).mockReturnValueOnce(
+      "Current message:\nchat_id=-100123\ninbound_event_kind: user_request",
     );
 
-    const call = requireLastRunReplyAgentCall();
-    expect(call?.followupRun.run.allowEmptyAssistantReplyAsSilent).toBe(false);
+    await runPrepared({
+      opts: { sourceReplyDeliveryMode: "message_tool_only" },
+      ...turn(
+        "@bot please answer here",
+        { OriginatingChannel: "telegram", OriginatingTo: "-100123", ChatType: "group" },
+        {
+          BodyStripped: "please answer here",
+          Provider: "telegram",
+          InboundEventKind: "user_request",
+        },
+        { CommandBody: "please answer here" },
+      ),
+    });
+
+    const call = requireRunReplyAgentCall(-1);
+    expectTurnText(call, "please answer here");
+    expect(call.followupRun.currentInboundContext?.text).toBe(
+      [
+        "Current message:\nchat_id=-100123\ninbound_event_kind: user_request",
+        MESSAGE_TOOL_ONLY_DELIVERY_HINT,
+      ].join("\n\n"),
+    );
+    const persistedUserMessage = call.followupRun.userTurnTranscriptRecorder?.message;
+    if (!persistedUserMessage) {
+      throw new Error("persisted user turn message missing");
+    }
+    expect(persistedUserMessage).toMatchObject({ role: "user", content: "please answer here" });
+    expect(persistedUserMessage.content).not.toContain(MESSAGE_TOOL_ONLY_DELIVERY_HINT);
   });
 
-  it("allows media-only prompts and preserves thread context in queued followups", async () => {
-    const result = await runPreparedReply(baseParams());
-    expect(result).toEqual({ text: "ok" });
-
-    const call = requireRunReplyAgentCall();
-    expect(call.followupRun.prompt).toContain("[Thread history - for context]");
-    expect(call.followupRun.prompt).toContain("Earlier message in this thread");
-    expect(call.followupRun.prompt).toContain("[User sent media without caption]");
-  });
-
-  it.each([
-    "discord",
-    "telegram",
-    "slack",
-    "whatsapp",
-    "signal",
-    "imessage",
-    "matrix",
-    "msteams",
-    "webchat",
-  ] as const)("enables default same-turn steering for active %s runs", async (channel) => {
-    const queueSettings = await import("./queue/settings-runtime.js");
-    const piRuntime = await import("../../agents/pi-embedded.runtime.js");
-    vi.mocked(queueSettings.resolveQueueSettings).mockReturnValueOnce({
-      mode: "steer",
-      debounceMs: 500,
-      cap: 20,
-      dropPolicy: "summarize",
-    });
-    vi.mocked(piRuntime.resolveActiveEmbeddedRunSessionId)
-      .mockReturnValueOnce("active-session")
-      .mockReturnValueOnce("active-session");
-    vi.mocked(piRuntime.isEmbeddedPiRunActive).mockReturnValueOnce(true);
-    vi.mocked(piRuntime.isEmbeddedPiRunStreaming).mockReturnValueOnce(true);
-
-    const params = baseParams({
-      sessionKey: `agent:main:${channel}:direct:steer-smoke`,
-    });
-    params.ctx = {
-      ...params.ctx,
-      Provider: channel,
-      OriginatingChannel: channel,
-      OriginatingTo: `${channel}-target`,
-      ChatType: "direct",
-    } as never;
-    params.sessionCtx = {
-      ...params.sessionCtx,
-      Provider: channel,
-      OriginatingChannel: channel,
-      OriginatingTo: `${channel}-target`,
-      ChatType: "direct",
-    } as never;
-    params.command = {
-      ...(params.command as Record<string, unknown>),
-      surface: channel,
-      channel,
-    } as never;
+  it("persists pure media turns without the model-facing placeholder", async () => {
+    const params = baseParams();
+    params.ctx.ThreadHistoryBody = undefined;
+    params.ctx.media = [{ path: "/tmp/input.png" }];
+    params.sessionCtx.ThreadHistoryBody = undefined;
 
     await runPreparedReply(params);
 
-    expect(queueSettings.resolveQueueSettings).toHaveBeenCalledWith(
-      expect.objectContaining({ channel }),
-    );
-    const call = vi.mocked(runReplyAgent).mock.calls.at(-1)?.[0];
-    expect(call).toMatchObject({
-      shouldSteer: true,
-      shouldFollowup: true,
-      isActive: true,
-      isStreaming: true,
-      resolvedQueue: expect.objectContaining({ mode: "steer" }),
+    const { followupRun } = requireRunReplyAgentCall();
+    expect(followupRun.prompt).toContain("[User sent media without caption]");
+    expect(followupRun.userTurnTranscriptRecorder?.message).toMatchObject({
+      role: "user",
+      content: "",
+      __openclaw: { media: [expect.objectContaining({ path: "/tmp/input.png" })] },
     });
-    expect(call?.followupRun.run.messageProvider).toBe(channel);
-    expect(call?.followupRun.originatingChannel).toBe(channel);
   });
 
-  it("keeps thread history context on follow-up turns", async () => {
-    const result = await runPreparedReply(
-      baseParams({
-        isNewSession: false,
-      }),
-    );
-    expect(result).toEqual({ text: "ok" });
-
-    const call = requireRunReplyAgentCall();
-    expect(call.followupRun.prompt).toContain("[Thread history - for context]");
-    expect(call.followupRun.prompt).toContain("Earlier message in this thread");
-  });
-
-  it("falls back to thread starter context on follow-up turns when history is absent", async () => {
-    const result = await runPreparedReply(
-      baseParams({
-        isNewSession: false,
-        ctx: {
-          Body: "",
-          RawBody: "",
-          CommandBody: "",
-          ThreadStarterBody: "starter message",
-          ThreadHistoryBody: undefined,
-          OriginatingChannel: "slack",
-          OriginatingTo: "C123",
-          ChatType: "group",
-        },
-        sessionCtx: {
-          Body: "",
-          BodyStripped: "",
-          ThreadStarterBody: "starter message",
-          ThreadHistoryBody: undefined,
-          MediaPath: "/tmp/input.png",
-          Provider: "slack",
-          ChatType: "group",
-          OriginatingChannel: "slack",
-          OriginatingTo: "C123",
-        },
-      }),
-    );
-    expect(result).toEqual({ text: "ok" });
-
-    const call = requireRunReplyAgentCall();
-    expect(call.followupRun.prompt).toContain("[Thread starter - for context]");
-    expect(call.followupRun.prompt).toContain("starter message");
-  });
-
-  it("prefers thread history over thread starter on follow-up turns", async () => {
-    const result = await runPreparedReply(
-      baseParams({
-        isNewSession: false,
-        ctx: {
-          Body: "",
-          RawBody: "",
-          CommandBody: "",
-          ThreadStarterBody: "starter message",
-          ThreadHistoryBody: "Earlier message in this thread",
-          OriginatingChannel: "slack",
-          OriginatingTo: "C123",
-          ChatType: "group",
-        },
-        sessionCtx: {
-          Body: "",
-          BodyStripped: "",
-          ThreadStarterBody: "starter message",
-          ThreadHistoryBody: "Earlier message in this thread",
-          MediaPath: "/tmp/input.png",
-          Provider: "slack",
-          ChatType: "group",
-          OriginatingChannel: "slack",
-          OriginatingTo: "C123",
-        },
-      }),
-    );
-    expect(result).toEqual({ text: "ok" });
-
-    const call = requireRunReplyAgentCall();
-    expect(call.followupRun.prompt).toContain("[Thread history - for context]");
-    expect(call.followupRun.prompt).not.toContain("[Thread starter - for context]");
-  });
-
-  it("does not duplicate thread starter text with a plain-text prelude", async () => {
-    vi.mocked(buildInboundUserContextPrefix).mockReturnValueOnce(
-      [
-        "Thread starter (untrusted, for context):",
-        "```json",
-        '{"body":"starter message"}',
-        "```",
-      ].join("\n"),
-    );
-
-    const result = await runPreparedReply(
-      baseParams({
-        ctx: {
-          Body: "",
-          RawBody: "",
-          CommandBody: "",
-          ThreadStarterBody: "starter message",
-          OriginatingChannel: "slack",
-          OriginatingTo: "C123",
-          ChatType: "group",
-        },
-        sessionCtx: {
-          Body: "",
-          BodyStripped: "",
-          ThreadStarterBody: "starter message",
-          MediaPath: "/tmp/input.png",
-          Provider: "slack",
-          ChatType: "group",
-          OriginatingChannel: "slack",
-          OriginatingTo: "C123",
-        },
-      }),
-    );
-    expect(result).toEqual({ text: "ok" });
-
-    const call = requireRunReplyAgentCall();
-    expect(call.followupRun.currentInboundContext?.text).toContain(
-      "Thread starter (untrusted, for context):",
-    );
-    expect(call.followupRun.prompt).not.toContain("[Thread starter - for context]");
-  });
-
-  it("returns the empty-body reply when there is no text and no media", async () => {
-    const result = await runPreparedReply(
-      baseParams({
-        ctx: {
-          Body: "",
-          RawBody: "",
-          CommandBody: "",
-        },
-        sessionCtx: {
-          Body: "",
-          BodyStripped: "",
-          Provider: "slack",
-        },
-      }),
-    );
-
-    expect(result).toEqual({
-      text: "I didn't receive any text in your message. Please resend or add a caption.",
+  it("uses the thread starter when history is absent", async () => {
+    const params = baseParams({ isNewSession: false });
+    for (const context of [params.ctx, params.sessionCtx]) {
+      context.ThreadStarterBody = "starter message";
+      context.ThreadHistoryBody = undefined;
+    }
+    await expect(runPreparedReply(params)).resolves.toEqual({ text: "ok" });
+    const { followupRun } = requireRunReplyAgentCall();
+    const context = followupRun.currentInboundContext;
+    expect(context?.text).toContain("[Thread starter - for context]");
+    expect(context?.text).toContain("starter message");
+    expect(context?.fragments).toContainEqual({
+      kind: "conversation-data",
+      text: "[Thread starter - for context]\nstarter message",
     });
-    expect(vi.mocked(runReplyAgent)).not.toHaveBeenCalled();
+    expect(followupRun.prompt).toBe("[User sent media without caption]");
+    expect(followupRun.transcriptPrompt).not.toContain("starter message");
   });
 
-  it("still skips metadata-only turns when inbound context adds chat_id", async () => {
-    vi.mocked(buildInboundUserContextPrefix).mockReturnValueOnce(
-      [
-        "Conversation info (untrusted metadata):",
-        "```json",
-        JSON.stringify({ chat_id: "paperclip:issue:abc" }, null, 2),
-        "```",
-      ].join("\n"),
-    );
-
-    const result = await runPreparedReply(
-      baseParams({
+  it.each([
+    ["disabled text command", "discord", "text-slash", false, true],
+    ["suppressed Gateway command", "webchat", "normal", true, true],
+    ["unauthorized text command", "discord", "text-slash", true, false],
+    ["legacy unauthorized command", "slack", undefined, true, false],
+    ["unauthorized native command", "discord", "native", false, false],
+  ] as const)(
+    "%s preserves the command interpretation boundary",
+    async (_name, channel, kind, enabled, allowed) => {
+      const source = kind === "text-slash" ? "text" : kind === "native" ? "native" : undefined;
+      const body = kind === "normal" ? "/new" : "/model openai/gpt-5.5";
+      const onDeliberateSilentTerminalReply = vi.fn();
+      vi.mocked(hasControlCommand).mockReturnValue(true);
+      const params = baseParams({
         ctx: {
-          Body: "",
-          RawBody: "",
-          CommandBody: "",
+          ...createInboundTurn(body, channel, "direct"),
+          CommandAuthorized: false,
+          ...(kind === "normal" ? { CommandInterpretationSuppressed: true } : {}),
+          ...(source === "native" || source === "text" ? { CommandSource: source } : {}),
+          ...(kind === "normal"
+            ? { CommandTurn: { kind, source: "message", authorized: false, body } }
+            : source
+              ? {
+                  CommandTurn: {
+                    ...(source === "native"
+                      ? { kind: "native" as const, source }
+                      : { kind: "text-slash" as const, source }),
+                    authorized: false,
+                    commandName: "model",
+                    body,
+                  },
+                }
+              : {}),
         },
-        sessionCtx: {
-          Body: "",
-          BodyStripped: "",
-          Provider: "paperclip",
-          OriginatingChannel: "paperclip",
-          OriginatingTo: "paperclip:issue:abc",
-          ChatType: "direct",
+        sessionCtx: createSessionTurn(body, channel, "direct"),
+        commandAuthorized: false,
+        command: {
+          ...baseParams().command,
+          surface: channel,
+          channel,
+          isAuthorizedSender: false,
+          rawBodyNormalized: body,
+          commandBodyNormalized: body,
         },
-      }),
-    );
+        allowTextCommands: enabled,
+        isNewSession: kind === "normal",
+        opts: { onDeliberateSilentTerminalReply },
+      });
+      const result = await runPreparedReply(params);
+      if (allowed) {
+        expect(result).toEqual({ text: "ok" });
+        expect(requireRunReplyAgentCall().followupRun.prompt).toBe(body);
+        expect(onDeliberateSilentTerminalReply).not.toHaveBeenCalled();
+      } else {
+        expect(result).toBeUndefined();
+        expect(runReplyAgent).not.toHaveBeenCalled();
+        expect(onDeliberateSilentTerminalReply).toHaveBeenCalledOnce();
+        expect(params.typing.cleanup).toHaveBeenCalledOnce();
+      }
+    },
+  );
 
-    expect(result).toEqual({
-      text: "I didn't receive any text in your message. Please resend or add a caption.",
-    });
-    expect(vi.mocked(runReplyAgent)).not.toHaveBeenCalled();
-  });
-
-  it("allows pending inbound history to trigger a bare mention turn", async () => {
+  it("rejects blank pending inbound history", async () => {
     vi.mocked(buildInboundUserContextPrefix).mockReturnValueOnce(
-      [
-        "Chat history since last reply (untrusted, for context):",
-        "```json",
-        JSON.stringify(
-          [{ sender: "Alice", timestamp_ms: 1_700_000_000_000, body: "what changed?" }],
-          null,
-          2,
-        ),
-        "```",
-      ].join("\n"),
+      jsonContext("Chat history since last reply:", [
+        { sender: "Alice", timestamp_ms: 1_700_000_000_000, body: "" },
+      ]),
     );
 
-    const result = await runPreparedReply(
-      baseParams({
-        ctx: {
-          Body: "",
-          RawBody: "",
-          CommandBody: "",
-          ChatType: "group",
-          WasMentioned: true,
-        },
-        sessionCtx: {
-          Body: "",
-          BodyStripped: "",
+    const result = await runPrepared({
+      ...turn(
+        "",
+        { ChatType: "group", WasMentioned: true },
+        {
           Provider: "feishu",
           OriginatingChannel: "feishu",
           OriginatingTo: "chat-1",
-          ChatType: "group",
-          WasMentioned: true,
-          InboundHistory: [
-            { sender: "Alice", timestamp: 1_700_000_000_000, body: "what changed?" },
-          ],
-        },
-      }),
-    );
-
-    expect(result).toEqual({ text: "ok" });
-    expect(vi.mocked(runReplyAgent)).toHaveBeenCalledOnce();
-    const call = requireRunReplyAgentCall();
-    expect(call?.followupRun.prompt).toBe("");
-    expect(call?.followupRun.currentInboundContext?.text).toContain(
-      "Chat history since last reply",
-    );
-    expect(call?.followupRun.currentInboundContext?.text).toContain("what changed?");
-    expect(call?.followupRun.prompt).not.toContain("[User sent media without caption]");
-  });
-
-  it("does not treat blank pending inbound history as user input", async () => {
-    vi.mocked(buildInboundUserContextPrefix).mockReturnValueOnce(
-      [
-        "Chat history since last reply (untrusted, for context):",
-        "```json",
-        JSON.stringify([{ sender: "Alice", timestamp_ms: 1_700_000_000_000, body: "" }], null, 2),
-        "```",
-      ].join("\n"),
-    );
-
-    const result = await runPreparedReply(
-      baseParams({
-        ctx: {
-          Body: "",
-          RawBody: "",
-          CommandBody: "",
-          ChatType: "group",
-          WasMentioned: true,
-        },
-        sessionCtx: {
-          Body: "",
-          BodyStripped: "",
-          Provider: "feishu",
-          OriginatingChannel: "feishu",
-          OriginatingTo: "chat-1",
-          ChatType: "group",
-          WasMentioned: true,
           InboundHistory: [{ sender: "Alice", timestamp: 1_700_000_000_000, body: "\u0000  " }],
         },
-      }),
-    );
+      ),
+    });
 
     expect(result).toEqual({
       text: "I didn't receive any text in your message. Please resend or add a caption.",
@@ -839,39 +1179,24 @@ describe("runPreparedReply media-only handling", () => {
 
   it("allows webchat pure-image turns when image content is carried outside MediaPath", async () => {
     vi.mocked(buildInboundUserContextPrefix).mockReturnValueOnce(
-      [
-        "Conversation info (untrusted metadata):",
-        "```json",
-        JSON.stringify({ provider: "webchat", chat_id: "webchat:local" }, null, 2),
-        "```",
-      ].join("\n"),
+      jsonContext("Conversation info:", { provider: "webchat", chat_id: "webchat:local" }),
     );
 
-    const result = await runPreparedReply(
-      baseParams({
-        ctx: {
-          Body: "",
-          RawBody: "",
-          CommandBody: "",
-        },
-        sessionCtx: {
-          Body: "",
-          BodyStripped: "",
+    const result = await runPrepared({
+      ...turn(
+        "",
+        {},
+        {
           Provider: "webchat",
           OriginatingChannel: "webchat",
           OriginatingTo: "webchat:local",
           ChatType: "direct",
         },
-        opts: {
-          images: [
-            {
-              type: "input_image",
-              image_url: "data:image/png;base64,AAAA",
-            },
-          ] as never,
-        },
-      }),
-    );
+      ),
+      opts: {
+        images: [{ type: "input_image", image_url: "data:image/png;base64,AAAA" }] as never,
+      },
+    });
 
     expect(result).toEqual({ text: "ok" });
     expect(vi.mocked(runReplyAgent)).toHaveBeenCalledOnce();
@@ -880,104 +1205,159 @@ describe("runPreparedReply media-only handling", () => {
     expect(call?.followupRun.prompt).toContain("[User sent media without caption]");
   });
 
-  it("hydrates current MediaPaths into queued followup images", async () => {
-    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "openclaw-followup-image-"));
-    cleanupPaths.push(tmpDir);
-    const imagePath = path.join(tmpDir, "inbound.png");
-    await writeFile(
-      imagePath,
-      Buffer.from(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=",
-        "base64",
+  it("normalizes second-based inbound timestamps before preparing user turns", async () => {
+    await runPrepared({
+      ...turn(
+        "timestamped followup",
+        { OriginatingChannel: "whatsapp", OriginatingTo: "+15550001", ChatType: "direct" },
+        { Provider: "whatsapp" },
+        { Timestamp: 1_710_000_000 },
       ),
-    );
+    });
 
-    const result = await runPreparedReply(
-      baseParams({
-        ctx: {
-          Body: "describe this",
-          RawBody: "describe this",
-          CommandBody: "describe this",
-          MediaPaths: [imagePath],
-          MediaTypes: ["image/png"],
-          MediaWorkspaceDir: tmpDir,
-          OriginatingChannel: "discord",
-          OriginatingTo: "C123",
-          ChatType: "group",
+    const call = requireRunReplyAgentCall();
+    expect(call.followupRun.userTurnTranscriptRecorder?.message).toMatchObject({
+      role: "user",
+      content: "timestamped followup",
+      timestamp: 1_710_000_000_000,
+    });
+  });
+
+  it("projects partially hydrated current images into the runner and transcript layout", async () => {
+    const media = () => [
+      { path: "/tmp/described-image.png", contentType: "image/png", workspaceDir: "/tmp" },
+      { path: "/tmp/undescribed-image.png", contentType: "image/png", workspaceDir: "/tmp" },
+    ];
+    const image = {
+      type: "image" as const,
+      data: Buffer.from("second image bytes").toString("base64"),
+      mimeType: "image/png",
+    };
+    resolveCurrentTurnImagesMock.mockResolvedValueOnce({
+      images: [image],
+      imageOrder: ["inline"],
+      imageSourceIndexes: [1],
+    });
+
+    const result = await runPrepared({
+      ...turn(
+        "describe this\n\n[Image]\nDescription:\na tiny dot image",
+        { OriginatingChannel: "webchat", OriginatingTo: "webchat:local", ChatType: "direct" },
+        { Provider: "webchat", media: media() },
+        {
+          media: media(),
+          MediaUnderstanding: [
+            {
+              kind: "image.description",
+              attachmentIndex: 0,
+              provider: "openai",
+              model: "gpt-4o",
+              text: "a tiny dot image",
+            },
+          ],
         },
-        sessionCtx: {
-          Body: "describe this",
-          BodyStripped: "describe this",
-          Provider: "discord",
-          OriginatingChannel: "discord",
-          OriginatingTo: "C123",
-          ChatType: "group",
-          MediaPaths: [imagePath],
-          MediaTypes: ["image/png"],
-          MediaWorkspaceDir: tmpDir,
-        },
-      }),
-    );
+      ),
+    });
 
     expect(result).toEqual({ text: "ok" });
     expect(vi.mocked(runReplyAgent)).toHaveBeenCalledOnce();
-    const call = requireRunReplyAgentCall();
-    expect(call.followupRun.images).toEqual([
-      {
-        type: "image",
-        data: expect.any(String),
-        mimeType: "image/png",
-      },
-    ]);
-    expect(call.followupRun.images?.[0]?.data).toHaveLength(92);
-    expect(call.followupRun.imageOrder).toEqual(["inline"]);
-  });
-
-  it("does not send a standalone reset notice for reply-producing /new turns", async () => {
-    await runPreparedReply(
-      baseParams({
-        ctx: {
-          Body: "/new",
-          RawBody: "/new",
-          CommandBody: "/new",
+    const { followupRun } = requireRunReplyAgentCall();
+    expect(followupRun.images).toEqual([image]);
+    expect(followupRun.userTurnTranscriptRecorder?.message).toMatchObject({
+      __openclaw: {
+        mediaImageLayout: {
+          slots: [{ kind: "inline", factIndex: 1 }],
+          suppressedFactIndexes: [0],
         },
-        command: {
-          ...(baseParams().command as Record<string, unknown>),
-          commandBodyNormalized: "/new",
-          rawBodyNormalized: "/new",
-        } as never,
-        resetTriggered: true,
-      }),
-    );
-
-    const call = requireRunReplyAgentCall();
-    expect(call?.resetTriggered).toBe(true);
-    expect(call?.replyThreadingOverride).toEqual({ implicitCurrentMessage: "deny" });
-    expect(vi.mocked(routeReply)).not.toHaveBeenCalled();
+      },
+    });
+    expect(followupRun.imageOrder).toEqual(["inline"]);
+    expect(followupRun.prompt).toContain("a tiny dot image");
   });
 
-  it("keeps /reset soft tails even when the bare reset prompt is empty", async () => {
-    const result = await runPreparedReply(
-      baseParams({
+  it.each([false, true])(
+    "keeps duplicate-path image positions after admission wait=%s",
+    async (wait) => {
+      const sharedPath = "/tmp/shared-media-index.png";
+      const sessionId = "prepared-media-index-session";
+      const queueSettings = await import("./queue/settings-runtime.js");
+      vi.mocked(queueSettings.resolveQueueSettings)
+        .mockReturnValueOnce({ mode: "interrupt" })
+        .mockReturnValueOnce({ mode: "interrupt" });
+      const previousRun = wait
+        ? createOperation(sessionId, { target: preparedTarget(sessionId) })
+        : undefined;
+      previousRun?.setPhase("running");
+      resolveCurrentTurnImagesMock.mockResolvedValueOnce({
+        images: [{ type: "image", data: "c3ludGhldGlj", mimeType: "image/png" }],
+        imageOrder: ["inline"],
+        imageSourceIndexes: [1],
+        unresolvedSourceIndexes: [2],
+      });
+      const running = runPrepared({
+        isNewSession: false,
+        sessionId,
         ctx: {
-          Body: "/reset soft re-read persona files",
-          RawBody: "/reset soft re-read persona files",
-          CommandBody: "/reset soft re-read persona files",
+          ...createInboundTurn("inspect both images", "webchat", "direct"),
+          media: [
+            { path: "/tmp/voice.ogg", contentType: "audio/ogg", transcribed: true },
+            { path: sharedPath, contentType: "image/png" },
+            { path: sharedPath, contentType: "image/png" },
+          ],
         },
         sessionCtx: {
-          Body: "",
-          BodyStripped: "",
-          Provider: "slack",
+          ...createSessionTurn("inspect both images", "webchat", "direct"),
+          SessionKey: "session-key",
+          AgentId: "default",
         },
-        command: {
-          ...(baseParams().command as Record<string, unknown>),
-          commandBodyNormalized: "/reset soft re-read persona files",
-          softResetTriggered: true,
-          softResetTail: "re-read persona files",
-        } as never,
-        workspaceDir: "" as never,
-      }),
-    );
+      });
+      try {
+        if (previousRun) {
+          await vi.waitFor(() => expect(previousRun.abortSignal.aborted).toBe(true));
+          previousRun.complete();
+        }
+        await expect(running).resolves.toEqual({ text: "ok" });
+      } finally {
+        previousRun?.complete();
+        await running.catch(() => undefined);
+      }
+
+      const { followupRun } = requireRunReplyAgentCall();
+      expect(followupRun.media).toHaveLength(2);
+      expect(followupRun.media?.[0]).not.toHaveProperty("hydrationSuppressed");
+      expect(followupRun).toMatchObject({
+        media: [{ path: sharedPath }, { path: sharedPath, hydrationSuppressed: true }],
+        mediaImageLayout: {
+          slots: [{ kind: "inline", factIndex: 0 }],
+          suppressedFactIndexes: [1],
+        },
+      });
+      // A failed pre-read skips this run only; the recorded image remains retryable.
+      const recorded = followupRun.userTurnTranscriptRecorder?.message;
+      expect(recorded).toHaveProperty("__openclaw.mediaImageLayout.slots", [
+        { kind: "inline", factIndex: 1 },
+        { kind: "offloaded", factIndex: 2 },
+      ]);
+      expect(recorded).not.toHaveProperty("__openclaw.mediaImageLayout.suppressedFactIndexes");
+      expect(recorded).not.toHaveProperty(["__openclaw", "media", 2, "hydrationSuppressed"]);
+    },
+  );
+
+  it("keeps /reset soft tails even when the bare reset prompt is empty", async () => {
+    const result = await runPrepared({
+      ctx: createInboundBody("/reset soft re-read persona files"),
+      sessionCtx: {
+        ...createSessionBody(""),
+        Provider: "slack",
+      },
+      command: {
+        ...(baseParams().command as Record<string, unknown>),
+        commandBodyNormalized: "/reset soft re-read persona files",
+        softResetTriggered: true,
+        softResetTail: "re-read persona files",
+      } as never,
+      workspaceDir: "" as never,
+    });
 
     expect(result).toEqual({ text: "ok" });
     const call = requireRunReplyAgentCall();
@@ -988,1183 +1368,964 @@ describe("runPreparedReply media-only handling", () => {
     expect(call?.replyThreadingOverride).toEqual({ implicitCurrentMessage: "deny" });
   });
 
-  it("does not emit a reset notice when /new is attempted during gateway drain", async () => {
-    vi.mocked(runReplyAgent).mockRejectedValueOnce(createGatewayDrainingError());
-
-    await expect(
-      runPreparedReply(
-        baseParams({
-          resetTriggered: true,
-        }),
-      ),
-    ).rejects.toThrow("Gateway is draining for restart; new tasks are not accepted");
-
-    expect(vi.mocked(routeReply)).not.toHaveBeenCalled();
-  });
-
-  it("does not register a reply operation before auth setup succeeds", async () => {
-    const { resolveSessionAuthProfileOverride } =
+  it("does not leave an active reply operation after auth preparation fails", async () => {
+    const { resolveSessionAuthSelection } =
       await import("../../agents/auth-profiles/session-override.js");
     const sessionId = "reply-operation-auth-failure";
-    const activeBefore = getActiveReplyRunCount();
-    vi.mocked(resolveSessionAuthProfileOverride).mockRejectedValueOnce(new Error("auth failed"));
+    const activeBefore = sessionQueries.listActiveSessionRunKeys().length;
+    vi.mocked(resolveSessionAuthSelection).mockRejectedValueOnce(new Error("auth failed"));
 
     await expect(
-      runPreparedReply(
-        baseParams({
-          sessionId,
-        }),
-      ),
+      runPrepared({
+        sessionId,
+      }),
     ).rejects.toThrow("auth failed");
 
-    expect(getActiveReplyRunCount()).toBe(activeBefore);
+    expect(sessionQueries.listActiveSessionRunKeys().length).toBe(activeBefore);
   });
-  it("waits for the previous active run to clear before registering a new reply operation", async () => {
-    const queueSettings = await import("./queue/settings-runtime.js");
-    vi.mocked(queueSettings.resolveQueueSettings).mockReturnValueOnce({ mode: "interrupt" });
 
-    const result = await runPreparedReply(
-      baseParams({
-        isNewSession: false,
-        sessionId: "session-overlap",
-      }),
+  it("routes a channel-configured interrupt through session-work admission", async () => {
+    const runtime = await embeddedRuntime();
+    const storePath = "/tmp/channel-interrupt-sessions.json";
+    let embeddedRunActive = true;
+    await useQueueMode("interrupt");
+    vi.mocked(sessionQueries.resolveActiveSessionRunId).mockImplementation(() =>
+      embeddedRunActive ? "session-embedded-only" : undefined,
     );
-
-    expect(result).toEqual({ text: "ok" });
-    expect(vi.mocked(runReplyAgent)).toHaveBeenCalledOnce();
-  });
-  it("interrupts embedded-only active runs even without a reply operation", async () => {
-    const queueSettings = await import("./queue/settings-runtime.js");
-    vi.mocked(queueSettings.resolveQueueSettings).mockReturnValueOnce({ mode: "interrupt" });
-    const embeddedAbort = vi.fn();
-    const embeddedHandle = {
-      queueMessage: vi.fn(async () => {}),
-      isStreaming: () => true,
-      isCompacting: () => false,
-      abort: embeddedAbort,
+    vi.mocked(sessionQueries.isSessionRunActive).mockImplementation(() => embeddedRunActive);
+    let releaseActiveAdmission = () => {};
+    const activeAdmission = await beginSessionEffect({
+      scope: storePath,
+      identities: ["session-key", "session-embedded-only"],
+      assertAllowed: () => {},
+      onInterrupt: () => {
+        releaseActiveAdmission();
+      },
+    });
+    releaseActiveAdmission = () => {
+      embeddedRunActive = false;
+      activeAdmission.release();
     };
-    setActiveEmbeddedRun("session-embedded-only", embeddedHandle, "session-key");
 
-    const runPromise = runPreparedReply(
-      baseParams({
-        isNewSession: false,
-        sessionId: "session-embedded-only",
-      }),
-    );
-
-    await Promise.resolve();
-    expect(vi.mocked(runReplyAgent)).not.toHaveBeenCalled();
-    expect(embeddedAbort).not.toHaveBeenCalled();
-
-    clearActiveEmbeddedRun("session-embedded-only", embeddedHandle, "session-key");
-
-    await expect(runPromise).resolves.toEqual({ text: "ok" });
-    expect(vi.mocked(runReplyAgent)).toHaveBeenCalledOnce();
-  });
-  it("treats reset-triggered followup mode as interrupt when the session lane is empty", async () => {
-    const queueSettings = await import("./queue/settings-runtime.js");
-    const piRuntime = await import("../../agents/pi-embedded.runtime.js");
-    const commandQueue = await import("../../process/command-queue.js");
-    vi.mocked(queueSettings.resolveQueueSettings).mockReturnValueOnce({ mode: "followup" });
-    vi.mocked(commandQueue.getQueueSize).mockReturnValueOnce(0);
-    vi.mocked(piRuntime.resolveActiveEmbeddedRunSessionId).mockReturnValue("session-active");
-    vi.mocked(piRuntime.abortEmbeddedPiRun).mockReturnValue(true);
-
-    const result = await runPreparedReply(
-      baseParams({
-        resetTriggered: true,
-        isNewSession: true,
-        sessionId: "session-reset-new",
-      }),
-    );
-
-    expect(result).toEqual({ text: "ok" });
-    expect(commandQueue.clearCommandLane).toHaveBeenCalledWith("session:session-key");
-    expect(piRuntime.abortEmbeddedPiRun).toHaveBeenCalledWith("session-active");
-    expect(vi.mocked(runReplyAgent)).toHaveBeenCalledOnce();
-    const call = requireRunReplyAgentCall();
-    expect(call?.shouldSteer).toBe(false);
-    expect(call?.shouldFollowup).toBe(false);
-    expect(call?.resetTriggered).toBe(true);
-  });
-  it("does not enable steering for active heartbeat runs", async () => {
-    const queueSettings = await import("./queue/settings-runtime.js");
-    const piRuntime = await import("../../agents/pi-embedded.runtime.js");
-    vi.mocked(queueSettings.resolveQueueSettings).mockReturnValueOnce({
-      mode: "followup",
-      debounceMs: 500,
-      cap: 20,
-      dropPolicy: "summarize",
-    });
-    vi.mocked(piRuntime.resolveActiveEmbeddedRunSessionId)
-      .mockReturnValueOnce("active-session")
-      .mockReturnValueOnce("active-session");
-    vi.mocked(piRuntime.isEmbeddedPiRunActive).mockReturnValueOnce(true);
-    vi.mocked(piRuntime.isEmbeddedPiRunStreaming).mockReturnValueOnce(true);
-
-    await runPreparedReply(
-      baseParams({
-        opts: { isHeartbeat: true },
-      }),
-    );
-
-    const call = vi.mocked(runReplyAgent).mock.calls.at(-1)?.[0];
-    expect(call?.shouldSteer).toBe(false);
-    expect(call?.shouldFollowup).toBe(true);
-    expect(call?.isActive).toBe(true);
-    expect(call?.isStreaming).toBe(true);
-  });
-  it("rechecks same-session ownership after async prep before registering a new reply operation", async () => {
-    const { resolveSessionAuthProfileOverride } =
-      await import("../../agents/auth-profiles/session-override.js");
-    const queueSettings = await import("./queue/settings-runtime.js");
-
-    let resolveAuth: (() => void) | undefined;
-    const authPromise = new Promise<void>((resolve) => {
-      resolveAuth = resolve;
-    });
-
-    vi.mocked(resolveSessionAuthProfileOverride).mockImplementationOnce(
-      async () => await authPromise.then(() => undefined),
-    );
-    vi.mocked(queueSettings.resolveQueueSettings).mockReturnValueOnce({ mode: "interrupt" });
-
-    const runPromise = runPreparedReply(
-      baseParams({
-        isNewSession: false,
-        sessionId: "session-auth-race",
-      }),
-    );
-
-    await Promise.resolve();
-    expect(vi.mocked(runReplyAgent)).not.toHaveBeenCalled();
-
-    const intruderRun = createReplyOperation({
-      sessionId: "session-auth-race",
-      sessionKey: "session-key",
-      resetTriggered: false,
-    });
-    intruderRun.setPhase("running");
-    if (!resolveAuth) {
-      throw new Error("Expected auth profile resolver to be initialized");
+    try {
+      await expect(
+        runPrepared({ isNewSession: false, sessionId: "session-embedded-only", storePath }),
+      ).resolves.toEqual({ text: "ok" });
+    } finally {
+      activeAdmission.release();
+      vi.mocked(sessionQueries.resolveActiveSessionRunId).mockReturnValue(undefined);
+      vi.mocked(sessionQueries.isSessionRunActive).mockReturnValue(false);
     }
-    resolveAuth();
 
-    await Promise.resolve();
-    expect(vi.mocked(runReplyAgent)).not.toHaveBeenCalled();
-
-    intruderRun.complete();
-
-    await expect(runPromise).resolves.toEqual({ text: "ok" });
+    expect(runtime.abortEmbeddedAgentRun).not.toHaveBeenCalled();
+    expect(sessionNativeRuntime.waitForSessionRunEnd).not.toHaveBeenCalled();
     expect(vi.mocked(runReplyAgent)).toHaveBeenCalledOnce();
   });
-  it("re-resolves auth profile after waiting for a prior run", async () => {
-    const { resolveSessionAuthProfileOverride } =
-      await import("../../agents/auth-profiles/session-override.js");
-    const queueSettings = await import("./queue/settings-runtime.js");
-    const sessionStore: Record<string, SessionEntry> = {
-      "session-key": {
-        sessionId: "session-auth-profile",
-        sessionFile: "/tmp/session-auth-profile.jsonl",
-        authProfileOverride: "profile-before-wait",
-        authProfileOverrideSource: "auto",
+  it("refreshes goal context after interrupt admission waits", async () => {
+    const inboundMeta = await import("./inbound-meta.js");
+    const activeEntry: SessionEntry = {
+      sessionId: "session-goal-interrupt",
+      updatedAt: 1,
+      goal: {
+        schemaVersion: 1,
+        id: "goal-interrupt",
+        objective: "Finish the interrupted work",
+        status: "active",
+        createdAt: 1,
         updatedAt: 1,
+        tokenStart: 0,
+        tokenStartFresh: true,
+        tokensUsed: 0,
+        continuationTurns: 0,
       },
     };
-    vi.mocked(resolveSessionAuthProfileOverride).mockImplementation(async ({ sessionEntry }) => {
-      return sessionEntry?.authProfileOverride;
-    });
-    vi.mocked(queueSettings.resolveQueueSettings).mockReturnValueOnce({ mode: "interrupt" });
-    const previousRun = createReplyOperation({
-      sessionId: "session-auth-profile",
+    const completeEntry: SessionEntry = {
+      ...activeEntry,
+      goal: { ...activeEntry.goal!, status: "complete" },
+    };
+    await useQueueMode("interrupt");
+    vi.mocked(inboundMeta.formatActiveGoalContext).mockImplementation((entry) =>
+      entry?.goal?.status === "active" ? "Active goal: Finish the interrupted work" : undefined,
+    );
+    vi.mocked(inboundMeta.buildInboundUserContextPrefix).mockImplementation(
+      (_ctx, _envelope, entry) =>
+        entry?.goal?.status === "active" ? "Active goal: Finish the interrupted work" : "",
+    );
+    const sessionStore = { "session-key": activeEntry };
+    const target = captureSessionTarget({
+      storeScope: "/tmp/openclaw-session-store.json",
       sessionKey: "session-key",
-      resetTriggered: false,
+      incarnation: "session-goal-interrupt",
+      agentId: "default",
     });
-    previousRun.setPhase("running");
-
-    const runPromise = runPreparedReply(
-      baseParams({
-        isNewSession: false,
-        sessionId: "session-auth-profile",
-        sessionEntry: sessionStore["session-key"],
-        sessionStore,
-      }),
-    );
-
-    await Promise.resolve();
-    sessionStore["session-key"] = {
-      ...sessionStore["session-key"],
-      authProfileOverride: "profile-after-wait",
-      authProfileOverrideSource: "auto",
-      updatedAt: 2,
-    };
-    previousRun.complete();
-
-    await expect(runPromise).resolves.toEqual({ text: "ok" });
-    const call = requireLastRunReplyAgentCall();
-    expect(call?.followupRun.run.authProfileId).toBe("profile-after-wait");
-    expect(vi.mocked(resolveSessionAuthProfileOverride)).toHaveBeenCalledTimes(1);
-  });
-
-  it("resolves image override auth profile without mutating stored session profile", async () => {
-    const { resolveSessionAuthProfileOverride } =
-      await import("../../agents/auth-profiles/session-override.js");
-    const sessionEntry: SessionEntry = {
-      sessionId: "session-image-auth",
-      sessionFile: "/tmp/session-image-auth.jsonl",
-      authProfileOverride: "anthropic:work",
-      authProfileOverrideSource: "user",
-      updatedAt: 1,
-    };
-    const sessionStore: Record<string, SessionEntry> = {
-      "session-key": sessionEntry,
-    };
-    vi.mocked(resolveSessionAuthProfileOverride).mockImplementationOnce(async (params) => {
-      expect(params.provider).toBe("openai");
-      expect(params.storePath).toBeUndefined();
-      expect(params.sessionEntry).not.toBe(sessionEntry);
-      expect(params.sessionStore).not.toBe(sessionStore);
-      if (params.sessionEntry) {
-        params.sessionEntry.authProfileOverride = "openai:vision";
-        params.sessionEntry.authProfileOverrideSource = "auto";
-      }
-      return "openai:vision";
-    });
-
-    await runPreparedReply(
-      baseParams({
-        provider: "openai",
-        model: "gpt-4o",
-        defaultProvider: "anthropic",
-        defaultModel: "claude-opus-4-1",
-        hasAppliedImageModelOverride: true,
-        isNewSession: false,
-        sessionId: "session-image-auth",
-        sessionEntry,
-        sessionStore,
-        storePath: "/tmp/sessions.json",
-      }),
-    );
-
-    const call = requireLastRunReplyAgentCall();
-    expect(call?.followupRun.run.authProfileId).toBe("openai:vision");
-    expect(call?.followupRun.run.authProfileIdSource).toBe("auto");
-    expect(sessionEntry.authProfileOverride).toBe("anthropic:work");
-    expect(sessionEntry.authProfileOverrideSource).toBe("user");
-    expect(sessionStore["session-key"]?.authProfileOverride).toBe("anthropic:work");
-  });
-
-  it("isolates image override auth profile when the override provider matches the default provider", async () => {
-    const { resolveSessionAuthProfileOverride } =
-      await import("../../agents/auth-profiles/session-override.js");
-    const sessionEntry: SessionEntry = {
-      sessionId: "session-image-default-provider-auth",
-      sessionFile: "/tmp/session-image-default-provider-auth.jsonl",
-      providerOverride: "anthropic",
-      modelOverride: "claude-opus-4-1",
-      authProfileOverride: "anthropic:work",
-      authProfileOverrideSource: "user",
-      updatedAt: 1,
-    };
-    const sessionStore: Record<string, SessionEntry> = {
-      "session-key": sessionEntry,
-    };
-    vi.mocked(resolveSessionAuthProfileOverride).mockImplementationOnce(async (params) => {
-      expect(params.provider).toBe("openai");
-      expect(params.storePath).toBeUndefined();
-      expect(params.sessionEntry).not.toBe(sessionEntry);
-      expect(params.sessionStore).not.toBe(sessionStore);
-      if (params.sessionEntry) {
-        params.sessionEntry.authProfileOverride = "openai:vision";
-        params.sessionEntry.authProfileOverrideSource = "auto";
-      }
-      return "openai:vision";
-    });
-
-    await runPreparedReply(
-      baseParams({
-        provider: "openai",
-        model: "gpt-4o",
-        defaultProvider: "openai",
-        defaultModel: "gpt-4o-mini",
-        hasAppliedImageModelOverride: true,
-        isNewSession: false,
-        sessionId: "session-image-default-provider-auth",
-        sessionEntry,
-        sessionStore,
-        storePath: "/tmp/sessions.json",
-      }),
-    );
-
-    const call = requireLastRunReplyAgentCall();
-    expect(call?.followupRun.run.authProfileId).toBe("openai:vision");
-    expect(call?.followupRun.run.authProfileIdSource).toBe("auto");
-    expect(sessionEntry.authProfileOverride).toBe("anthropic:work");
-    expect(sessionStore["session-key"]?.authProfileOverride).toBe("anthropic:work");
-  });
-
-  it("isolates image override auth profile from the pre-override runtime provider", async () => {
-    const { resolveSessionAuthProfileOverride } =
-      await import("../../agents/auth-profiles/session-override.js");
-    const sessionEntry: SessionEntry = {
-      sessionId: "session-image-runtime-provider-auth",
-      sessionFile: "/tmp/session-image-runtime-provider-auth.jsonl",
-      modelProvider: "anthropic",
-      model: "claude-opus-4-1",
-      authProfileOverride: "anthropic:work",
-      authProfileOverrideSource: "user",
-      updatedAt: 1,
-    };
-    const sessionStore: Record<string, SessionEntry> = {
-      "session-key": sessionEntry,
-    };
-    vi.mocked(resolveSessionAuthProfileOverride).mockImplementationOnce(async (params) => {
-      expect(params.provider).toBe("openai");
-      expect(params.storePath).toBeUndefined();
-      expect(params.sessionEntry).not.toBe(sessionEntry);
-      expect(params.sessionStore).not.toBe(sessionStore);
-      if (params.sessionEntry) {
-        params.sessionEntry.authProfileOverride = "openai:vision";
-        params.sessionEntry.authProfileOverrideSource = "auto";
-      }
-      return "openai:vision";
-    });
-
-    await runPreparedReply(
-      baseParams({
-        provider: "openai",
-        model: "gpt-4o",
-        defaultProvider: "openai",
-        defaultModel: "gpt-4o-mini",
-        hasAppliedImageModelOverride: true,
-        imageModelOverrideBaseProvider: "anthropic",
-        isNewSession: false,
-        sessionId: "session-image-runtime-provider-auth",
-        sessionEntry,
-        sessionStore,
-        storePath: "/tmp/sessions.json",
-      }),
-    );
-
-    const call = requireLastRunReplyAgentCall();
-    expect(call?.followupRun.run.authProfileId).toBe("openai:vision");
-    expect(call?.followupRun.run.authProfileIdSource).toBe("auto");
-    expect(sessionEntry.authProfileOverride).toBe("anthropic:work");
-    expect(sessionStore["session-key"]?.authProfileOverride).toBe("anthropic:work");
-  });
-
-  it("re-resolves same-session ownership after session-id rotation during async prep", async () => {
-    const { resolveSessionAuthProfileOverride } =
-      await import("../../agents/auth-profiles/session-override.js");
-    const queueSettings = await import("./queue/settings-runtime.js");
-
-    let resolveAuth: (() => void) | undefined;
-    const authPromise = new Promise<void>((resolve) => {
-      resolveAuth = resolve;
-    });
-    const sessionStore: Record<string, SessionEntry> = {
-      "session-key": {
-        sessionId: "session-before-rotation",
-        sessionFile: "/tmp/session-before-rotation.jsonl",
-        updatedAt: 1,
+    const activeRun = createOperation("session-goal-interrupt", { target });
+    activeRun.setPhase("running");
+    activeRun.attachBackend({
+      kind: "embedded",
+      cancel: () => {
+        sessionStore["session-key"] = completeEntry;
+        activeRun.complete();
       },
-    };
-
-    vi.mocked(resolveSessionAuthProfileOverride).mockImplementationOnce(
-      async () => await authPromise.then(() => undefined),
-    );
-    vi.mocked(queueSettings.resolveQueueSettings).mockReturnValueOnce({ mode: "interrupt" });
-
-    const runPromise = runPreparedReply(
-      baseParams({
-        isNewSession: false,
-        sessionId: "session-before-rotation",
-        sessionEntry: sessionStore["session-key"],
-        sessionStore,
-      }),
-    );
-
-    await Promise.resolve();
-    const rotatedRun = createReplyOperation({
-      sessionId: "session-before-rotation",
-      sessionKey: "session-key",
-      resetTriggered: false,
     });
-    rotatedRun.setPhase("running");
-    sessionStore["session-key"] = {
-      ...sessionStore["session-key"],
-      sessionId: "session-after-rotation",
-      sessionFile: "/tmp/session-after-rotation.jsonl",
-      updatedAt: 2,
-    };
-    rotatedRun.updateSessionId("session-after-rotation");
+    const source = reserveSessionControllerSource("session-key", {
+      policy: { mode: "interrupt" },
+      target,
+    });
 
-    if (!resolveAuth) {
-      throw new Error("Expected auth profile resolver to be initialized");
-    }
-    resolveAuth();
-
-    await Promise.resolve();
-    expect(vi.mocked(runReplyAgent)).not.toHaveBeenCalled();
-
-    rotatedRun.complete();
-
+    const runPromise = runPrepared({
+      isNewSession: false,
+      sessionId: "session-goal-interrupt",
+      sessionEntry: activeEntry,
+      sessionStore,
+      storePath: "/tmp/openclaw-session-store.json",
+      opts: bindReplySourceInput({}, source),
+    });
     await expect(runPromise).resolves.toEqual({ text: "ok" });
-    const call = requireLastRunReplyAgentCall();
-    expect(call?.followupRun.run.sessionId).toBe("session-after-rotation");
+    const call = requireRunReplyAgentCall(-1);
+    expect(call.followupRun.currentInboundContext?.text ?? "").not.toContain("Active goal:");
+    activeRun.complete();
   });
-  it("continues when the original owner clears before an unrelated run appears", async () => {
-    const queueSettings = await import("./queue/settings-runtime.js");
-    vi.mocked(queueSettings.resolveQueueSettings).mockReturnValueOnce({ mode: "interrupt" });
-    const previousRun = createReplyOperation({
-      sessionId: "session-before-wait",
-      sessionKey: "session-key",
-      resetTriggered: false,
-    });
-    previousRun.setPhase("running");
 
-    const runPromise = runPreparedReply(
-      baseParams({
-        isNewSession: false,
-        sessionId: "session-before-wait",
-      }),
-    );
+  it.each([false, true])(
+    "interrupts other operations but preserves its own reset admission (owned: %s)",
+    async (owned) => {
+      const queueSettings = await import("./queue/settings-runtime.js");
+      const runtime = await embeddedRuntime();
+      vi.mocked(queueSettings.resolveQueueSettings).mockReturnValueOnce({ mode: "followup" });
+      const sessionId = owned ? "session-reset-owner" : "session-active";
+      vi.mocked(sessionQueries.resolveActiveSessionRunId).mockReturnValue(sessionId);
+      const operation = createOperation(sessionId, { target: preparedTarget(sessionId) });
+      if (!owned) {
+        operation.attachBackend({
+          kind: "embedded",
+          cancel: () => operation.complete(),
+        });
+      }
 
-    await Promise.resolve();
-    expect(vi.mocked(runReplyAgent)).not.toHaveBeenCalled();
+      try {
+        const result = await runPrepared({
+          resetTriggered: true,
+          isNewSession: true,
+          sessionId: owned ? sessionId : "session-reset-new",
+          sessionCtx: {
+            ...baseParams().sessionCtx,
+            SessionKey: "session-key",
+            AgentId: "default",
+          },
+          ...(owned ? { opts: { replyOperation: operation } } : {}),
+        });
 
-    previousRun.complete();
-    const nextRun = createReplyOperation({
-      sessionId: "session-after-wait",
-      sessionKey: "session-key",
-      resetTriggered: false,
-    });
-    nextRun.setPhase("running");
+        expect(result).toEqual({ text: "ok" });
+        expect(runtime.abortEmbeddedAgentRun).not.toHaveBeenCalled();
+        const call = requireRunReplyAgentCall();
+        if (owned) {
+          expect(call.replyOperation).toBe(operation);
+          expect(operation.abortSignal.aborted).toBe(false);
+        } else {
+          expect(operation.result).toEqual({ kind: "aborted", code: "aborted_by_user" });
+          expect(vi.mocked(runReplyAgent)).toHaveBeenCalledOnce();
+          expect(call).toMatchObject({
+            shouldSteer: false,
+            shouldFollowup: false,
+            resetTriggered: true,
+          });
+        }
+      } finally {
+        operation.complete();
+        vi.mocked(sessionQueries.resolveActiveSessionRunId).mockReset().mockReturnValue(undefined);
+      }
+    },
+  );
 
-    await expect(runPromise).resolves.toEqual({ text: "ok" });
-    expect(vi.mocked(runReplyAgent)).toHaveBeenCalledOnce();
-
-    nextRun.complete();
-  });
-  it("re-drains system events after waiting behind an active run", async () => {
-    const queueSettings = await import("./queue/settings-runtime.js");
-    vi.mocked(queueSettings.resolveQueueSettings).mockReturnValueOnce({ mode: "interrupt" });
-    vi.mocked(drainFormattedSystemEventBlock)
-      .mockResolvedValueOnce({
-        text: "System: [t] Initial event.",
-        forceSenderIsOwnerFalse: false,
-      })
-      .mockResolvedValueOnce({
-        text: "System: [t] Post-compaction context.",
-        forceSenderIsOwnerFalse: false,
+  it.each([
+    ["message thread id", { MessageThreadId: "501.000" }],
+    ["transport thread id", { TransportThreadId: "501.000" }],
+  ] as const)(
+    "queues same-session Slack DM turns instead of steering across Slack threads using %s",
+    async (_label, threadContext) => {
+      const { operation: activeRun } = await prepareActiveQueue("steer", {
+        routeThreadId: "500.000",
       });
 
-    const previousRun = createReplyOperation({
-      sessionId: "session-events-after-wait",
-      sessionKey: "session-key",
-      resetTriggered: false,
-    });
-    previousRun.setPhase("running");
+      try {
+        await runPrepared({
+          isNewSession: false,
+          ...turn("second top-level DM", {
+            ...createProviderSurface("slack"),
+            ChatType: "direct",
+            OriginatingChannel: "slack",
+            OriginatingTo: "user:U1",
+            ...threadContext,
+          }),
+        });
+      } finally {
+        activeRun.complete();
+      }
 
-    const runPromise = runPreparedReply(
-      baseParams({
-        isNewSession: false,
-        sessionId: "session-events-after-wait",
-      }),
+      expect(requireRunReplyAgentCall(-1)).toMatchObject({
+        shouldSteer: false,
+        shouldFollowup: true,
+        isActive: true,
+        followupRun: { originatingThreadId: "501.000" },
+      });
+    },
+  );
+
+  it("does not queue a run behind its provided pre-dispatch reply operation", async () => {
+    const operation = createOperation("session-pre-dispatch-owner");
+    vi.mocked(sessionQueries.resolveActiveSessionRunId).mockReturnValue(
+      "session-pre-dispatch-owner",
     );
+    vi.mocked(sessionQueries.isSessionRunActive).mockReturnValue(true);
 
-    await Promise.resolve();
-    previousRun.complete();
+    try {
+      await expect(
+        runPrepared({
+          isNewSession: false,
+          sessionId: "session-pre-dispatch-owner",
+          opts: { replyOperation: operation } as never,
+        }),
+      ).resolves.toEqual({ text: "ok" });
 
-    await expect(runPromise).resolves.toEqual({ text: "ok" });
-    const call = requireLastRunReplyAgentCall();
-    expect(call?.commandBody).toContain("System: [t] Initial event.");
-    expect(call?.commandBody).not.toContain("System: [t] Post-compaction context.");
-    expect(call?.transcriptCommandBody).not.toContain("System: [t] Initial event.");
-    expect(call?.followupRun.prompt).toContain("System: [t] Initial event.");
-    expect(call?.followupRun.prompt).not.toContain("System: [t] Post-compaction context.");
-    expect(call?.followupRun.transcriptPrompt).not.toContain("System: [t] Initial event.");
+      const call = requireRunReplyAgentCall(-1);
+      expect(call.replyOperation).toBe(operation);
+      expect(vi.mocked(sessionQueries.isSessionRunActive)).not.toHaveBeenCalled();
+    } finally {
+      operation.complete();
+      vi.mocked(sessionQueries.resolveActiveSessionRunId).mockReset().mockReturnValue(undefined);
+      vi.mocked(sessionQueries.isSessionRunActive).mockReset().mockReturnValue(false);
+    }
   });
 
-  it("threads inbound context as current-turn context without changing transcript text", async () => {
-    vi.mocked(buildInboundUserContextPrefix).mockReturnValueOnce(
-      ["Current message:", '[Replying to: "quoted status body"]', "#34974 obviyus:"].join("\n"),
-    );
-    vi.mocked(resolveInboundUserContextPromptJoiner).mockReturnValueOnce(" ");
+  it.each(["rollover", "discovered"] as const)(
+    "rebinds a pre-dispatch reply operation to the %s session",
+    async (kind) => {
+      const operation = createOperation(
+        kind === "rollover" ? "session-before-rollover" : "provisional-session",
+      );
+      const sessionId = kind === "rollover" ? "session-after-rollover" : "existing-session";
+      try {
+        await expect(
+          runPrepared({
+            ...(kind === "rollover"
+              ? { isNewSession: true, sessionId }
+              : {
+                  isNewSession: false,
+                  sessionEntry: undefined,
+                  sessionId: undefined,
+                  sessionStore: { "session-key": { sessionId, updatedAt: 1 } },
+                  storePath: "/tmp/sessions.json",
+                }),
+            opts: { replyOperation: operation } as never,
+          }),
+        ).resolves.toEqual({ text: "ok" });
+        const call = requireRunReplyAgentCall(-1);
+        expect(operation.sessionId).toBe(sessionId);
+        expect(call.replyOperation).toBe(operation);
+        expect(call.followupRun.run.sessionId).toBe(sessionId);
+      } finally {
+        operation.complete();
+      }
+    },
+  );
 
-    await runPreparedReply(
-      baseParams({
-        ctx: {
-          Body: "what does this mean?",
-          RawBody: "what does this mean?",
-          CommandBody: "what does this mean?",
-          Provider: "telegram",
-          Surface: "telegram",
-          ChatType: "group",
-        },
-        sessionCtx: {
-          Body: "what does this mean?",
-          BodyStripped: "what does this mean?",
-          Provider: "telegram",
-          Surface: "telegram",
-          ChatType: "group",
-          ReplyToSender: "Jake",
-          ReplyToBody: "quoted status body",
-          ReplyToIsQuote: true,
-        },
+  it("keeps route and dispatch system events queued when busy admission returns", async () => {
+    vi.useFakeTimers();
+    await useActualSystemEventDrain();
+    await useQueueMode("interrupt");
+    const routeSessionKey = "agent:main:slack:channel:c123";
+    const dispatchSessionKey = `${routeSessionKey}:thread:123.456`;
+    const cfg = createConfig();
+    const storePath = resolveSessionStorePathCore(undefined, { agentId: "main" });
+    let resolveCancelled!: () => void;
+    const cancelled = new Promise<void>((resolve) => {
+      resolveCancelled = resolve;
+    });
+    enqueueSystemEvent("Slack reaction added: :eyes:", { sessionKey: routeSessionKey });
+    enqueueSystemEvent("Slack message in #claw-test from Alice", {
+      sessionKey: dispatchSessionKey,
+    });
+    const previousTarget = captureSessionTarget({
+      storeScope: storePath,
+      sessionKey: dispatchSessionKey,
+      incarnation: "session-before-wait",
+      agentId: "main",
+    });
+    const previousRun = createReplyOperation({
+      sessionId: "session-before-wait",
+      sessionKey: dispatchSessionKey,
+      resetTriggered: false,
+      target: previousTarget,
+    });
+    previousRun.setPhase("running");
+    previousRun.attachBackend({ kind: "embedded", cancel: resolveCancelled });
+    const source = reserveSessionControllerSource(dispatchSessionKey, {
+      policy: { mode: "interrupt" },
+      target: previousTarget,
+    });
+
+    try {
+      const runPromise = runPrepared({
+        agentId: "main",
+        cfg,
+        isNewSession: false,
+        sessionId: "session-before-wait",
+        sessionKey: dispatchSessionKey,
+        storePath,
+        opts: bindReplySourceInput(
+          withReplySystemEventContext({}, { sessionKey: routeSessionKey }),
+          source,
+        ),
+        provider: "",
+        model: "",
+        resolvedThinkLevel: "off",
+      });
+
+      const assertion = expect(runPromise).resolves.toEqual({
+        text: "⚠️ Previous run is still shutting down. Please try again in a moment.",
+      });
+      await cancelled;
+      await vi.advanceTimersByTimeAsync(15_000);
+      await assertion;
+      expect(vi.mocked(runReplyAgent)).not.toHaveBeenCalled();
+      expect(peekSystemEventEntries(routeSessionKey).map((event) => event.text)).toEqual([
+        "Slack reaction added: :eyes:",
+      ]);
+      expect(peekSystemEventEntries(dispatchSessionKey).map((event) => event.text)).toEqual([
+        "Slack message in #claw-test from Alice",
+      ]);
+    } finally {
+      previousRun.complete();
+    }
+  });
+  it("runs bare mention replies when the reply target is the current-turn context", async () => {
+    vi.mocked(buildInboundUserContextPrefix).mockReturnValueOnce(
+      jsonContext("Reply target of current user message:", {
+        sender_label: "Bot",
+        body: "quoted status body",
       }),
     );
 
-    const call = requireLastRunReplyAgentCall();
-    expect(call?.commandBody).toContain("what does this mean?");
-    expect(call?.commandBody).not.toContain("Reply target of current user message");
-    expect(call?.transcriptCommandBody).toBe("what does this mean?");
-    expect(call?.followupRun.prompt).toContain("what does this mean?");
-    expect(call?.followupRun.transcriptPrompt).toBe("what does this mean?");
-    expect(call?.followupRun.currentInboundContext?.promptJoiner).toBe(" ");
-    expect(call?.followupRun.currentInboundContext?.text).toContain("Current message:");
+    const result = await runPrepared({
+      ...turn("", {
+        ...createProviderSurface("telegram"),
+        ChatType: "group",
+        RawBody: "@bot",
+        CommandBody: "@bot",
+        ReplyToBody: "quoted status body",
+        ReplyToSender: "Bot",
+      }),
+      command: {
+        ...baseParams().command,
+        rawBodyNormalized: "@bot",
+        commandBodyNormalized: "",
+      } as never,
+    });
+
+    expect(result).toEqual({ text: "ok" });
+    const call = requireRunReplyAgentCall(-1);
+    expect(call?.transcriptCommandBody).toBe("");
+    expect(call?.followupRun.prompt).toBe("");
+    expect(call?.followupRun.transcriptPrompt).toBe("");
     expect(call?.followupRun.currentInboundContext?.text).toContain(
-      '[Replying to: "quoted status body"]',
-    );
-    expect(call?.followupRun.currentInboundContext?.text).not.toContain(
       "Reply target of current user message",
     );
+    expect(call?.followupRun.currentInboundContext?.text).toContain("quoted status body");
   });
 
   it("runs room events as contextual events instead of direct user prompts", async () => {
     vi.mocked(buildInboundUserContextPrefix).mockReturnValueOnce(
       [
-        "Conversation info (untrusted metadata):",
-        "```json",
-        JSON.stringify({ message_id: "35676", inbound_event_kind: "room_event" }, null, 2),
-        "```",
-        "",
-        "Conversation context (untrusted, chronological, selected for current message):",
-        "#35673 obviyus: @HamVerBot make a note",
-        "#35674 Keśava: I wish I could enjoy 5.5",
-        "#35675 obviyus ->#35674: Are you fr fr",
-      ].join("\n"),
+        "Conversation info:\nroom metadata",
+        "Conversation context (chronological, selected for current message):\n#35675 obviyus ->#35674: Are you fr fr",
+      ].join("\n\n"),
     );
 
-    await runPreparedReply(
-      baseParams({
-        opts: { sourceReplyDeliveryMode: "message_tool_only" },
-        ctx: {
-          Body: "No wtf",
-          RawBody: "No wtf",
-          CommandBody: "No wtf",
-          Provider: "telegram",
-          Surface: "telegram",
-          ChatType: "group",
-        },
-        sessionCtx: {
-          Body: "No wtf",
-          BodyStripped: "No wtf",
-          Provider: "telegram",
-          Surface: "telegram",
+    await runPrepared({
+      opts: { sourceReplyDeliveryMode: "message_tool_only" },
+      cfg: { agents: { defaults: { silentReply: { group: "disallow" } } } },
+      ...turn(
+        "No wtf",
+        {
+          ...createProviderSurface("telegram"),
+          OriginatingChannel: "telegram",
+          OriginatingTo: "-100123",
           ChatType: "group",
           InboundEventKind: "room_event",
+          WasMentioned: true,
+        },
+        {
+          media: [{ contentType: "audio/ogg" }],
           MessageSid: "35676",
+          MessageSidFull: "  ",
           SenderName: "Keśava",
+          AmbientTranscriptWatermarkKey: '["telegram","","-100123",""]',
+          AmbientTranscriptMessageId: "35676",
+          AmbientTranscriptTimestampMs: 1_710_000_000_000,
         },
-      }),
-    );
-
-    const call = requireLastRunReplyAgentCall();
-    expect(call?.commandBody).toBe("[OpenClaw room event]");
-    expect(call?.transcriptCommandBody).toBe("");
-    expect(call?.followupRun.prompt).toBe("[OpenClaw room event]");
-    expect(call?.followupRun.transcriptPrompt).toBe("");
-    expect(call?.followupRun.currentInboundEventKind).toBe("room_event");
-    expect(call?.followupRun.run.sourceReplyDeliveryMode).toBe("message_tool_only");
-    expect(call?.followupRun.run.suppressNextUserMessagePersistence).toBe(true);
-    expect(call?.followupRun.currentInboundContext?.text).toContain(
-      "#35675 obviyus ->#35674: Are you fr fr",
-    );
-    expect(call?.followupRun.currentInboundContext?.text).toContain("[OpenClaw room event]");
-    expect(call?.followupRun.currentInboundContext?.text).toContain(
-      "visible_reply_contract: message_tool_only",
-    );
-    expect(call?.followupRun.currentInboundContext?.text).toContain(
-      "Current event:\n#35676 Keśava: No wtf",
-    );
-  });
-
-  it("queues active room events as followups instead of steering fake prompts", async () => {
-    const queueSettings = await import("./queue/settings-runtime.js");
-    const piRuntime = await import("../../agents/pi-embedded.runtime.js");
-    vi.mocked(queueSettings.resolveQueueSettings).mockReturnValueOnce({
-      mode: "steer",
-      debounceMs: 500,
-      cap: 20,
-      dropPolicy: "summarize",
+      ),
+      storePath: "/tmp/openclaw-session-store.json",
     });
-    vi.mocked(piRuntime.resolveActiveEmbeddedRunSessionId)
-      .mockReturnValueOnce("active-session")
-      .mockReturnValueOnce("active-session");
-    vi.mocked(piRuntime.isEmbeddedPiRunActive).mockReturnValueOnce(true);
-    vi.mocked(piRuntime.isEmbeddedPiRunStreaming).mockReturnValueOnce(true);
-    vi.mocked(piRuntime.abortEmbeddedPiRun).mockClear();
-    vi.mocked(piRuntime.waitForEmbeddedPiRunEnd).mockClear();
-    vi.mocked(buildInboundUserContextPrefix).mockReturnValueOnce("room context");
 
-    await runPreparedReply(
-      baseParams({
-        ctx: {
-          Body: "ambient",
-          RawBody: "ambient",
-          CommandBody: "ambient",
-          Provider: "telegram",
-          Surface: "telegram",
-          ChatType: "group",
-        },
-        sessionCtx: {
-          Body: "ambient",
-          BodyStripped: "ambient",
-          Provider: "telegram",
-          Surface: "telegram",
-          ChatType: "group",
-          InboundEventKind: "room_event",
-          MessageSid: "992",
-          SenderName: "Alice",
-        },
-      }),
-    );
-
-    const call = requireLastRunReplyAgentCall();
-    expect(call.shouldSteer).toBe(false);
-    expect(call.shouldFollowup).toBe(true);
-    expect(call.isActive).toBe(true);
-    expect(call.resolvedQueue.mode).toBe("steer");
-    expect(call.followupRun.prompt).toBe("[OpenClaw room event]");
-    expect(call.followupRun.currentInboundEventKind).toBe("room_event");
-    expect(call.followupRun.currentInboundContext?.text).toContain("Current event:");
-  });
-
-  it("queues active room events instead of interrupting active user requests", async () => {
-    const queueSettings = await import("./queue/settings-runtime.js");
-    const piRuntime = await import("../../agents/pi-embedded.runtime.js");
-    vi.mocked(queueSettings.resolveQueueSettings).mockReturnValueOnce({
-      mode: "interrupt",
-      debounceMs: 500,
-      cap: 20,
-      dropPolicy: "summarize",
+    const call = requireRunReplyAgentCall(-1);
+    expectTurnText(call, "#35676 Keśava: No wtf");
+    expect(call.followupRun).toMatchObject({
+      currentInboundEventKind: "room_event",
+      currentInboundAudio: true,
+      run: { sourceReplyDeliveryMode: "message_tool_only", terminalReplyExpectation: "optional" },
     });
-    vi.mocked(piRuntime.resolveActiveEmbeddedRunSessionId)
-      .mockReturnValueOnce("active-session")
-      .mockReturnValueOnce("active-session");
-    vi.mocked(piRuntime.isEmbeddedPiRunActive).mockReturnValueOnce(true);
-    vi.mocked(piRuntime.isEmbeddedPiRunStreaming).mockReturnValueOnce(true);
-    vi.mocked(buildInboundUserContextPrefix).mockReturnValueOnce("room context");
-
-    await runPreparedReply(
-      baseParams({
-        ctx: {
-          Body: "ambient",
-          RawBody: "ambient",
-          CommandBody: "ambient",
-          Provider: "telegram",
-          Surface: "telegram",
-          ChatType: "group",
-        },
-        sessionCtx: {
-          Body: "ambient",
-          BodyStripped: "ambient",
-          Provider: "telegram",
-          Surface: "telegram",
-          ChatType: "group",
-          InboundEventKind: "room_event",
-          MessageSid: "993",
-          SenderName: "Alice",
-        },
+    const { run, userTurnTranscriptRecorder, currentInboundContext } = call.followupRun;
+    expect(run.suppressNextUserMessagePersistence).toBeUndefined();
+    expect(run.suppressTranscriptOnlyAssistantPersistence).toBe(true);
+    expect(userTurnTranscriptRecorder?.message).toEqual({
+      role: "user",
+      content: "#35676 Keśava: No wtf",
+      idempotencyKey: buildChannelSourceTurnId({
+        provider: "telegram",
+        conversationId: "-100123",
+        messageId: "35676",
       }),
-    );
-
-    const call = requireLastRunReplyAgentCall();
-    expect(call.shouldSteer).toBe(false);
-    expect(call.shouldFollowup).toBe(true);
-    expect(call.isActive).toBe(true);
-    expect(call.resolvedQueue.mode).toBe("interrupt");
-    expect(piRuntime.abortEmbeddedPiRun).not.toHaveBeenCalled();
-    expect(piRuntime.waitForEmbeddedPiRunEnd).not.toHaveBeenCalled();
-  });
-
-  it("keeps room events tool-only when group replies are automatic", async () => {
-    vi.mocked(buildInboundUserContextPrefix).mockReturnValueOnce("room context");
-
-    await runPreparedReply(
-      baseParams({
-        opts: { sourceReplyDeliveryMode: "automatic" },
-        ctx: {
-          Body: "ambient",
-          RawBody: "ambient",
-          CommandBody: "ambient",
-          Provider: "telegram",
-          Surface: "telegram",
-          ChatType: "group",
+      timestamp: expect.any(Number),
+      __openclaw: {
+        requesterOrigin: {
+          sessionKey: "session-key",
+          messageProvider: "telegram",
+          chatType: "group",
+          senderName: "Keśava",
+          senderId: undefined,
+          operatorProfileId: undefined,
         },
-        sessionCtx: {
-          Body: "ambient",
-          BodyStripped: "ambient",
-          Provider: "telegram",
-          Surface: "telegram",
-          ChatType: "group",
-          InboundEventKind: "room_event",
-          MessageSid: "991",
-          SenderName: "Alice",
+        senderIsOwner: false,
+        senderName: "Keśava",
+        transport: {
+          channel: "telegram",
+          conversationRef: expect.stringMatching(/^conv_[a-f0-9]{32}$/),
+          messageId: "35676",
         },
-      }),
-    );
-
-    const call = requireLastRunReplyAgentCall();
-    expect(call?.followupRun.run.sourceReplyDeliveryMode).toBe("message_tool_only");
-    expect(call?.followupRun.currentInboundContext?.text).toContain(
-      "visible_reply_contract: message_tool_only",
-    );
-  });
-
-  it("keeps heartbeat prompts out of visible transcript prompt", async () => {
-    const heartbeatPrompt = "Read HEARTBEAT.md and run any due maintenance.";
-
-    await runPreparedReply(
-      baseParams({
-        opts: { isHeartbeat: true },
-        ctx: {
-          Body: heartbeatPrompt,
-          RawBody: heartbeatPrompt,
-          CommandBody: heartbeatPrompt,
-          Provider: "heartbeat",
-          Surface: "heartbeat",
-          ChatType: "direct",
-        },
-        sessionCtx: {
-          Body: heartbeatPrompt,
-          BodyStripped: heartbeatPrompt,
-          Provider: "heartbeat",
-          Surface: "heartbeat",
-          ChatType: "direct",
-        },
-      }),
-    );
-
-    const call = requireLastRunReplyAgentCall();
-    expect(call?.commandBody).toContain(heartbeatPrompt);
-    expect(call?.followupRun.prompt).toContain(heartbeatPrompt);
-    expect(call?.transcriptCommandBody).toBe("[OpenClaw heartbeat poll]");
-    expect(call?.followupRun.transcriptPrompt).toBe("[OpenClaw heartbeat poll]");
-  });
-
-  it("uses persisted Discord chat metadata for system-event CLI static prompt identity", async () => {
-    vi.mocked(buildGroupChatContext).mockImplementationOnce(({ sessionCtx }) =>
-      [`group`, sessionCtx.Provider, sessionCtx.ChatType, sessionCtx.GroupChannel].join(":"),
-    );
-
-    await runPreparedReply(
-      baseParams({
-        opts: { isHeartbeat: true },
-        isNewSession: false,
-        systemSent: true,
-        ctx: {
-          Body: "scheduled wake",
-          RawBody: "scheduled wake",
-          CommandBody: "scheduled wake",
-          Provider: "cron-event",
-          SessionKey: "agent:main:discord:guild-1:channel-1",
-        },
-        sessionCtx: {
-          Body: "scheduled wake",
-          BodyStripped: "scheduled wake",
-          Provider: "cron-event",
-        },
-        sessionEntry: {
-          sessionId: "session-1",
-          updatedAt: 1,
-          systemSent: true,
-          chatType: "channel",
-          channel: "discord",
-          groupId: "guild-1",
-          groupChannel: "#ops",
-          lastChannel: "discord",
-          lastTo: "channel-1",
-          origin: {
-            provider: "discord",
-            surface: "discord",
-            chatType: "channel",
-            to: "channel-1",
-          },
-        } as SessionEntry,
-      }),
-    );
-
-    const call = requireLastRunReplyAgentCall();
-    expect(buildGroupChatContext).toHaveBeenCalledTimes(1);
-    const groupContextParams = requireMockCallArg(
-      vi.mocked(buildGroupChatContext),
-      "group chat context",
-    ) as {
-      sessionCtx?: {
-        Provider?: string;
-        Surface?: string;
-        ChatType?: string;
-        GroupChannel?: string;
-      };
-    };
-    expect(groupContextParams?.sessionCtx?.Provider).toBe("discord");
-    expect(groupContextParams?.sessionCtx?.Surface).toBe("discord");
-    expect(groupContextParams?.sessionCtx?.ChatType).toBe("channel");
-    expect(groupContextParams?.sessionCtx?.GroupChannel).toBe("#ops");
-    expect(call?.followupRun.run.extraSystemPromptStatic).toBe("group:discord:channel:#ops");
+      },
+    });
+    userTurnTranscriptRecorder?.markRuntimePersisted({
+      role: "user",
+      content: "#35676 Keśava: No wtf",
+      timestamp: 1_710_000_000_000,
+    });
+    expect(updateAmbientTranscriptWatermarkMock).toHaveBeenCalledWith({
+      storePath: "/tmp/openclaw-session-store.json",
+      sessionKey: "session-key",
+      key: '["telegram","","-100123",""]',
+      messageId: "35676",
+      timestampMs: 1_710_000_000_000,
+      expectedSessionId: expect.any(String),
+    });
+    expect(currentInboundContext?.text).toContain("#35675 obviyus ->#35674: Are you fr fr");
+    expect(currentInboundContext?.text).toContain("[OpenClaw room event]");
+    expect(currentInboundContext?.text).toContain(ROOM_EVENT_MESSAGE_TOOL_DIRECTIVE);
+    expect(currentInboundContext?.text).not.toContain("visible_reply_contract:");
+    expect(currentInboundContext?.text).not.toContain("Current event:");
   });
 
   it.each([
-    ["/new", "new"],
-    ["/reset", "reset"],
-  ] as const)(
-    "keeps inbound sender context in the bare %s model prompt while hiding startup instructions from transcript prompt",
-    async (commandText, startupAction) => {
-      vi.mocked(buildInboundUserContextPrefix).mockReturnValueOnce(
-        [
-          "Conversation info (untrusted metadata):",
-          "Sender (untrusted metadata):",
-          "sender_id",
-          "telegram-user-1",
-        ].join("\n"),
+    { kind: "room_event", mode: "steer" },
+    { kind: "user_request", mode: "collect" },
+    { kind: "room_event", mode: "interrupt" },
+  ] as const)("preserves queued $kind ownership in $mode mode", async ({ kind, mode }) => {
+    const { runtime: embeddedAgentRuntime } = await prepareActiveQueue(mode);
+    const abortController = new AbortController();
+    const sourceAbortController = new AbortController();
+    const operatorController = new AbortController();
+    const operatorAuthority = runFixtures.createTestOperatorAuthority({
+      profileId: "guest",
+      scopes: ["operator.write"],
+      signal: operatorController.signal,
+    });
+    const isUserRequest = kind === "user_request";
+    vi.mocked(buildInboundUserContextPrefix).mockReturnValueOnce(
+      isUserRequest ? "user request context" : "room context",
+    );
+    await runPrepared({
+      ...(mode === "interrupt"
+        ? {}
+        : {
+            opts: {
+              abortSignal: abortController.signal,
+              ...(isUserRequest
+                ? { operatorAuthority }
+                : { queuedFollowupAbortSignal: sourceAbortController.signal }),
+            },
+          }),
+      ...turn(
+        isUserRequest ? "@bot keep this" : "ambient",
+        { ...createProviderSurface("telegram"), ChatType: "group" },
+        { InboundEventKind: kind, MessageSid: isUserRequest ? "994" : "993", SenderName: "Alice" },
+      ),
+    });
+    const call = requireRunReplyAgentCall(-1);
+    expect(call.shouldFollowup).toBe(true);
+    expect(call.isActive).toBe(true);
+    if (mode === "interrupt") {
+      expect(call.shouldSteer).toBe(false);
+      expect(call.resolvedQueue.mode).toBe("interrupt");
+      expect(embeddedAgentRuntime.abortEmbeddedAgentRun).not.toHaveBeenCalled();
+      expect(sessionNativeRuntime.waitForSessionRunEnd).not.toHaveBeenCalled();
+    } else {
+      expect(call.followupRun.currentInboundEventKind).toBe(kind);
+      expect(call.followupRun.abortSignal).toBe(
+        isUserRequest ? undefined : sourceAbortController.signal,
       );
+      if (isUserRequest) {
+        expect(call.followupRun.operatorAuthority).toBe(operatorAuthority);
+        abortController.abort();
+        expect(resolveFollowupAbortSignal(call.followupRun)?.aborted).toBe(false);
+        operatorController.abort();
+        expect(resolveFollowupAbortSignal(call.followupRun)?.aborted).toBe(true);
+      }
+    }
+  });
 
-      await runPreparedReply(
-        baseParams({
-          ctx: {
-            Body: commandText,
-            RawBody: commandText,
-            CommandBody: commandText,
-            Provider: "webchat",
-            Surface: "webchat",
-            ChatType: "direct",
-          },
-          sessionCtx: {
-            Body: "",
-            BodyStripped: "",
-            Provider: "webchat",
-            Surface: "webchat",
-            ChatType: "direct",
-            SenderId: "telegram-user-1",
-            SenderName: "Ada Lovelace",
-          },
-          command: {
-            surface: "webchat",
-            channel: "webchat",
-            isAuthorizedSender: true,
-            abortKey: "session-key",
-            ownerList: [],
-            senderIsOwner: true,
-            rawBodyNormalized: commandText,
-            commandBodyNormalized: commandText,
-          } as never,
-        }),
-      );
+  it("keeps webchat room events on automatic source delivery", async () => {
+    await runPrepared({
+      opts: { sourceReplyDeliveryMode: "automatic" },
+      ...turn(
+        "webchat prompt",
+        { ...createProviderSurface("webchat"), ChatType: "direct" },
+        {
+          InboundEventKind: "room_event",
+          MessageSid: "webchat-room-event",
+          SenderName: "Operator",
+        },
+      ),
+    });
 
-      const call = requireLastRunReplyAgentCall();
-      expect(call?.commandBody).toContain("A new session was started via /new or /reset.");
-      expect(call?.commandBody).toContain("Conversation info (untrusted metadata):");
-      expect(call?.commandBody).toContain("Sender (untrusted metadata):");
-      expect(call?.commandBody).toContain("telegram-user-1");
-      expect(call?.followupRun.prompt).toContain("A new session was started via /new or /reset.");
-      expect(call?.followupRun.prompt).toContain("Sender (untrusted metadata):");
-      expect(call?.transcriptCommandBody).toBe(`[OpenClaw session ${startupAction}]`);
-      expect(call?.followupRun.transcriptPrompt).toBe(`[OpenClaw session ${startupAction}]`);
-      expect(call?.followupRun.transcriptPrompt).not.toContain("Sender (untrusted metadata):");
+    const { followupRun } = requireRunReplyAgentCall(-1);
+    expect(followupRun.run.sourceReplyDeliveryMode).toBe("automatic");
+    expect(followupRun.currentInboundContext?.text).not.toContain(
+      "visible_reply_contract: message_tool_only",
+    );
+  });
+
+  it.each(["background-task", "exec-event"])(
+    "keeps event metadata private and preserves %s provenance",
+    async (sourceTool) => {
+      const eventPrompt = "Check the completed background task.";
+      const syntheticConversationInfo =
+        'Conversation info:\n```json\n{"chat_id":"discord:channel-123"}\n```';
+      vi.mocked(buildInboundUserContextPrefix).mockReturnValueOnce(syntheticConversationInfo);
+
+      await runPrepared({
+        opts: { internalEventExecution: { onStarted: vi.fn(), onTerminal: vi.fn() } },
+        ...turn(
+          eventPrompt,
+          {
+            InternalTurnSource: "event",
+            ChatType: "direct",
+            OriginatingChannel: "discord",
+            OriginatingTo: "discord:channel-123",
+          },
+          {},
+          {
+            InputProvenance: { kind: "internal_system", sourceTool },
+          },
+        ),
+      });
+
+      const call = requireRunReplyAgentCall(-1);
+      expect(call?.commandBody).toContain(eventPrompt);
+      expect(call?.followupRun.prompt).toContain(eventPrompt);
+      expect(call?.followupRun.prompt).not.toContain(syntheticConversationInfo);
+      expect(buildInboundUserContextPrefix).not.toHaveBeenCalled();
+      expect(call?.sessionCtx).toMatchObject({
+        OriginatingChannel: "discord",
+        OriginatingTo: "discord:channel-123",
+      });
+      expect(call?.transcriptCommandBody).toBe(eventPrompt);
+      expect(call?.followupRun.transcriptPrompt).toBe(eventPrompt);
+      expect(call?.followupRun.userTurnTranscriptRecorder?.message).toMatchObject({
+        provenance: { kind: "internal_system", sourceTool },
+      });
     },
   );
 
-  it("keeps reset user notes visible while hiding startup instructions", async () => {
-    await runPreparedReply(
-      baseParams({
+  it.each([
+    ["discord", "channel-1", "slack", "C999", undefined, false],
+    ["telegram", "-100111", "telegram", "-100111", 42, true],
+  ] as const)(
+    "uses stored %s/%s facts only for a matching live %s/%s route",
+    async (baseChannel, baseTo, liveChannel, liveTo, threadId, usesBaseSession) => {
+      vi.mocked(buildSourceConversationContext).mockImplementation(({ sessionCtx }) =>
+        ["group", sessionCtx.Provider, sessionCtx.ChatType, sessionCtx.GroupChannel].join(":"),
+      );
+      const baseSessionKey = `agent:main:${baseChannel}:guild-1:${baseTo}`;
+      const baseSessionEntry: SessionEntry = {
+        sessionId: "base-session",
+        updatedAt: 1,
+        groupActivation: "always",
+        chatType: "channel",
+        groupId: "guild-1",
+        groupChannel: "#ops",
+        delivery: normalizeSessionDeliveryState({
+          context: { channel: baseChannel, to: baseTo, accountId: "work", threadId },
+          origin: {
+            provider: baseChannel,
+            surface: baseChannel,
+            chatType: "channel",
+            to: baseTo,
+            accountId: "work",
+          },
+        }),
+      };
+      const route: ReplyRunParams["ctx"] = {
+        OriginatingChannel: liveChannel,
+        OriginatingTo: liveTo,
+        MessageThreadId: threadId,
+        AccountId: "work",
+        ChatType: "channel",
+        InternalTurnSource: "cron",
+      };
+      await runPrepared({
+        conversation: prepareReplyConversation({ ctx: route, sessionEntry: baseSessionEntry }),
+        opts: {},
+        defaultActivation: "mention",
+        isNewSession: false,
+        systemSent: true,
+        sessionStore: { [baseSessionKey]: baseSessionEntry },
         ctx: {
-          Body: "/reset summarize my workspace",
-          RawBody: "/reset summarize my workspace",
-          CommandBody: "/reset summarize my workspace",
-          Provider: "webchat",
-          Surface: "webchat",
-          ChatType: "direct",
+          ...createInboundBody("scheduled wake"),
+          ...route,
+          SessionKey: `${baseSessionKey}:cron`,
         },
-        sessionCtx: {
-          Body: "",
-          BodyStripped: "",
-          Provider: "webchat",
-          Surface: "webchat",
-          ChatType: "direct",
+        sessionCtx: { ...createSessionBody("scheduled wake"), ...route },
+        sessionEntry: {
+          sessionId: "isolated-session",
+          updatedAt: 1,
+          systemSent: true,
         },
-        command: {
-          surface: "webchat",
-          channel: "webchat",
-          isAuthorizedSender: true,
-          abortKey: "session-key",
-          ownerList: [],
-          senderIsOwner: true,
-          rawBodyNormalized: "/reset summarize my workspace",
-          commandBodyNormalized: "/reset summarize my workspace",
-          softResetTriggered: true,
-          softResetTail: "summarize my workspace",
-        } as never,
-      }),
+      });
+      const expectedGroupChannel = usesBaseSession ? "#ops" : undefined;
+      const call = requireRunReplyAgentCall(-1);
+      expect(buildGroupIntro).toHaveBeenCalledWith({
+        activation: usesBaseSession ? "always" : undefined,
+        defaultActivation: "mention",
+      });
+      expect(vi.mocked(buildInboundMetaSystemPrompt).mock.calls[0]?.[0]).toMatchObject({
+        Provider: liveChannel,
+        Surface: liveChannel,
+        ChatType: "channel",
+        AccountId: "work",
+      });
+      expect(call.followupRun.run.chatType).toBe("channel");
+      expect(call.followupRun.run.extraSystemPromptStatic).toBe(
+        ["group", liveChannel, "channel", expectedGroupChannel].join(":"),
+      );
+      expect(call.followupRun.originatingChannel).toBe(liveChannel);
+      expect(call.followupRun.originatingTo).toBe(liveTo);
+    },
+  );
+
+  it("keeps CLI binding facts stable across room-event, primary, and cron assembly", async () => {
+    const stableMode = "message_tool_only";
+    const expectedPrompt = "group:telegram:group:message_tool_only";
+    vi.mocked(buildSourceConversationContext).mockImplementation(
+      ({ sessionCtx, sourceReplyDeliveryMode }) =>
+        [
+          "group",
+          sessionCtx.Provider,
+          sessionCtx.ChatType,
+          sourceReplyDeliveryMode ?? "automatic",
+        ].join(":"),
     );
-
-    const call = requireLastRunReplyAgentCall();
-    expect(call?.commandBody).toContain("A new session was started via /new or /reset.");
-    expect(call?.commandBody).toContain("summarize my workspace");
-    expect(call?.transcriptCommandBody).toBe("summarize my workspace");
-    expect(call?.followupRun.transcriptPrompt).toBe("summarize my workspace");
-  });
-
-  it("uses inbound origin channel for run messageProvider", async () => {
-    await runPreparedReply(
-      baseParams({
-        ctx: {
-          Body: "",
-          RawBody: "",
-          CommandBody: "",
-          ThreadHistoryBody: "Earlier message in this thread",
-          OriginatingChannel: "webchat",
-          OriginatingTo: "session:abc",
-          ChatType: "group",
-        },
-        sessionCtx: {
-          Body: "",
-          BodyStripped: "",
-          ThreadHistoryBody: "Earlier message in this thread",
-          MediaPath: "/tmp/input.png",
-          Provider: "telegram",
-          ChatType: "group",
-          OriginatingChannel: "telegram",
-          OriginatingTo: "telegram:123",
-        },
-      }),
-    );
-
-    const call = requireRunReplyAgentCall();
-    expect(call?.followupRun.run.messageProvider).toBe("webchat");
-  });
-
-  it("prefers Provider over Surface when origin channel is missing", async () => {
-    await runPreparedReply(
-      baseParams({
-        ctx: {
-          Body: "",
-          RawBody: "",
-          CommandBody: "",
-          ThreadHistoryBody: "Earlier message in this thread",
-          OriginatingChannel: undefined,
-          OriginatingTo: undefined,
-          Provider: "feishu",
-          Surface: "webchat",
-          ChatType: "group",
-        },
-        sessionCtx: {
-          Body: "",
-          BodyStripped: "",
-          ThreadHistoryBody: "Earlier message in this thread",
-          MediaPath: "/tmp/input.png",
-          Provider: "webchat",
-          ChatType: "group",
-          OriginatingChannel: undefined,
-          OriginatingTo: undefined,
-        },
-      }),
-    );
-
-    const call = requireRunReplyAgentCall();
-    expect(call?.followupRun.run.messageProvider).toBe("feishu");
-  });
-
-  it("uses the effective session account for followup originatingAccountId when AccountId is omitted", async () => {
-    await runPreparedReply(
-      baseParams({
-        ctx: {
-          Body: "",
-          RawBody: "",
-          CommandBody: "",
-          ThreadHistoryBody: "Earlier message in this thread",
-          OriginatingChannel: "discord",
-          OriginatingTo: "channel:24680",
-          ChatType: "group",
-          AccountId: undefined,
-        },
-        sessionCtx: {
-          Body: "",
-          BodyStripped: "",
-          ThreadHistoryBody: "Earlier message in this thread",
-          MediaPath: "/tmp/input.png",
-          Provider: "discord",
-          ChatType: "group",
-          OriginatingChannel: "discord",
-          OriginatingTo: "channel:24680",
-          AccountId: "work",
-        },
-      }),
-    );
-
-    const call = requireRunReplyAgentCall();
-    expect(call?.followupRun.originatingAccountId).toBe("work");
-  });
-
-  it("uses transport thread metadata for followup originatingThreadId", async () => {
-    await runPreparedReply(
-      baseParams({
-        ctx: {
-          Body: "",
-          RawBody: "",
-          CommandBody: "",
-          ThreadHistoryBody: "Earlier message in this thread",
-          OriginatingChannel: "slack",
-          OriginatingTo: "user:U1",
-          ChatType: "direct",
-          MessageThreadId: undefined,
-          TransportThreadId: "650.000",
-        },
-        sessionCtx: {
-          Body: "",
-          BodyStripped: "",
-          ThreadHistoryBody: "Earlier message in this thread",
-          MediaPath: "/tmp/input.png",
-          Provider: "slack",
-          ChatType: "direct",
-          OriginatingChannel: "slack",
-          OriginatingTo: "user:U1",
-          TransportThreadId: "650.000",
-        },
-      }),
-    );
-
-    const call = requireRunReplyAgentCall();
-    expect(call?.followupRun.originatingThreadId).toBe("650.000");
-  });
-
-  it("passes suppressTyping through typing mode resolution", async () => {
-    await runPreparedReply(
-      baseParams({
-        opts: {
-          suppressTyping: true,
-        },
-      }),
-    );
-
-    const call = requireMockCallArg(vi.mocked(resolveTypingMode), "typing mode params") as {
-      suppressTyping?: boolean;
+    const cfg = createConfig({ messages: { visibleReplies: "message_tool" } });
+    const sessionEntry = createTelegramGroupSession();
+    const stableOptions: ReplyRunParams["opts"] = {
+      sourceReplyDeliveryMode: stableMode,
+      sessionPromptSourceReplyDeliveryMode: stableMode,
     };
-    expect(call?.suppressTyping).toBe(true);
-  });
+    // Scheduled wakes must derive the same stable session policy.
+    for (const kind of ["room_event", "primary", "cron"] as const) {
+      const isWake = kind === "cron";
+      const messageId = kind === "room_event" ? "msg-1" : "msg-2";
+      await runPrepared({
+        cfg,
+        opts: { ...stableOptions },
+        isNewSession: false,
+        systemSent: true,
+        sessionEntry,
+        ...turn(
+          isWake ? "scheduled wake" : "@bot check this",
+          isWake
+            ? { InternalTurnSource: kind }
+            : { ...createProviderSurface("telegram"), ChatType: "group", MessageSid: messageId },
+          kind === "room_event" ? { InboundEventKind: kind } : {},
+          isWake ? { SessionKey: "agent:main:telegram:-100123" } : {},
+        ),
+      });
+    }
 
-  it("routes queued system events into user prompt text, not system prompt context", async () => {
-    vi.mocked(drainFormattedSystemEventBlock).mockResolvedValueOnce({
-      text: "System: [t] Model switched.",
-      forceSenderIsOwnerFalse: false,
-    });
-
-    await runPreparedReply(baseParams());
-
-    const call = requireRunReplyAgentCall();
-    expect(call.commandBody).toContain("System: [t] Model switched.");
-    expect(call.followupRun.run.extraSystemPrompt ?? "").not.toContain("Runtime System Events");
-  });
-
-  it("downgrades sender ownership when drained system events request owner downgrade", async () => {
-    vi.mocked(drainFormattedSystemEventBlock).mockResolvedValueOnce({
-      text: "System: [t] External webhook payload.",
-      forceSenderIsOwnerFalse: true,
-    });
-    const params = ownerParams();
-
-    await runPreparedReply(params);
-
-    const call = requireRunReplyAgentCall();
-    expect(call?.followupRun.run.senderIsOwner).toBe(false);
-  });
-
-  it("keeps sender ownership when drained system events do not request owner downgrade", async () => {
-    vi.mocked(drainFormattedSystemEventBlock).mockResolvedValueOnce({
-      text: "System: [t] Trusted event.",
-      forceSenderIsOwnerFalse: false,
-    });
-    const params = ownerParams();
-
-    await runPreparedReply(params);
-
-    const call = requireRunReplyAgentCall();
-    expect(call?.followupRun.run.senderIsOwner).toBe(true);
-  });
-
-  it("does not downgrade sender ownership when trusted event text contains the untrusted marker", async () => {
-    vi.mocked(drainFormattedSystemEventBlock).mockResolvedValueOnce({
-      text: "System: [t] Relay text mentions System (untrusted): but event is trusted.",
-      forceSenderIsOwnerFalse: false,
-    });
-    const params = ownerParams();
-
-    await runPreparedReply(params);
-
-    const call = requireRunReplyAgentCall();
-    expect(call?.followupRun.run.senderIsOwner).toBe(true);
-  });
-
-  it("preserves first-token think hint when system events are prepended", async () => {
-    // drainFormattedSystemEventBlock returns the events block; the caller prepends it.
-    // The hint must be extracted from the user body BEFORE prepending, so "System:"
-    // does not shadow the low|medium|high shorthand.
-    vi.mocked(drainFormattedSystemEventBlock).mockResolvedValueOnce({
-      text: "System: [t] Node connected.",
-      forceSenderIsOwnerFalse: false,
-    });
-
-    await runPreparedReply(
-      baseParams({
-        ctx: { Body: "low tell me about cats", RawBody: "low tell me about cats" },
-        sessionCtx: { Body: "low tell me about cats", BodyStripped: "low tell me about cats" },
-        resolvedThinkLevel: undefined,
-      }),
+    const roomEvent = requireRunReplyAgentCall(0).followupRun;
+    const primary = requireRunReplyAgentCall(1).followupRun.run;
+    const cron = requireRunReplyAgentCall(2).followupRun.run;
+    expect(roomEvent.run.sourceReplyDeliveryMode).toBe("message_tool_only");
+    expect(primary.sourceReplyDeliveryMode).toBe(stableMode);
+    expect(cron.sourceReplyDeliveryMode).toBe(stableMode);
+    expect(roomEvent.run.extraSystemPrompt).toBe(expectedPrompt);
+    expect(roomEvent.currentInboundContext?.text).toContain(
+      "You were not explicitly tagged or mentioned in this room event",
     );
+    for (const prepared of [roomEvent.run, primary, cron]) {
+      expect(prepared.extraSystemPromptStatic).toBe(expectedPrompt);
+      expect(prepared.cliSessionBindingFacts).toEqual({
+        extraSystemPromptStatic: expectedPrompt,
+        sourceReplyDeliveryMode: stableMode,
+      });
+    }
+  });
+
+  it.each(["originless", "message-tool-denied"] as const)(
+    "resolves automatic synthetic stable facts for %s sessions",
+    async (kind) => {
+      const originless = kind === "originless";
+      if (originless) {
+        vi.mocked(buildSourceConversationContext).mockReturnValue("direct-context");
+        resolveAgentHarnessDeliveryDefaultsMock.mockClear();
+      } else {
+        vi.mocked(buildSourceConversationContext).mockImplementation(
+          ({ sourceReplyDeliveryMode }) =>
+            ["group", sourceReplyDeliveryMode ?? "automatic"].join(":"),
+        );
+      }
+      await runPrepared({
+        cfg: createConfig(
+          !originless
+            ? { messages: { visibleReplies: "message_tool" }, tools: { deny: ["message"] } }
+            : {},
+        ),
+        opts: {},
+        isNewSession: false,
+        systemSent: true,
+        sessionEntry: originless
+          ? { sessionId: "session-internal", updatedAt: 1, systemSent: true, chatType: "direct" }
+          : createTelegramGroupSession(),
+        ...turn(
+          "scheduled wake",
+          {
+            InternalTurnSource: "event",
+            InputProvenance: { kind: "internal_system", sourceTool: "background-task" },
+          },
+          originless ? { ChatType: "direct" } : {},
+          { SessionKey: originless ? "agent:main:main" : "agent:main:telegram:-100123" },
+        ),
+      });
+      expect(
+        requireRunReplyAgentCall().followupRun.run.cliSessionBindingFacts?.sourceReplyDeliveryMode,
+      ).toBe("automatic");
+      if (originless) {
+        expect(
+          resolveAgentHarnessDeliveryDefaultsMock.mock.calls.map(([params]) => ({
+            provider: params.provider,
+            modelId: params.modelId,
+          })),
+        ).toEqual([{ provider: "anthropic", modelId: "claude-opus-4-1" }]);
+      }
+    },
+  );
+
+  it("keeps group intro in the session-stable CLI prompt after turn one", async () => {
+    vi.mocked(buildSourceConversationContext).mockReturnValue("group:telegram:group:automatic");
+    vi.mocked(buildGroupIntro).mockReturnValue("intro:mention");
+    const sessionEntry = createTelegramGroupSession();
+    const opts: ReplyRunParams["opts"] = {
+      sourceReplyDeliveryMode: "automatic",
+      sessionPromptSourceReplyDeliveryMode: "automatic",
+    };
+
+    await runPrepared({
+      opts: { ...opts },
+      isNewSession: true,
+      systemSent: false,
+      sessionEntry,
+      ...turn("@bot first", { ...createProviderSurface("telegram"), ChatType: "group" }),
+    });
+    await runPrepared({
+      opts: { ...opts },
+      isNewSession: false,
+      systemSent: true,
+      sessionEntry,
+      ...turn("second", { ...createProviderSurface("telegram"), ChatType: "group" }),
+    });
+
+    const firstRun = requireRunReplyAgentCall(0).followupRun.run;
+    const secondRun = requireRunReplyAgentCall(1).followupRun.run;
+    expect(firstRun.extraSystemPromptStatic).toBe(
+      "group:telegram:group:automatic\n\nintro:mention",
+    );
+    expect(secondRun.extraSystemPromptStatic).toBe(firstRun.extraSystemPromptStatic);
+    expect(secondRun.cliSessionBindingFacts).toEqual(firstRun.cliSessionBindingFacts);
+  });
+
+  it("captures the prepared reply policy for queued Slack runs", async () => {
+    await runPrepared({
+      cfg: createConfig({
+        channels: { slack: { replyToMode: "all" } },
+      }),
+      ...turn(
+        "",
+        {
+          ThreadHistoryBody: "Earlier message in this thread",
+          Provider: "slack",
+          OriginatingTo: "C123",
+          ChatType: "group",
+          ReplyToMode: "off",
+        },
+        { media: [{ path: "/tmp/input.png" }], OriginatingChannel: "slack", ReplyToId: "101.001" },
+        { OriginatingChannel: undefined },
+      ),
+    });
+
+    const call = requireRunReplyAgentCall();
+    expect(call?.followupRun.originatingReplyToId).toBe("101.001");
+    expect(call?.followupRun.originatingReplyToMode).toBe("off");
+  });
+
+  it("keeps cross-channel cron reply policy independent of remembered chat type", async () => {
+    for (const liveChatType of [undefined, "direct"] as const) {
+      vi.mocked(runReplyAgent).mockClear();
+      const route = {
+        InternalTurnSource: "cron" as const,
+        OriginatingChannel: "slack" as const,
+        OriginatingTo: "user:U1",
+        ChatType: liveChatType,
+      };
+      await runPrepared({
+        cfg: createConfig({
+          channels: {
+            slack: {
+              replyToMode: "all",
+              replyToModeByChatType: { channel: "off", direct: "first" },
+            },
+          },
+        }),
+        opts: {},
+        ...turn("scheduled wake", route),
+        sessionEntry: {
+          sessionId: "session-1",
+          updatedAt: 1,
+          chatType: "channel",
+          delivery: normalizeSessionDeliveryState({
+            context: { channel: "discord", to: "channel:remembered" },
+          }),
+        },
+      });
+
+      const call = requireRunReplyAgentCall();
+      expect(call.followupRun.originatingChannel).toBe("slack");
+      expect(call.followupRun.originatingChatType).toBe(liveChatType);
+      expect(call.followupRun.run.chatType).toBe(liveChatType);
+      expect(call.followupRun.originatingReplyToMode).toBe(liveChatType ? "first" : "all");
+    }
+  });
+
+  it("includes route system events in a thread-scoped turn", async () => {
+    await useActualSystemEventDrain();
+    enqueueSystemEvent("Slack reaction added: :eyes:", {
+      sessionKey: "agent:main:slack:channel:c123",
+    });
+    enqueueSystemEvent("Slack message in #claw-test from Alice", {
+      sessionKey: "agent:main:slack:channel:c123:thread:123.456",
+    });
+
+    await runPrepared({
+      agentId: "main",
+      ctx: createInboundBody("report queued reactions"),
+      opts: withReplySystemEventContext({}, { sessionKey: "agent:main:slack:channel:c123" }),
+      provider: "",
+      model: "",
+      resolvedThinkLevel: "off",
+      sessionKey: "agent:main:slack:channel:c123:thread:123.456",
+    });
+
+    const followupRun = requireRunReplyAgentCall().followupRun;
+    const context = followupRun.currentInboundContext;
+    expect(followupRun.prompt).toBe("A new session was started via /new or /reset.");
+    for (const event of [
+      "Slack reaction added: :eyes:",
+      "Slack message in #claw-test from Alice",
+    ]) {
+      expect(context?.text).toContain(event);
+      expect(context?.fragments).toContainEqual({
+        kind: "conversation-data",
+        text: expect.stringContaining(event),
+      });
+      expect(followupRun.transcriptPrompt).not.toContain(event);
+    }
+    expect(peekSystemEventEntries("agent:main:slack:channel:c123")).toStrictEqual([]);
+    expect(peekSystemEventEntries("agent:main:slack:channel:c123:thread:123.456")).toStrictEqual(
+      [],
+    );
+  });
+
+  it.each(["assigned", "session-internal"] as const)(
+    "selects the session personal profile, never the incoming participant: %s",
+    async (kind) => {
+      const params = ownerParams();
+      params.sessionEntry = {
+        sessionId: "session-owner-profile",
+        updatedAt: 1,
+        createdActor: { type: "human", source: "profile", id: "alice" },
+        ...(kind === "assigned"
+          ? { owner: { actor: { type: "human" as const, id: "carol" } } }
+          : {}),
+      };
+      prepareSessionParticipantInput(params.ctx, { type: "profile", id: "bob" });
+      params.ctx.SenderId = "bob";
+      if (kind === "session-internal") {
+        params.sessionCtx.InputProvenance = { kind: "internal_system", sourceTool: "fixture" };
+      }
+      await runPreparedReply(params);
+      expect(requireRunReplyAgentCall().followupRun.run.bootstrapUserProfileId).toBe(
+        kind === "session-internal" ? "alice" : "carol",
+      );
+    },
+  );
+
+  it("preserves first-token think hint with separate system event context", async () => {
+    // Event context must not shadow the user's low|medium|high shorthand.
+    vi.mocked(drainFormattedSystemEvents).mockResolvedValueOnce("System: [t] Node connected.");
+
+    const code = "Run  this:\r\n    if True:\r\n        print('a  b')";
+    await runPrepared({
+      ctx: createInboundBody(`low ${code}`),
+      sessionCtx: createSessionBody(`low ${code}`),
+      resolvedThinkLevel: undefined,
+    });
 
     const call = requireRunReplyAgentCall();
     // Think hint extracted before events arrived — level must be "low", not the model default.
     expect(call.followupRun.run.thinkLevel).toBe("low");
-    // The stripped user text (no "low" token) must still appear after the event block.
-    expect(call.commandBody).toContain("tell me about cats");
+    expect(call.followupRun.run.thinkLevelOverride).toBe("low");
+    // Removing the think hint preserves every remaining user byte.
+    expect(call.commandBody).toBe(code);
     expect(call.commandBody).not.toMatch(/^low\b/);
-    // System events are still present in the body.
-    expect(call.commandBody).toContain("System: [t] Node connected.");
-  });
-
-  it("carries system events into followupRun.prompt for deferred turns", async () => {
-    // drainFormattedSystemEventBlock returns the events block; the caller prepends it to
-    // effectiveBaseBody for the queue path so deferred turns see events.
-    vi.mocked(drainFormattedSystemEventBlock).mockResolvedValueOnce({
+    expect(call.followupRun.prompt).toBe(`low ${code}`);
+    const context = call.followupRun.currentInboundContext;
+    expect(context?.text).toContain("System: [t] Node connected.");
+    expect(context?.fragments).toContainEqual({
+      kind: "conversation-data",
       text: "System: [t] Node connected.",
-      forceSenderIsOwnerFalse: false,
     });
-
-    await runPreparedReply(baseParams());
-
-    const call = requireRunReplyAgentCall();
-    expect(call.followupRun.prompt).toContain("System: [t] Node connected.");
   });
 
-  it("does not strip think-hint token from deferred queue body", async () => {
-    // In steer mode the inferred thinkLevel is never consumed, so the first token
-    // must not be stripped from the queue/steer body (followupRun.prompt).
-    vi.mocked(drainFormattedSystemEventBlock).mockResolvedValueOnce(undefined);
-
-    await runPreparedReply(
-      baseParams({
-        ctx: { Body: "low steer this conversation", RawBody: "low steer this conversation" },
-        sessionCtx: {
-          Body: "low steer this conversation",
-          BodyStripped: "low steer this conversation",
-        },
-        resolvedThinkLevel: undefined,
-      }),
-    );
-
-    const call = requireRunReplyAgentCall();
-    // Queue body (used by steer mode) must keep the full original text.
-    expect(call.followupRun.prompt).toContain("low steer this conversation");
+  it("records default thinking origin when the directive clears the level", async () => {
+    const params = ownerParams();
+    params.directives = {
+      ...params.directives,
+      hasThinkDirective: true,
+      thinkLevel: undefined,
+      clearThinkLevel: true,
+    };
+    params.resolvedThinkLevel = undefined;
+    await runPreparedReply(params);
+    expect(requireRunReplyAgentCall().followupRun.run.thinkLevelOverride).toBe("default");
   });
+
+  registerSystemEventAdmissionCases({ runPrepared, requireRunReplyAgentCall });
 });
+/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

@@ -1,26 +1,31 @@
-import type { AuthProfileStore } from "../agents/auth-profiles/types.js";
-import type { OpenClawConfig } from "../config/types.openclaw.js";
-import type { MediaNormalizationEntry } from "../media-generation/normalization.types.js";
+import type { MediaNormalizationEntry } from "../../packages/media-generation-core/src/normalization.js";
 
+/** Video asset returned by a provider after generation or transformation. */
 export type GeneratedVideoAsset = {
-  /** Raw video bytes. Required for local delivery; omit when url is provided instead. */
+  /** Non-empty raw video bytes; may accompany url as a delivery fallback. */
   buffer?: Buffer;
-  /** External URL for the video (for example a pre-signed cloud storage URL).
-   * When set and buffer is absent, delivery surfaces can forward the URL
-   * without downloading the full video into memory first. */
+  /** Provider-hosted URL returned instead of bytes or alongside them as a delivery fallback.
+   * When buffer is absent, callers can forward or download without materializing the video. */
   url?: string;
   mimeType: string;
   fileName?: string;
   metadata?: Record<string, unknown>;
 };
 
-export type VideoGenerationResolution = "480P" | "720P" | "768P" | "1080P" | (string & {});
+/** Resolution label accepted by video generation providers. */
+export type VideoGenerationResolution =
+  | "360P"
+  | "480P"
+  | "540P"
+  | "720P"
+  | "768P"
+  | "1080P"
+  | (string & {});
 
 /**
- * Canonical semantic role hints for reference assets. The list covers the
- * near-universal I2V vocabulary plus per-kind reference roles. Providers may
- * accept additional role strings (extend the asset.role type with a plain
- * string at call sites) — core forwards whatever value is set.
+ * Canonical semantic role hints for reference assets (first/last frame,
+ * reference image/video/audio). Providers may accept additional role strings;
+ * the asset.role type accepts both canonical values and arbitrary strings.
  */
 export type VideoGenerationAssetRole =
   | "first_frame"
@@ -29,6 +34,7 @@ export type VideoGenerationAssetRole =
   | "reference_video"
   | "reference_audio";
 
+/** Source media asset supplied to image/video/audio-to-video providers. */
 export type VideoGenerationSourceAsset = {
   url?: string;
   buffer?: Buffer;
@@ -37,75 +43,23 @@ export type VideoGenerationSourceAsset = {
   /**
    * Optional semantic role hint forwarded to the provider. Canonical values
    * come from `VideoGenerationAssetRole`; plain strings are accepted for
-   * provider-specific extensions. Core does not validate the value beyond
-   * shape.
+   * provider-specific extensions.
    */
-  // Union with `(string & {})` keeps autocomplete on the canonical values while
-  // still accepting arbitrary provider-specific role strings.
   role?: VideoGenerationAssetRole | (string & {});
   metadata?: Record<string, unknown>;
 };
 
-export type VideoGenerationProviderConfiguredContext = {
-  cfg?: OpenClawConfig;
-  agentDir?: string;
-};
-
-export type VideoGenerationRequest = {
-  provider: string;
-  model: string;
-  prompt: string;
-  cfg: OpenClawConfig;
-  agentDir?: string;
-  authStore?: AuthProfileStore;
-  timeoutMs?: number;
-  size?: string;
-  aspectRatio?: string;
-  resolution?: VideoGenerationResolution;
-  durationSeconds?: number;
-  /** Enable generated audio in the output when the provider supports it. Distinct from inputAudios (reference audio input). */
-  audio?: boolean;
-  watermark?: boolean;
-  inputImages?: VideoGenerationSourceAsset[];
-  inputVideos?: VideoGenerationSourceAsset[];
-  /** Reference audio assets (e.g. background music). Role field on each asset is forwarded to the provider as-is. */
-  inputAudios?: VideoGenerationSourceAsset[];
-  /** Arbitrary provider-specific options forwarded as-is to provider.generateVideo. Core does not validate or log the contents. */
-  providerOptions?: Record<string, unknown>;
-};
-
-export type VideoGenerationModelCapabilitiesContext = {
-  provider: string;
-  model: string;
-  cfg: OpenClawConfig;
-  agentDir?: string;
-  authStore?: AuthProfileStore;
-  timeoutMs?: number;
-};
-
+/** Provider video generation response returned to the runtime. */
 export type VideoGenerationResult = {
   videos: GeneratedVideoAsset[];
   model?: string;
   metadata?: Record<string, unknown>;
 };
 
-export type VideoGenerationIgnoredOverride = {
-  key: "size" | "aspectRatio" | "resolution" | "audio" | "watermark";
-  value: string | boolean;
-};
-
+/** Supported high-level video generation operation modes. */
 export type VideoGenerationMode = "generate" | "imageToVideo" | "videoToVideo";
 
-/**
- * Primitive type tag for a declared `providerOptions` key. Core validates
- * the agent-supplied value against this tag before forwarding it to the
- * provider. Kept deliberately narrow — plugins that need richer shapes
- * should keep those fields out of the typed contract and reinterpret the
- * forwarded opaque value inside their own provider code.
- */
-export type VideoGenerationProviderOptionType = "number" | "boolean" | "string";
-
-/* jscpd:ignore-start -- Core mirrors public SDK capability shape; assignability checks guard drift. */
+/** Capability limits and supported options for one video generation mode. */
 export type VideoGenerationModeCapabilities = {
   maxVideos?: number;
   maxInputImages?: number;
@@ -124,28 +78,44 @@ export type VideoGenerationModeCapabilities = {
   supportsSize?: boolean;
   supportsAspectRatio?: boolean;
   supportsResolution?: boolean;
-  /** Provider can generate audio in the output video. */
   supportsAudio?: boolean;
   supportsWatermark?: boolean;
   /**
-   * Declared typed schema for the opaque `VideoGenerationRequest.providerOptions`
-   * bag. Keys listed here are accepted; any other keys the agent passes are
-   * rejected at the runtime fallback boundary so mis-typed or provider-specific
-   * options never silently reach the wrong provider. Plugins that currently
-   * accept no providerOptions should leave this undefined or set to `{}`.
+   * Declared typed schema for `VideoGenerationRequest.providerOptions`. Keys
+   * listed here are accepted and validated against the declared primitive
+   * type before forwarding; unknown keys or type mismatches skip the
+   * candidate provider at runtime so mis-typed or provider-specific options
+   * never silently reach the wrong provider.
    */
-  providerOptions?: Readonly<Record<string, VideoGenerationProviderOptionType>>;
+  /**
+   * Primitive type tag for a declared `providerOptions` key. Keep narrow —
+   * plugins that need richer shapes should leave them out of the typed contract
+   * and interpret the forwarded opaque value inside their own provider code.
+   */
+  providerOptions?: Readonly<Record<string, "number" | "boolean" | "string">>;
 };
-/* jscpd:ignore-end */
 
+/** Capability block for transform modes that may be independently enabled. */
 export type VideoGenerationTransformCapabilities = VideoGenerationModeCapabilities & {
   enabled: boolean;
 };
 
+/** Full provider capability map including base and transform mode overrides. */
 export type VideoGenerationProviderCapabilities = VideoGenerationModeCapabilities & {
   generate?: VideoGenerationModeCapabilities;
   imageToVideo?: VideoGenerationTransformCapabilities;
   videoToVideo?: VideoGenerationTransformCapabilities;
+};
+
+/** Static catalog metadata that overrides provider defaults for one video model. */
+export type VideoGenerationCatalogModelEntry = {
+  capabilities?: VideoGenerationProviderCapabilities;
+  modes?: readonly VideoGenerationMode[];
+};
+
+export type VideoGenerationIgnoredOverride = {
+  key: "size" | "aspectRatio" | "resolution" | "audio" | "watermark";
+  value: string | boolean;
 };
 
 export type VideoGenerationNormalization = {
@@ -153,21 +123,4 @@ export type VideoGenerationNormalization = {
   aspectRatio?: MediaNormalizationEntry<string>;
   resolution?: MediaNormalizationEntry<VideoGenerationResolution>;
   durationSeconds?: MediaNormalizationEntry<number>;
-};
-
-export type VideoGenerationProvider = {
-  id: string;
-  aliases?: string[];
-  label?: string;
-  defaultModel?: string;
-  models?: string[];
-  capabilities: VideoGenerationProviderCapabilities;
-  isConfigured?: (ctx: VideoGenerationProviderConfiguredContext) => boolean;
-  resolveModelCapabilities?: (
-    ctx: VideoGenerationModelCapabilitiesContext,
-  ) =>
-    | VideoGenerationProviderCapabilities
-    | undefined
-    | Promise<VideoGenerationProviderCapabilities | undefined>;
-  generateVideo: (req: VideoGenerationRequest) => Promise<VideoGenerationResult>;
 };

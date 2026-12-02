@@ -1,27 +1,35 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { expectDefined, normalizeOptionalString } from "@openclaw/normalization-core";
+import {
+  extractErrorCode,
+  formatErrorMessage,
+  readErrorName,
+} from "@openclaw/normalization-core/error-coercion";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { resolveStateDir } from "../config/paths.js";
-import { createAsyncLock, tryReadJson, writeJson } from "./json-files.js";
-
-// --- Types ---
-
-type WebPushSubscription = {
-  subscriptionId: string;
-  endpoint: string;
-  keys: { p256dh: string; auth: string };
-  createdAtMs: number;
-  updatedAtMs: number;
-};
-
-type WebPushRegistrationState = {
-  subscriptionsByEndpointHash: Record<string, WebPushSubscription>;
-};
-
-type VapidKeyPair = {
-  publicKey: string;
-  privateKey: string;
-  subject: string;
-};
+import { createSubsystemLogger } from "../logging/subsystem.js";
+import { createLazyRuntimeModule } from "../shared/lazy-runtime.js";
+import { pathMayExistSync } from "./path-existence.js";
+import {
+  WebPushSubscriptionBindingError,
+  deleteBoundWebPushSubscription,
+  deleteWebPushSubscriptionIfCurrent,
+  hashWebPushEndpoint,
+  hasBoundWebPushSubscriptions,
+  insertVapidKeyPairIfAbsent,
+  isValidWebPushEndpoint,
+  isValidWebPushKey,
+  listWebPushSubscriptions,
+  withWebPushSubscriptions,
+  readPersistedVapidKeyPair,
+  upsertWebPushSubscription,
+  setWebPushSubscriptionPreferences,
+  DEFAULT_WEB_PUSH_VAPID_SUBJECT,
+  type VapidKeyPair,
+  type WebPushSubscription,
+  type WebPushMutationGuard,
+} from "./push-web-store.js";
 
 type WebPushSendResult = {
   ok: boolean;
@@ -30,80 +38,60 @@ type WebPushSendResult = {
   error?: string;
 };
 
-// --- Constants ---
+const log = createSubsystemLogger("gateway/web-push");
+const vapidHeaders = new Map<string, { Authorization: string }>();
 
-const WEB_PUSH_STATE_FILENAME = "push/web-push-subscriptions.json";
-const VAPID_KEYS_FILENAME = "push/vapid-keys.json";
-const MAX_ENDPOINT_LENGTH = 2048;
-const MAX_KEY_LENGTH = 512;
-const DEFAULT_VAPID_SUBJECT = "mailto:openclaw@localhost";
-
-const withLock = createAsyncLock();
+const LEGACY_WEB_PUSH_PATHS = ["push/web-push-subscriptions.json", "push/vapid-keys.json"] as const;
 
 type WebPushRuntime = typeof import("web-push");
 type WebPushRuntimeModule = WebPushRuntime & { default?: WebPushRuntime };
+type WebPushDeliveryOptions = Pick<
+  NonNullable<Parameters<WebPushRuntime["sendNotification"]>[2]>,
+  "TTL" | "timeout" | "topic" | "urgency"
+>;
 
-let webPushRuntimePromise: Promise<WebPushRuntime> | undefined;
+export {
+  WebPushSubscriptionBindingError,
+  hasBoundWebPushSubscriptions,
+  setWebPushSubscriptionPreferences,
+};
+export type { BoundWebPushSubscription } from "./push-web-store.js";
+export {
+  deleteWebPushApprovalDeliveryTargets,
+  listTerminalWebPushApprovalDeliveryIds,
+  listWebPushApprovalDeliveryTargets,
+  prepareWebPushApprovalDeliveries,
+  withBoundWebPushSubscriptions,
+  withBoundWebPushSubscriptionByEndpoint,
+} from "./push-web-store.js";
 
-async function loadWebPushRuntime(): Promise<WebPushRuntime> {
-  webPushRuntimePromise ??= import("web-push").then(
-    (mod: WebPushRuntimeModule) => mod.default ?? mod,
-  );
-  return await webPushRuntimePromise;
-}
+const loadWebPushRuntime = createLazyRuntimeModule(() =>
+  import("web-push").then((mod: WebPushRuntimeModule) => mod.default ?? mod),
+);
 
-// --- Helpers ---
-
-function resolveWebPushStatePath(baseDir?: string): string {
-  const root = baseDir ?? resolveStateDir();
-  return path.join(root, WEB_PUSH_STATE_FILENAME);
-}
-
-function resolveVapidKeysPath(baseDir?: string): string {
-  const root = baseDir ?? resolveStateDir();
-  return path.join(root, VAPID_KEYS_FILENAME);
-}
-
-function hashEndpoint(endpoint: string): string {
-  return createHash("sha256").update(endpoint).digest("hex").slice(0, 32);
-}
-
-function isValidEndpoint(endpoint: string): boolean {
-  if (!endpoint || endpoint.length > MAX_ENDPOINT_LENGTH) {
-    return false;
+// Production callers run under the Gateway's lifetime state/config lock. Doctor must
+// acquire those same locks before claiming legacy files, so this check remains stable
+// through the following SQLite operation or asynchronous delivery fan-out.
+function assertLegacyWebPushMigrationComplete(baseDir?: string): void {
+  const stateDir = baseDir ?? resolveStateDir();
+  const pendingLegacyPath = LEGACY_WEB_PUSH_PATHS.find((relativePath) => {
+    const sourcePath = path.join(stateDir, relativePath);
+    return pathMayExistSync(sourcePath) || pathMayExistSync(`${sourcePath}.doctor-importing`);
+  });
+  if (pendingLegacyPath) {
+    throw new Error(
+      `legacy Web Push state requires migration; run \`openclaw doctor --fix\` before using Web Push`,
+    );
   }
-  try {
-    const url = new URL(endpoint);
-    return url.protocol === "https:";
-  } catch {
-    return false;
-  }
 }
-
-function isValidKey(key: string): boolean {
-  return typeof key === "string" && key.length > 0 && key.length <= MAX_KEY_LENGTH;
-}
-
-// --- State persistence ---
-
-async function loadState(baseDir?: string): Promise<WebPushRegistrationState> {
-  const filePath = resolveWebPushStatePath(baseDir);
-  const state = await tryReadJson<WebPushRegistrationState>(filePath);
-  return state ?? { subscriptionsByEndpointHash: {} };
-}
-
-async function persistState(state: WebPushRegistrationState, baseDir?: string): Promise<void> {
-  const filePath = resolveWebPushStatePath(baseDir);
-  await writeJson(filePath, state, { trailingNewline: true });
-}
-
-// --- VAPID keys ---
 
 export async function resolveVapidKeys(baseDir?: string): Promise<VapidKeyPair> {
+  assertLegacyWebPushMigrationComplete(baseDir);
+
   // Env vars take precedence — allows operators to share a stable VAPID
   // identity across multiple gateway instances.
-  const envPublic = resolveVapidPublicKeyFromEnv();
-  const envPrivate = resolveVapidPrivateKeyFromEnv();
+  const envPublic = normalizeOptionalString(process.env.OPENCLAW_VAPID_PUBLIC_KEY);
+  const envPrivate = normalizeOptionalString(process.env.OPENCLAW_VAPID_PRIVATE_KEY);
   if (envPublic && envPrivate) {
     return {
       publicKey: envPublic,
@@ -112,49 +100,36 @@ export async function resolveVapidKeys(baseDir?: string): Promise<VapidKeyPair> 
     };
   }
 
-  // Fall back to persisted keys, generating on first use under a lock to
-  // prevent concurrent bootstraps from writing different keypairs.
-  return await withLock(async () => {
-    const filePath = resolveVapidKeysPath(baseDir);
-    const existing = await tryReadJson<VapidKeyPair>(filePath);
-    if (existing?.publicKey && existing?.privateKey) {
-      return {
-        publicKey: existing.publicKey,
-        privateKey: existing.privateKey,
-        // Env var always wins so operators can change subject without deleting vapid-keys.json.
-        subject: resolveVapidSubjectFromEnv(),
-      };
-    }
+  const existing = await readPersistedVapidKeyPair(baseDir);
+  if (existing) {
+    return { ...existing, subject: resolveVapidSubjectFromEnv() };
+  }
 
-    const webPush = await loadWebPushRuntime();
-    const keys = webPush.generateVAPIDKeys();
-    const pair: VapidKeyPair = {
+  // Generation can race across gateway processes. SQLite selects one durable
+  // identity, then every contender returns that committed keypair.
+  const webPush = await loadWebPushRuntime();
+  const keys = webPush.generateVAPIDKeys();
+  const pair = await insertVapidKeyPairIfAbsent({
+    candidate: {
       publicKey: keys.publicKey,
       privateKey: keys.privateKey,
       subject: resolveVapidSubjectFromEnv(),
-    };
-    await writeJson(filePath, pair, { trailingNewline: true });
-    return pair;
+    },
+    stateDir: baseDir,
   });
+  return { ...pair, subject: resolveVapidSubjectFromEnv() };
 }
 
 function resolveVapidSubjectFromEnv(): string {
-  return process.env.OPENCLAW_VAPID_SUBJECT || DEFAULT_VAPID_SUBJECT;
+  return (
+    normalizeOptionalString(process.env.OPENCLAW_VAPID_SUBJECT) ?? DEFAULT_WEB_PUSH_VAPID_SUBJECT
+  );
 }
 
-function resolveVapidPublicKeyFromEnv(): string | undefined {
-  return process.env.OPENCLAW_VAPID_PUBLIC_KEY || undefined;
-}
-
-function resolveVapidPrivateKeyFromEnv(): string | undefined {
-  return process.env.OPENCLAW_VAPID_PRIVATE_KEY || undefined;
-}
-
-// --- Subscription CRUD ---
-
-type RegisterWebPushParams = {
-  endpoint: string;
-  keys: { p256dh: string; auth: string };
+type RegisterWebPushParams = Pick<
+  Parameters<typeof upsertWebPushSubscription>[0],
+  "endpoint" | "keys" | "binding" | "guard"
+> & {
   baseDir?: string;
 };
 
@@ -163,187 +138,194 @@ export async function registerWebPushSubscription(
 ): Promise<WebPushSubscription> {
   const { endpoint, keys, baseDir } = params;
 
-  if (!isValidEndpoint(endpoint)) {
+  if (!isValidWebPushEndpoint(endpoint)) {
     throw new Error("invalid push subscription endpoint: must be an HTTPS URL under 2048 chars");
   }
-  if (!isValidKey(keys.p256dh) || !isValidKey(keys.auth)) {
+  if (!isValidWebPushKey(keys.p256dh) || !isValidWebPushKey(keys.auth)) {
     throw new Error("invalid push subscription keys: must be non-empty strings under 512 chars");
   }
+  assertLegacyWebPushMigrationComplete(baseDir);
 
-  return await withLock(async () => {
-    const state = await loadState(baseDir);
-    const hash = hashEndpoint(endpoint);
-    const now = Date.now();
-
-    const existing = state.subscriptionsByEndpointHash[hash];
-    const subscription: WebPushSubscription = {
-      subscriptionId: existing?.subscriptionId ?? randomUUID(),
-      endpoint,
-      keys: { p256dh: keys.p256dh, auth: keys.auth },
-      createdAtMs: existing?.createdAtMs ?? now,
-      updatedAtMs: now,
-    };
-
-    state.subscriptionsByEndpointHash[hash] = subscription;
-    await persistState(state, baseDir);
-    return subscription;
+  return upsertWebPushSubscription({
+    endpointHash: hashWebPushEndpoint(endpoint),
+    endpoint,
+    keys: { p256dh: keys.p256dh, auth: keys.auth },
+    binding: params.binding,
+    guard: params.guard,
+    candidateSubscriptionId: randomUUID(),
+    nowMs: Date.now(),
+    stateDir: baseDir,
   });
 }
 
-export async function loadWebPushSubscription(
-  subscriptionId: string,
-  baseDir?: string,
-): Promise<WebPushSubscription | null> {
-  const state = await loadState(baseDir);
-  for (const sub of Object.values(state.subscriptionsByEndpointHash)) {
-    if (sub.subscriptionId === subscriptionId) {
-      return sub;
-    }
-  }
-  return null;
-}
-
-export async function listWebPushSubscriptions(baseDir?: string): Promise<WebPushSubscription[]> {
-  const state = await loadState(baseDir);
-  return Object.values(state.subscriptionsByEndpointHash);
-}
-
-export async function clearWebPushSubscription(
-  subscriptionId: string,
-  baseDir?: string,
-): Promise<boolean> {
-  return await withLock(async () => {
-    const state = await loadState(baseDir);
-    for (const [hash, sub] of Object.entries(state.subscriptionsByEndpointHash)) {
-      if (sub.subscriptionId === subscriptionId) {
-        delete state.subscriptionsByEndpointHash[hash];
-        await persistState(state, baseDir);
-        return true;
-      }
-    }
-    return false;
+export async function clearBoundWebPushSubscription(params: {
+  endpoint: string;
+  expectedDeviceId: string;
+  expectedUserProfileId: string | null;
+  baseDir?: string;
+  guard?: WebPushMutationGuard;
+}): Promise<boolean> {
+  assertLegacyWebPushMigrationComplete(params.baseDir);
+  return deleteBoundWebPushSubscription({
+    ...params,
+    endpointHash: hashWebPushEndpoint(params.endpoint),
+    stateDir: params.baseDir,
   });
 }
-
-export async function clearWebPushSubscriptionByEndpoint(
-  endpoint: string,
-  baseDir?: string,
-): Promise<boolean> {
-  return await withLock(async () => {
-    const state = await loadState(baseDir);
-    const hash = hashEndpoint(endpoint);
-    if (state.subscriptionsByEndpointHash[hash]) {
-      delete state.subscriptionsByEndpointHash[hash];
-      await persistState(state, baseDir);
-      return true;
-    }
-    return false;
-  });
-}
-
-// --- Sending ---
 
 type WebPushPayload = {
   title: string;
   body?: string;
+  renotify?: boolean;
   tag?: string;
   url?: string;
+  icon?: string;
 };
 
-function applyVapidDetails(webPush: WebPushRuntime, keys: VapidKeyPair): void {
-  webPush.setVapidDetails(keys.subject, keys.publicKey, keys.privateKey);
-}
+type PreparedWebPushNotificationParams = {
+  subscriptions: readonly WebPushSubscription[];
+  payload: WebPushPayload;
+  deliveryOptions?: WebPushDeliveryOptions;
+};
 
-export async function sendWebPushNotification(
-  subscription: WebPushSubscription,
-  payload: WebPushPayload,
-  vapidKeys?: VapidKeyPair,
-): Promise<WebPushSendResult> {
-  const keys = vapidKeys ?? (await resolveVapidKeys());
+/** Prepares transport state so callers can perform final authorization immediately before send. */
+export async function prepareWebPushNotificationSender(
+  baseDir?: string,
+): Promise<(params: PreparedWebPushNotificationParams) => Promise<WebPushSendResult[]>> {
+  assertLegacyWebPushMigrationComplete(baseDir);
+  const vapidKeys = await resolveVapidKeys(baseDir);
   const webPush = await loadWebPushRuntime();
-  applyVapidDetails(webPush, keys);
+  return async (params) => {
+    const { subscriptions, payload, deliveryOptions } = params;
+    if (subscriptions.length === 0) {
+      return [];
+    }
 
-  return sendPreparedWebPushNotification(webPush, subscription, payload);
-}
+    const mapped: WebPushSendResult[] = await Promise.all(
+      subscriptions.map(async (subscription): Promise<WebPushSendResult> => {
+        const pushSubscription = {
+          endpoint: subscription.endpoint,
+          keys: {
+            p256dh: subscription.keys.p256dh,
+            auth: subscription.keys.auth,
+          },
+        };
 
-async function sendPreparedWebPushNotification(
-  webPush: WebPushRuntime,
-  subscription: WebPushSubscription,
-  payload: WebPushPayload,
-): Promise<WebPushSendResult> {
-  const pushSubscription = {
-    endpoint: subscription.endpoint,
-    keys: {
-      p256dh: subscription.keys.p256dh,
-      auth: subscription.keys.auth,
-    },
+        try {
+          let encodedPayload = JSON.stringify(payload);
+          // RFC 8291 leaves 3993 plaintext bytes within the mandatory 4096-byte push limit.
+          // Preserve the notification itself when an optional image would exceed that budget.
+          if (payload.icon && Buffer.byteLength(encodedPayload) > 3_993) {
+            const { icon: _icon, ...withoutIcon } = payload;
+            encodedPayload = JSON.stringify(withoutIcon);
+          }
+          // Refresh hourly, with 11–12 hours remaining for push-service clock skew.
+          const expiration = (Math.floor(Date.now() / 3_600_000) + 12) * 3_600;
+          const audience = new URL(subscription.endpoint).origin;
+          const cacheKey = JSON.stringify([audience, vapidKeys, expiration]);
+          let headers = vapidHeaders.get(cacheKey);
+          if (!headers) {
+            headers = webPush.getVapidHeaders(
+              audience,
+              vapidKeys.subject,
+              vapidKeys.publicKey,
+              vapidKeys.privateKey,
+              "aes128gcm",
+              expiration,
+            );
+            // Bound identities, origins and expired buckets without a maintenance timer.
+            if (vapidHeaders.size >= 64) {
+              vapidHeaders.delete(
+                expectDefined(vapidHeaders.keys().next().value, "VAPID cache key"),
+              );
+            }
+            vapidHeaders.set(cacheKey, headers);
+          }
+          const result = await webPush.sendNotification(pushSubscription, encodedPayload, {
+            ...deliveryOptions,
+            headers,
+          });
+          return {
+            ok: true,
+            subscriptionId: subscription.subscriptionId,
+            statusCode: result.statusCode,
+          };
+        } catch (err: unknown) {
+          const failure = isRecord(err) ? err : undefined;
+          const statusCode =
+            typeof failure?.statusCode === "number" ? failure.statusCode : undefined;
+          const message = formatErrorMessage(err);
+          log.warn("Web Push delivery failed", {
+            subscriptionId: subscription.subscriptionId,
+            endpointHost: new URL(subscription.endpoint).host,
+            statusCode,
+            error: message,
+            errorName: readErrorName(err),
+            errorCode: extractErrorCode(err),
+            responseBody: typeof failure?.body === "string" ? failure.body : undefined,
+            retry: false,
+            subscriptionAction: statusCode === 404 || statusCode === 410 ? "prune" : "retain",
+          });
+          return {
+            ok: false,
+            subscriptionId: subscription.subscriptionId,
+            statusCode,
+            error: message,
+          };
+        }
+      }),
+    );
+
+    // Clean up expired subscriptions (HTTP 410 Gone or 404 Not Found) per Web Push spec.
+    const expiredSubscriptions = mapped.flatMap((result, i) =>
+      !result.ok && (result.statusCode === 410 || result.statusCode === 404)
+        ? [expectDefined(subscriptions[i], "push web sub")]
+        : [],
+    );
+
+    for (const subscription of expiredSubscriptions) {
+      try {
+        assertLegacyWebPushMigrationComplete(baseDir);
+        await deleteWebPushSubscriptionIfCurrent({
+          endpointHash: hashWebPushEndpoint(subscription.endpoint),
+          subscription,
+          stateDir: baseDir,
+        });
+      } catch (error) {
+        // Keep completed results: retrying this batch would duplicate successful sends.
+        log.warn("Web Push expired subscription cleanup failed", {
+          subscriptionId: subscription.subscriptionId,
+          endpointHost: new URL(subscription.endpoint).host,
+          error: formatErrorMessage(error),
+          errorName: readErrorName(error),
+          errorCode: extractErrorCode(error),
+          retry: false,
+        });
+      }
+    }
+
+    return mapped;
   };
-
-  try {
-    const result = await webPush.sendNotification(pushSubscription, JSON.stringify(payload));
-    return {
-      ok: true,
-      subscriptionId: subscription.subscriptionId,
-      statusCode: result.statusCode,
-    };
-  } catch (err: unknown) {
-    const statusCode =
-      typeof err === "object" && err !== null && "statusCode" in err
-        ? (err as { statusCode: number }).statusCode
-        : undefined;
-    const message =
-      typeof err === "object" && err !== null && "message" in err
-        ? (err as { message: string }).message
-        : "unknown error";
-    return {
-      ok: false,
-      subscriptionId: subscription.subscriptionId,
-      statusCode,
-      error: message,
-    };
-  }
 }
 
 export async function broadcastWebPush(
   payload: WebPushPayload,
   baseDir?: string,
 ): Promise<WebPushSendResult[]> {
+  assertLegacyWebPushMigrationComplete(baseDir);
   const subscriptions = await listWebPushSubscriptions(baseDir);
   if (subscriptions.length === 0) {
     return [];
   }
-
-  const vapidKeys = await resolveVapidKeys(baseDir);
-  const webPush = await loadWebPushRuntime();
-
-  // Set VAPID details once before fanning out concurrent sends.
-  applyVapidDetails(webPush, vapidKeys);
-
-  const results = await Promise.allSettled(
-    subscriptions.map((sub) => sendPreparedWebPushNotification(webPush, sub, payload)),
+  const subscriptionIds = new Set(subscriptions.map((entry) => entry.subscriptionId));
+  const send = await prepareWebPushNotificationSender(baseDir);
+  return (
+    (await withWebPushSubscriptions(baseDir, (current) => ({
+      start: () =>
+        send({
+          subscriptions: current.filter((entry) => subscriptionIds.has(entry.subscriptionId)),
+          payload,
+        }),
+    }))) ?? []
   );
-
-  const mapped = results.map((r, i) =>
-    r.status === "fulfilled"
-      ? r.value
-      : {
-          ok: false,
-          subscriptionId: subscriptions[i].subscriptionId,
-          error: r.reason instanceof Error ? r.reason.message : "unknown error",
-        },
-  );
-
-  // Clean up expired subscriptions (HTTP 410 Gone or 404 Not Found) per Web Push spec.
-  const expiredEndpoints = mapped
-    .map((result, i) => ({ result, sub: subscriptions[i] }))
-    .filter(({ result }) => !result.ok && (result.statusCode === 410 || result.statusCode === 404))
-    .map(({ sub }) => sub.endpoint);
-
-  if (expiredEndpoints.length > 0) {
-    await Promise.allSettled(
-      expiredEndpoints.map((endpoint) => clearWebPushSubscriptionByEndpoint(endpoint, baseDir)),
-    );
-  }
-
-  return mapped;
 }

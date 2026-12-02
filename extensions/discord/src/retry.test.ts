@@ -1,83 +1,77 @@
+// Discord tests cover retry plugin behavior.
 import { describe, expect, it, vi } from "vitest";
-import { isRetryableDiscordDeliveryError } from "./delivery-retry.js";
-import { DiscordError, RateLimitError } from "./internal/discord.js";
-import { createDiscordRetryRunner, isRetryableDiscordTransientError } from "./retry.js";
+import { createDiscordRetryRunner } from "./retry.js";
 
 const ZERO_DELAY_RETRY = { attempts: 2, minDelayMs: 0, maxDelayMs: 0, jitter: 0 };
 
-function createRateLimitError(retryAfter = 0): RateLimitError {
-  const response = new Response(null, {
-    status: 429,
-    headers: {
-      "X-RateLimit-Scope": "user",
-      "X-RateLimit-Bucket": "bucket-1",
-    },
-  });
-  const RateLimitErrorCtor = RateLimitError as unknown as new (
-    response: Response,
-    body: { message: string; retry_after: number; global: boolean },
-  ) => RateLimitError;
-  return new RateLimitErrorCtor(response, {
-    message: "rate limited",
-    retry_after: retryAfter,
-    global: false,
-  });
-}
-
-describe("isRetryableDiscordTransientError", () => {
-  it.each([
-    ["rate limit", createRateLimitError()],
-    ["408 status", Object.assign(new Error("request timeout"), { status: 408 })],
-    ["502 status", Object.assign(new Error("bad gateway"), { status: 502 })],
-    ["503 statusCode", Object.assign(new Error("service unavailable"), { statusCode: 503 })],
-    ["fetch failed", new TypeError("fetch failed")],
-    ["ECONNRESET", Object.assign(new Error("socket hang up"), { code: "ECONNRESET" })],
-    ["ETIMEDOUT cause", new Error("request failed", { cause: { code: "ETIMEDOUT" } })],
-    ["abort", Object.assign(new Error("aborted"), { name: "AbortError" })],
-  ])("retries %s", (_name, err) => {
-    expect(isRetryableDiscordTransientError(err)).toBe(true);
-  });
-
-  it.each([
-    ["400 status", Object.assign(new Error("bad request"), { status: 400 })],
-    ["403 status", Object.assign(new Error("missing permissions"), { statusCode: 403 })],
-    ["unknown channel", new Error("Unknown Channel")],
-    ["plain string", "fetch failed"],
-  ])("does not retry %s", (_name, err) => {
-    expect(isRetryableDiscordTransientError(err)).toBe(false);
+describe("createDiscordRetryRunner error classification", () => {
+  it.each(
+    [
+      { name: "ENOTFOUND", fields: { code: "ENOTFOUND" }, retry: "always" },
+      { name: "ETIMEDOUT", fields: { code: "ETIMEDOUT" }, retry: "protected" },
+      { name: "HTTP502", fields: { statusCode: 502 }, retry: "protected" },
+      { name: "HTTP429", fields: { statusCode: 429 }, retry: "always" },
+      { name: "HTTP403", fields: { statusCode: 403 }, retry: "never" },
+      { name: "plain string", fields: undefined, retry: "never" },
+    ].flatMap((failure) =>
+      (failure.fields ? ["root", "cause", "error"] : ["root"]).flatMap((placement) =>
+        (
+          [undefined, "idempotent", "nonce-protected-create", "non-idempotent-create"] as const
+        ).flatMap((safety) =>
+          [false, true].map((signal) => ({
+            name: `${failure.name} ${placement} ${safety ?? "default"} signal=${signal}`,
+            failure,
+            placement,
+            safety,
+            signal,
+          })),
+        ),
+      ),
+    ),
+  )("retries only safe operations: $name", async ({ failure, placement, safety, signal }) => {
+    const leaf = failure.fields
+      ? Object.assign(new Error("request failed"), failure.fields)
+      : "fetch failed";
+    const error =
+      placement === "cause"
+        ? new Error("request wrapper", { cause: leaf })
+        : placement === "error"
+          ? Object.assign(new Error("request wrapper"), { error: leaf })
+          : leaf;
+    const fn = vi.fn().mockRejectedValueOnce(error).mockResolvedValue("ok");
+    const runner = createDiscordRetryRunner({
+      retry: ZERO_DELAY_RETRY,
+      signal: signal ? new AbortController().signal : undefined,
+    });
+    const result = safety === undefined ? runner(fn, "request") : runner(fn, "request", { safety });
+    const retry =
+      failure.retry === "always" ||
+      (failure.retry === "protected" && safety !== "non-idempotent-create");
+    if (retry) {
+      await expect(result).resolves.toBe("ok");
+    } else if (error instanceof Error) {
+      await expect(result).rejects.toBe(error);
+    } else {
+      await expect(result).rejects.toThrow(error);
+    }
+    expect(fn).toHaveBeenCalledTimes(retry ? 2 : 1);
   });
 });
 
 describe("createDiscordRetryRunner", () => {
-  it("retries transient transport errors", async () => {
-    const fn = vi.fn().mockRejectedValueOnce(new TypeError("fetch failed")).mockResolvedValue("ok");
-    const runner = createDiscordRetryRunner({ retry: ZERO_DELAY_RETRY });
-
-    await expect(runner(fn, "send")).resolves.toBe("ok");
-    expect(fn).toHaveBeenCalledTimes(2);
-  });
-
-  it("stops after configured transient retry attempts", async () => {
-    const fn = vi.fn().mockRejectedValue(new TypeError("fetch failed"));
-    const runner = createDiscordRetryRunner({ retry: ZERO_DELAY_RETRY });
-
-    await expect(runner(fn, "send")).rejects.toThrow("fetch failed");
-    expect(fn).toHaveBeenCalledTimes(2);
-  });
-});
-
-describe("isRetryableDiscordDeliveryError", () => {
-  it("retries status-coded errors from injected delivery dependencies", () => {
-    expect(
-      isRetryableDiscordDeliveryError(Object.assign(new Error("bad gateway"), { status: 502 })),
-    ).toBe(true);
-  });
-
-  it("does not retry Discord client errors after the request runner handled them", () => {
-    const err = new DiscordError(new Response("upstream", { status: 502 }), {
-      message: "Bad Gateway",
+  it("remembers a disconnect when the gateway recovers before the baseline attempts end", async () => {
+    const isGatewayDisconnected = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    const fn = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError("fetch failed"))
+      .mockRejectedValueOnce(new TypeError("fetch failed"))
+      .mockResolvedValue("ok");
+    const runner = createDiscordRetryRunner({
+      retry: ZERO_DELAY_RETRY,
+      isGatewayDisconnected,
     });
 
-    expect(isRetryableDiscordDeliveryError(err)).toBe(false);
+    await expect(runner(fn, "send")).resolves.toBe("ok");
+    expect(fn).toHaveBeenCalledTimes(3);
   });
 });

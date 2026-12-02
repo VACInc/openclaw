@@ -1,124 +1,105 @@
-import { existsSync } from "node:fs";
-import { createRequire } from "node:module";
-import path from "node:path";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Worker } from "node:worker_threads";
+import type { DocumentExtractionRequest } from "openclaw/plugin-sdk/document-extractor";
+import { afterAll, expect, it, vi } from "vitest";
+import { createPdfFixture } from "./document-extractor.test-support.js";
 
-const { canvasSizes, getDocumentMock, pdfDocument } = vi.hoisted(() => ({
-  canvasSizes: [] as Array<{ width: number; height: number }>,
-  getDocumentMock: vi.fn(),
-  pdfDocument: {
-    numPages: 2,
-    getPage: vi.fn(async () => ({
-      getTextContent: vi.fn(async () => ({ items: [] })),
-      getViewport: vi.fn(({ scale }: { scale: number }) => ({
-        width: 1000 * scale,
-        height: 1000 * scale,
-      })),
-      render: vi.fn(() => ({ promise: Promise.resolve() })),
-    })),
-  },
-}));
-
-vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
-  getDocument: getDocumentMock,
-}));
-
-vi.mock("@napi-rs/canvas", () => ({
-  createCanvas: vi.fn((width: number, height: number) => {
-    canvasSizes.push({ width, height });
-    return {
-      toBuffer: vi.fn(() => Buffer.from("png")),
-    };
-  }),
-}));
+const workers = vi.hoisted(() => [] as Worker[]);
+vi.mock("node:worker_threads", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:worker_threads")>();
+  return {
+    ...actual,
+    Worker: class extends actual.Worker {
+      constructor(...args: ConstructorParameters<typeof actual.Worker>) {
+        super(...args);
+        workers.push(this);
+      }
+    },
+  };
+});
 
 import { createPdfDocumentExtractor } from "./document-extractor.js";
 
-const require = createRequire(import.meta.url);
+afterAll(() => Promise.all(workers.splice(0).map((worker) => worker.terminate())));
 
-function requireFirstMockArg(mock: ReturnType<typeof vi.fn>, label: string) {
-  const [call] = mock.mock.calls;
-  if (!call) {
-    throw new Error(`Expected ${label}`);
+const textPage = (text: string, size = 12) => `BT /F1 ${size} Tf 50 700 Td (${text}) Tj ET`;
+const request = {
+  buffer: createPdfFixture(["First PDF page", "Second PDF page"].map((text) => textPage(text, 24))),
+  mimeType: "application/pdf",
+  maxPages: 2,
+  maxPixels: 100_000,
+  minTextChars: 1,
+};
+const extract = (overrides: Partial<DocumentExtractionRequest> = {}) =>
+  createPdfDocumentExtractor().extract({ ...request, ...overrides });
+it.each([
+  { pageNumbers: [21], total: 21, text: "PAGE 21 CORRECTION: REJECTED" },
+  { pageNumbers: [], total: 2, text: "" },
+])("extracts explicit pages $pageNumbers", async ({ pageNumbers, total, text }) => {
+  const fixture = createPdfFixture(
+    Array.from({ length: total }, (_, index) => textPage(index === total - 1 ? text : "")),
+  );
+  const buffer = Buffer.concat([Buffer.alloc(6), fixture, Buffer.alloc(6)]).subarray(6, -6);
+  expect(await extract({ buffer, pageNumbers, maxPages: 1 })).toEqual({
+    text,
+    images: [],
+    metadata: {
+      pages: { processed: pageNumbers, total, selection: "explicit", truncated: false },
+      textTruncated: false,
+      imagesTruncated: false,
+    },
+  });
+  expect(buffer).toEqual(fixture);
+});
+
+it("preserves image-only pages beside text within the aggregate pixel budget", async () => {
+  const input = {
+    buffer: createPdfFixture([
+      textPage("Selectable report text. ".repeat(12)),
+      "1 0 0 rg 50 50 300 500 re f",
+      "0 1 0 rg 50 50 300 500 re f",
+    ]),
+    maxPages: 3,
+    minTextChars: 200,
+  };
+  const result = await extract(input);
+  expect(result?.text).toContain("Selectable report text.");
+  expect(result?.images).toHaveLength(2);
+  expect(result?.images).toEqual((await extract({ ...input, pageNumbers: [2, 3] }))?.images);
+  const textOnly = await extract({ ...input, pageNumbers: [1] });
+  expect(textOnly).toMatchObject({ images: [], text: result?.text });
+  const pixels = result!.images.reduce((total, image) => {
+    const png = Buffer.from(image.data, "base64");
+    expect(png.subarray(1, 4).toString()).toBe("PNG");
+    return total + png.readUInt32BE(16) * png.readUInt32BE(20);
+  }, 0);
+  expect(pixels).toBeLessThanOrEqual(request.maxPixels);
+  expect(pixels).toBeGreaterThan(request.maxPixels / 2);
+});
+
+it("joins canceled extraction before allowing the next document to succeed", async () => {
+  await extract();
+  const worker = workers.at(-1)!;
+  const abort = new AbortController();
+  const reason = new Error("owning turn cancelled");
+  const postMessage = worker.postMessage.bind(worker);
+  const dispatch = vi.spyOn(worker, "postMessage").mockImplementationOnce((...args) => {
+    postMessage(...args);
+    // Cancel at dispatch so a fast worker reply cannot beat the abort.
+    abort.abort(reason);
+  });
+  try {
+    await expect(
+      extract({ minTextChars: 10_000, maxPixels: 4_000_000, signal: abort.signal }),
+    ).rejects.toBe(reason);
+    expect(worker.threadId).toBe(-1);
+  } finally {
+    dispatch.mockRestore();
   }
-  return call[0];
-}
+  await expect(extract({ signal: abort.signal })).rejects.toBe(reason);
+  expect((await extract())?.text).toContain("First PDF page");
+});
 
-describe("PDF document extractor", () => {
-  afterAll(() => {
-    vi.doUnmock("pdfjs-dist/legacy/build/pdf.mjs");
-    vi.doUnmock("@napi-rs/canvas");
-    vi.resetModules();
-  });
-
-  beforeEach(() => {
-    canvasSizes.length = 0;
-    getDocumentMock.mockReset();
-    getDocumentMock.mockReturnValue({ promise: Promise.resolve(pdfDocument) });
-    pdfDocument.getPage.mockClear();
-  });
-
-  it("declares PDF support", () => {
-    const extractor = createPdfDocumentExtractor();
-    const { extract, ...descriptor } = extractor;
-    expect(extract).toBeInstanceOf(Function);
-    expect(descriptor).toEqual({
-      id: "pdf",
-      label: "PDF",
-      mimeTypes: ["application/pdf"],
-      autoDetectOrder: 10,
-    });
-  });
-
-  it("treats maxPixels as a hard total image rendering budget", async () => {
-    const extractor = createPdfDocumentExtractor();
-
-    const result = await extractor.extract({
-      buffer: Buffer.from("%PDF-1.4"),
-      mimeType: "application/pdf",
-      maxPages: 2,
-      maxPixels: 100,
-      minTextChars: 10,
-    });
-
-    if (!result) {
-      throw new Error("Expected PDF extraction result");
-    }
-    expect(result.images).toHaveLength(1);
-    expect(canvasSizes).toEqual([{ width: 10, height: 10 }]);
-  });
-
-  it("passes standardFontDataUrl to pdfjs getDocument as a package-root filesystem path", async () => {
-    const extractor = createPdfDocumentExtractor();
-
-    await extractor.extract({
-      buffer: Buffer.from("%PDF-1.4"),
-      mimeType: "application/pdf",
-      maxPages: 1,
-      maxPixels: 4_000_000,
-      minTextChars: 200,
-    });
-
-    expect(getDocumentMock).toHaveBeenCalledTimes(1);
-    const params = requireFirstMockArg(getDocumentMock, "pdfjs getDocument call");
-    const { data, standardFontDataUrl, ...stableParams } = params as {
-      data: Uint8Array;
-      disableWorker: boolean;
-      standardFontDataUrl: string;
-    };
-    expect(stableParams).toEqual({
-      disableWorker: true,
-    });
-    expect(data).toBeInstanceOf(Uint8Array);
-    expect(typeof standardFontDataUrl).toBe("string");
-
-    const expectedStandardFontDataUrl =
-      path.join(path.dirname(require.resolve("pdfjs-dist/package.json")), "standard_fonts") + "/";
-    expect(standardFontDataUrl).toBe(expectedStandardFontDataUrl);
-    expect(path.isAbsolute(standardFontDataUrl)).toBe(true);
-    expect(standardFontDataUrl.endsWith("/")).toBe(true);
-    expect(standardFontDataUrl.startsWith("file://")).toBe(false);
-    expect(existsSync(standardFontDataUrl)).toBe(true);
-    expect(existsSync(path.join(standardFontDataUrl, "LiberationSans-Regular.ttf"))).toBe(true);
-  });
+it("preserves invalid-document errors without poisoning later extraction", async () => {
+  await expect(extract({ buffer: Buffer.from("invalid PDF") })).rejects.toThrow(/PDF|document/i);
+  expect((await extract())?.text).toContain("Second PDF page");
 });

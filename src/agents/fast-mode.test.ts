@@ -1,130 +1,119 @@
-import { describe, expect, it } from "vitest";
+import { expect, it } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
-import { resolveFastModeState } from "./fast-mode.js";
+import {
+  formatFastModeCommandOptions,
+  formatFastModeStatusValue,
+  resolveFastModeForElapsed,
+  resolveFastModeState,
+} from "./fast-mode.js";
 
-describe("resolveFastModeState", () => {
-  it("prefers session overrides", () => {
-    const state = resolveFastModeState({
-      cfg: {} as OpenClawConfig,
-      provider: "openai",
-      model: "gpt-4o",
-      sessionEntry: { fastMode: true },
-    });
+function resolve(options: Partial<Parameters<typeof resolveFastModeState>[0]>) {
+  return resolveFastModeState({ cfg: {}, provider: "openai", model: "gpt-5.5", ...options });
+}
+function modelConfig(
+  params: Record<string, unknown>,
+  key = "openai/gpt-5.5",
+  defaults: NonNullable<NonNullable<OpenClawConfig["agents"]>["defaults"]> = {},
+): OpenClawConfig {
+  return { agents: { defaults: { ...defaults, models: { [key]: { params } } } } };
+}
 
-    expect(state.enabled).toBe(true);
-    expect(state.source).toBe("session");
-  });
-
-  it("uses agent fastModeDefault when present", () => {
-    const cfg = {
-      agents: {
-        list: [{ id: "alpha", fastModeDefault: true }],
-      },
-    } as OpenClawConfig;
-
-    const state = resolveFastModeState({
-      cfg,
-      provider: "openai",
-      model: "gpt-4o",
-      agentId: "alpha",
-    });
-
-    expect(state.enabled).toBe(true);
-    expect(state.source).toBe("agent");
-  });
-
-  it("falls back to model config when agent default is absent", () => {
-    const cfg = {
-      agents: {
-        defaults: {
-          models: {
-            "openai/gpt-4o": { params: { fastMode: true } },
-          },
+it("reads fast-mode inputs without deriving unrelated agent defaults", () => {
+  let unrelatedReads = 0;
+  const cfg: OpenClawConfig = {
+    agents: {
+      defaults: {
+        fastModeDefault: true,
+        get verboseDefault(): "off" {
+          unrelatedReads++;
+          return "off";
         },
       },
-    } as OpenClawConfig;
+      entries: { main: {}, other: { fastModeDefault: false } },
+    },
+  };
+  for (let index = 0; index < 10; index++) {
+    expect(resolve({ cfg, agentId: "main" }).mode).toBe(true);
+    expect(resolve({ cfg, agentId: "other" }).mode).toBe(false);
+  }
+  expect(resolve({ cfg, agentId: "removed" }).source).toBe("default");
+  expect(unrelatedReads).toBe(0);
+});
 
-    const state = resolveFastModeState({
-      cfg,
-      provider: "openai",
-      model: "gpt-4o",
-    });
+it.each(["serviceTier", "service_tier"])("keeps %s inherited until a speed is selected", (key) => {
+  const cfg = modelConfig({ [key]: "ultrafast" }, "openai/speed-fixture");
+  const state = resolve({ cfg, provider: "openai", model: "speed-fixture" });
+  expect(state).toMatchObject({ mode: "ultrafast", source: "config" });
+  expect(state.requestMode).toBeUndefined();
+  for (const mode of [false, true, "ultrafast"] as const) {
+    expect(
+      resolve({ cfg, model: "speed-fixture", sessionEntry: { fastMode: mode } }),
+    ).toMatchObject({ mode, requestMode: mode, source: "session" });
+  }
+});
 
-    expect(state.enabled).toBe(true);
-    expect(state.source).toBe("config");
+it.each([
+  [true, false, "auto", undefined, true, "session"],
+  ["auto", undefined, undefined, undefined, "auto", "session"],
+  ["ultrafast", undefined, undefined, undefined, "ultrafast", "session"],
+  [undefined, undefined, true, false, true, "agent"],
+  [undefined, false, true, true, false, "agent"],
+] as const)(
+  "resolves session=%s, agent=%s, global=%s, model=%s by priority",
+  (session, agent, global, modelMode, mode, source) => {
+    const cfg = modelConfig({ fastMode: modelMode }, undefined, { fastModeDefault: global });
+    if (agent !== undefined) {
+      cfg.agents = { ...cfg.agents, entries: { main: { fastModeDefault: agent } } };
+    }
+    expect(
+      resolve({
+        cfg,
+        agentId: "main",
+        sessionEntry: { fastMode: session },
+      }),
+    ).toMatchObject({ mode, enabled: mode !== false, source });
+  },
+);
+
+it.each([
+  [{ mode: "auto" }, "auto (60 sec)"],
+  [{ mode: "auto", fastAutoOnSeconds: 30 }, "auto (30 sec)"],
+  [{ mode: true }, "on"],
+  [{ mode: "ultrafast" }, "ultrafast"],
+] as const)("formats fast mode %j", (input, label) => {
+  expect(formatFastModeStatusValue(input)).toBe(label);
+});
+it("includes the configured cutoff in command options", () => {
+  expect(formatFastModeCommandOptions({ fastAutoOnSeconds: 30 })).toBe(
+    "on, off, ultrafast, auto (30 sec), default, status",
+  );
+});
+
+it.each([
+  ["fastAutoOnSeconds", 30, { fastMode: "auto" as const }, "session"],
+  ["fast_seconds", 15, undefined, "config"],
+] as const)("uses model %s for auto cutoff", (key, seconds, sessionEntry, source) => {
+  expect(
+    resolve({ cfg: modelConfig({ fastMode: "auto", [key]: seconds }), sessionEntry }),
+  ).toMatchObject({ mode: "auto", source, fastAutoOnSeconds: seconds });
+});
+
+it.each([
+  ["openai/gpt-5.5", "openai", "openai/gpt-5.5", true, "config"],
+  ["openrouter/vendor/model", "openrouter", "vendor/model", true, "config"],
+  ["vendor/model", "openrouter", "vendor/model", false, "default"],
+] as const)("scopes model config %s to provider %s", (key, provider, model, enabled, source) => {
+  expect(resolve({ cfg: modelConfig({ fastMode: true }, key), provider, model })).toMatchObject({
+    enabled,
+    source,
   });
+});
 
-  it("uses model config when the runtime passes a provider-qualified model ref", () => {
-    const cfg = {
-      agents: {
-        defaults: {
-          models: {
-            "openai/gpt-5.5": { params: { fastMode: true } },
-          },
-        },
-      },
-    } as OpenClawConfig;
-
-    const state = resolveFastModeState({
-      cfg,
-      provider: "openai",
-      model: "openai/gpt-5.5",
-    });
-
-    expect(state.enabled).toBe(true);
-    expect(state.source).toBe("config");
-  });
-
-  it("uses canonical provider/model config for slash-containing model ids", () => {
-    const cfg = {
-      agents: {
-        defaults: {
-          models: {
-            "openrouter/anthropic/claude-sonnet-4-6": { params: { fastMode: true } },
-          },
-        },
-      },
-    } as OpenClawConfig;
-
-    const state = resolveFastModeState({
-      cfg,
-      provider: "openrouter",
-      model: "anthropic/claude-sonnet-4-6",
-    });
-
-    expect(state.enabled).toBe(true);
-    expect(state.source).toBe("config");
-  });
-
-  it("does not use another provider's slash-containing model config", () => {
-    const cfg = {
-      agents: {
-        defaults: {
-          models: {
-            "anthropic/claude-sonnet-4-6": { params: { fastMode: true } },
-          },
-        },
-      },
-    } as OpenClawConfig;
-
-    const state = resolveFastModeState({
-      cfg,
-      provider: "openrouter",
-      model: "anthropic/claude-sonnet-4-6",
-    });
-
-    expect(state.enabled).toBe(false);
-    expect(state.source).toBe("default");
-  });
-
-  it("defaults to off when unset", () => {
-    const state = resolveFastModeState({
-      cfg: {} as OpenClawConfig,
-      provider: "openai",
-      model: "gpt-4o",
-    });
-
-    expect(state.enabled).toBe(false);
-    expect(state.source).toBe("default");
-  });
+it("uses configured auto seconds as the elapsed threshold", () => {
+  const input = { mode: "auto" as const, fastAutoOnSeconds: 30, startedAtMs: 1_000 };
+  const expected = { mode: "auto", elapsedSeconds: 30, fastAutoOnSeconds: 30 };
+  expect([31_000, 31_001].map((nowMs) => resolveFastModeForElapsed({ ...input, nowMs }))).toEqual([
+    { ...expected, enabled: true },
+    { ...expected, enabled: false },
+  ]);
 });

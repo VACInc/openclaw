@@ -1,50 +1,37 @@
-export type SkillWorkshopConfig = {
-  enabled: boolean;
-  autoCapture: boolean;
-  approvalPolicy: "pending" | "auto";
-  reviewMode: "off" | "heuristic" | "llm" | "hybrid";
-  reviewInterval: number;
-  reviewMinToolCalls: number;
-  reviewTimeoutMs: number;
-  maxPending: number;
+import type { PluginRuntime } from "openclaw/plugin-sdk/runtime-store";
+import { isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
+
+/** How background reviews may change Workshop skills. */
+type SkillsWorkshopAutonomousMode = "off" | "propose" | "auto";
+
+/** Runtime configuration for Skill Workshop. */
+type SkillWorkshopConfig = {
+  autonomous: {
+    mode: SkillsWorkshopAutonomousMode;
+    channelNotices: boolean;
+  };
   maxSkillBytes: number;
 };
 
-function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
+function isMode(value: unknown): value is SkillsWorkshopAutonomousMode {
+  return value === "off" || value === "propose" || value === "auto";
 }
 
-function readBoolean(value: unknown, fallback: boolean): boolean {
-  return typeof value === "boolean" ? value : fallback;
-}
-
-function readInteger(value: unknown, fallback: number, min: number, max: number): number {
-  return typeof value === "number" && Number.isFinite(value)
-    ? Math.min(Math.max(Math.trunc(value), min), max)
-    : fallback;
-}
-
-export function resolveConfig(raw: unknown): SkillWorkshopConfig {
-  const cfg = asRecord(raw);
-  const approvalPolicy = cfg.approvalPolicy === "auto" ? "auto" : "pending";
-  const reviewMode =
-    cfg.reviewMode === "off" ||
-    cfg.reviewMode === "heuristic" ||
-    cfg.reviewMode === "llm" ||
-    cfg.reviewMode === "hybrid"
-      ? cfg.reviewMode
-      : "hybrid";
+/**
+ * Reads the bundled plugin's own settings (`plugins.entries.skill-workshop.config`); its manifest
+ * schema validates them. Doctor moves the retired core `skills.workshop` key here.
+ */
+export function resolveSkillWorkshopConfig(
+  config?: ReturnType<PluginRuntime["config"]["current"]>,
+): SkillWorkshopConfig {
+  const raw = config?.plugins?.entries?.["skill-workshop"]?.config;
+  const autonomous = isRecord(raw?.autonomous) ? raw.autonomous : undefined;
+  const maxSkillBytes = typeof raw?.maxSkillBytes === "number" ? raw.maxSkillBytes : 40_000;
   return {
-    enabled: readBoolean(cfg.enabled, true),
-    autoCapture: readBoolean(cfg.autoCapture, true),
-    approvalPolicy,
-    reviewMode,
-    reviewInterval: readInteger(cfg.reviewInterval, 15, 1, 200),
-    reviewMinToolCalls: readInteger(cfg.reviewMinToolCalls, 8, 1, 500),
-    reviewTimeoutMs: readInteger(cfg.reviewTimeoutMs, 45_000, 5_000, 180_000),
-    maxPending: readInteger(cfg.maxPending, 50, 1, 200),
-    maxSkillBytes: readInteger(cfg.maxSkillBytes, 40_000, 1024, 200_000),
+    autonomous: {
+      mode: isMode(autonomous?.mode) ? autonomous.mode : "auto",
+      channelNotices: autonomous?.channelNotices === true,
+    },
+    maxSkillBytes: Math.min(Math.max(maxSkillBytes, 1024), 200_000),
   };
 }

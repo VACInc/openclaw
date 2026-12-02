@@ -1,7 +1,10 @@
+/** Shared isolation helpers for auth-profile backed secrets runtime integration tests. */
 import { vi } from "vitest";
 import { clearConfigCache, clearRuntimeConfigSnapshot } from "../config/config.js";
 import { captureEnv } from "../test-utils/env.js";
 import type { SecretsRuntimeEnvSnapshot } from "./runtime-openai-file-fixture.test-helper.js";
+
+/** Shared integration helpers for auth-profile backed secrets runtime tests. */
 export {
   asConfig,
   createOpenAIFileRuntimeConfig,
@@ -16,22 +19,17 @@ export type { SecretsRuntimeEnvSnapshot } from "./runtime-openai-file-fixture.te
 import { clearSecretsRuntimeSnapshot } from "./runtime.js";
 
 const secretsRuntimePluginMocks = vi.hoisted(() => ({
-  resolveExternalAuthProfilesWithPluginsMock: vi.fn(() => []),
   resolvePluginWebSearchProvidersMock: vi.fn(() => []),
 }));
 
+// mock-isolation: Auth integration tests use only their configured stores and fixture providers.
 vi.mock("../plugins/web-search-providers.runtime.js", () => ({
-  resolvePluginWebSearchProviders: secretsRuntimePluginMocks.resolvePluginWebSearchProvidersMock,
+  resolvePluginWebSearchProvidersAsync: async () =>
+    secretsRuntimePluginMocks.resolvePluginWebSearchProvidersMock(),
 }));
 
-vi.mock("../plugins/provider-runtime.js", () => ({
-  resolveExternalAuthProfilesWithPlugins:
-    secretsRuntimePluginMocks.resolveExternalAuthProfilesWithPluginsMock,
-}));
-
+/** Start an isolated secrets runtime test with plugin auth/web discovery disabled. */
 export function beginSecretsRuntimeIsolationForTest(): SecretsRuntimeEnvSnapshot {
-  secretsRuntimePluginMocks.resolveExternalAuthProfilesWithPluginsMock.mockReset();
-  secretsRuntimePluginMocks.resolveExternalAuthProfilesWithPluginsMock.mockReturnValue([]);
   secretsRuntimePluginMocks.resolvePluginWebSearchProvidersMock.mockReset();
   secretsRuntimePluginMocks.resolvePluginWebSearchProvidersMock.mockReturnValue([]);
   const envSnapshot = captureEnv([
@@ -44,6 +42,7 @@ export function beginSecretsRuntimeIsolationForTest(): SecretsRuntimeEnvSnapshot
   return envSnapshot;
 }
 
+/** Restore env, mocks, config caches, and secrets runtime snapshot state. */
 export function endSecretsRuntimeIsolationForTest(envSnapshot: SecretsRuntimeEnvSnapshot) {
   vi.restoreAllMocks();
   envSnapshot.restore();

@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
   readAllowFromStoreMock,
@@ -7,405 +10,154 @@ import {
   setupAccessControlTestHarness,
   upsertPairingRequestMock,
 } from "./access-control.test-harness.js";
+import { normalizeTestWhatsAppMessage } from "./message-normalization.test-helper.js";
+import { createTestWebInboundMessage } from "./test-message.test-helper.js";
 
 setupAccessControlTestHarness();
-let checkInboundAccessControl: typeof import("./access-control.js").checkInboundAccessControl;
-let resolveWhatsAppCommandAuthorized: typeof import("../inbound-policy.js").resolveWhatsAppCommandAuthorized;
-
+let authorize: typeof import("../inbound-policy.js").resolveWhatsAppCommandAuthorized;
 beforeAll(async () => {
-  ({ checkInboundAccessControl } = await import("./access-control.js"));
-  ({ resolveWhatsAppCommandAuthorized } = await import("../inbound-policy.js"));
+  ({ resolveWhatsAppCommandAuthorized: authorize } = await import("../inbound-policy.js"));
 });
+const PHONE = "+15550001111";
+const SELF = "+15550009999";
+const GROUP = "120363401234567890@g.us";
+const groupMessage = { from: GROUP, group: true };
+const samePhone = { from: SELF, senderE164: SELF };
+type Input = Partial<Parameters<typeof normalizeTestWhatsAppMessage>[0]>;
 
-async function checkUnauthorizedWorkDmSender() {
-  return checkInboundAccessControl({
+function configure(whatsapp: Record<string, unknown>, extra: Record<string, unknown> = {}) {
+  setAccessControlTestConfig({ ...extra, channels: { whatsapp } });
+}
+async function access(overrides: Input = {}) {
+  const result = await normalizeTestWhatsAppMessage({
     cfg: getAccessControlTestConfig() as never,
-    accountId: "work",
-    from: "+15550001111",
-    selfE164: "+15550009999",
-    senderE164: "+15550001111",
-    group: false,
-    pushName: "Stranger",
-    isFromMe: false,
-    sock: { sendMessage: sendMessageMock },
-    remoteJid: "15550001111@s.whatsapp.net",
+    sendMessage: sendMessageMock,
+    ...overrides,
+  });
+  return result?.access ?? null;
+}
+function command(input: Input = {}, group = false, authDir?: string) {
+  const from = input.from ?? (group ? GROUP : PHONE);
+  return authorize({
+    cfg: getAccessControlTestConfig() as never,
+    authDir,
+    msg: createTestWebInboundMessage({
+      platform: {
+        senderE164: input.senderJid ? undefined : (input.senderE164 ?? (group ? PHONE : from)),
+        senderJid: input.senderJid ?? undefined,
+        selfE164: input.selfE164 ?? SELF,
+      },
+      admission: {
+        accountId: input.accountId ?? "work",
+        conversation: { kind: group ? "group" : "direct", id: from },
+      },
+    }) as never,
   });
 }
-
-function expectSilentlyBlocked(result: { allowed: boolean }) {
-  expect(result.allowed).toBe(false);
+function noPairing() {
   expect(upsertPairingRequestMock).not.toHaveBeenCalled();
   expect(sendMessageMock).not.toHaveBeenCalled();
 }
-
-async function checkCommandAuthorizedForDm(params: {
-  cfg: Record<string, unknown>;
-  accountId?: string;
-  from?: string;
-  senderE164?: string;
-  selfE164?: string;
-}) {
-  return await resolveWhatsAppCommandAuthorized({
-    cfg: params.cfg as never,
-    msg: {
-      accountId: params.accountId ?? "work",
-      chatType: "direct",
-      from: params.from ?? "+15550001111",
-      senderE164: params.senderE164 ?? params.from ?? "+15550001111",
-      selfE164: params.selfE164 ?? "+15550009999",
-      body: "/status",
-      to: params.selfE164 ?? "+15550009999",
-    } as never,
-  });
+async function checkBoth(allowed: boolean, input: Input = {}, group = false) {
+  expect([
+    Boolean(await access({ accountId: "work", ...(group ? groupMessage : {}), ...input })),
+    await command(input, group),
+  ]).toEqual([allowed, allowed]);
+  noPairing();
 }
 
-async function checkCommandAuthorizedForGroup(params: {
-  cfg: Record<string, unknown>;
-  accountId?: string;
-  from?: string;
-  senderE164?: string;
-  selfE164?: string;
-}) {
-  return await resolveWhatsAppCommandAuthorized({
-    cfg: params.cfg as never,
-    msg: {
-      accountId: params.accountId ?? "work",
-      chatType: "group",
-      from: params.from ?? "120363401234567890@g.us",
-      conversationId: params.from ?? "120363401234567890@g.us",
-      chatId: params.from ?? "120363401234567890@g.us",
-      senderE164: params.senderE164 ?? "+15550001111",
-      selfE164: params.selfE164 ?? "+15550009999",
-      body: "/status",
-      to: params.selfE164 ?? "+15550009999",
-    } as never,
-  });
-}
-
-describe("checkInboundAccessControl pairing grace", () => {
-  async function runPairingGraceCase(messageTimestampMs: number) {
-    const connectedAtMs = 1_000_000;
-    return await checkInboundAccessControl({
-      cfg: getAccessControlTestConfig() as never,
-      accountId: "default",
-      from: "+15550001111",
-      selfE164: "+15550009999",
-      senderE164: "+15550001111",
-      group: false,
-      pushName: "Sam",
-      isFromMe: false,
-      messageTimestampMs,
-      connectedAtMs,
-      pairingGraceMs: 30_000,
-      sock: { sendMessage: sendMessageMock },
-      remoteJid: "15550001111@s.whatsapp.net",
-    });
-  }
-
-  it("suppresses pairing replies for historical DMs on connect", async () => {
-    const result = await runPairingGraceCase(1_000_000 - 31_000);
-
-    expect(result.allowed).toBe(false);
+describe("WhatsApp admission and command authorization", () => {
+  it("does not authorize unresolved group LIDs as phone allowlist entries", async () => {
+    configure({ groupPolicy: "allowlist", groupAllowFrom: [PHONE] });
+    expect(
+      await access({ ...groupMessage, senderE164: null, senderJid: "15550001111@lid" }),
+    ).toBeNull();
     expect(upsertPairingRequestMock).not.toHaveBeenCalled();
-    expect(sendMessageMock).not.toHaveBeenCalled();
   });
-
-  it("sends pairing replies for live DMs", async () => {
-    const result = await runPairingGraceCase(1_000_000 - 10_000);
-
-    expect(result.allowed).toBe(false);
-    expect(upsertPairingRequestMock).toHaveBeenCalled();
-    expect(sendMessageMock).toHaveBeenCalled();
+  it.each([
+    ["historical", 31_000, false],
+    ["live", 10_000, true],
+  ] as const)("pairs only live DMs: %s", async (_name, age, pairs) => {
+    expect(
+      await access({ messageTimestampMs: 1_000_000 - age, connectedAtMs: 1_000_000 }),
+    ).toBeNull();
+    if (pairs) {
+      expect(upsertPairingRequestMock).toHaveBeenCalled();
+      expect(sendMessageMock).toHaveBeenCalled();
+    } else {
+      noPairing();
+    }
   });
-});
-
-describe("WhatsApp dmPolicy precedence", () => {
   it("uses account-level dmPolicy instead of channel-level (#8736)", async () => {
-    // Channel-level says "pairing" but the account-level says "allowlist".
-    // The account-level override should take precedence, so an unauthorized
-    // sender should be blocked silently (no pairing reply).
-    const cfg = {
-      channels: {
-        whatsapp: {
-          dmPolicy: "pairing",
-          accounts: {
-            work: {
-              dmPolicy: "allowlist",
-              allowFrom: ["+15559999999"],
-            },
-          },
-        },
-      },
-    };
-    setAccessControlTestConfig(cfg);
-
-    const result = await checkUnauthorizedWorkDmSender();
-    const commandAuthorized = await checkCommandAuthorizedForDm({ cfg });
-    expectSilentlyBlocked(result);
-    expect(commandAuthorized).toBe(false);
+    configure({
+      dmPolicy: "pairing",
+      accounts: { work: { dmPolicy: "allowlist", allowFrom: ["+15559999999"] } },
+    });
+    await checkBoth(false);
   });
-
-  it("inherits channel-level dmPolicy when account-level dmPolicy is unset", async () => {
-    // Account has allowFrom set, but no dmPolicy override. Should inherit the channel default.
-    // With dmPolicy=allowlist, unauthorized senders are silently blocked.
-    const cfg = {
-      channels: {
-        whatsapp: {
-          dmPolicy: "allowlist",
-          accounts: {
-            work: {
-              allowFrom: ["+15559999999"],
-            },
-          },
-        },
-      },
-    };
-    setAccessControlTestConfig(cfg);
-
-    const result = await checkUnauthorizedWorkDmSender();
-    const commandAuthorized = await checkCommandAuthorizedForDm({ cfg });
-    expectSilentlyBlocked(result);
-    expect(commandAuthorized).toBe(false);
-  });
-
   it("does not merge persisted pairing approvals in allowlist mode", async () => {
-    const cfg = {
-      channels: {
-        whatsapp: {
-          dmPolicy: "allowlist",
-          accounts: {
-            work: {
-              allowFrom: ["+15559999999"],
-            },
-          },
-        },
-      },
-    };
-    setAccessControlTestConfig(cfg);
-    readAllowFromStoreMock.mockResolvedValue(["+15550001111"]);
-
-    const result = await checkUnauthorizedWorkDmSender();
-    const commandAuthorized = await checkCommandAuthorizedForDm({ cfg });
-
-    expectSilentlyBlocked(result);
-    expect(commandAuthorized).toBe(false);
+    configure({ dmPolicy: "allowlist", accounts: { work: { allowFrom: ["+15559999999"] } } });
+    readAllowFromStoreMock.mockResolvedValue([PHONE]);
+    await checkBoth(false);
     expect(readAllowFromStoreMock).not.toHaveBeenCalled();
   });
-
-  it("always allows same-phone DMs even when allowFrom is restrictive", async () => {
-    const cfg = {
-      channels: {
-        whatsapp: {
-          dmPolicy: "pairing",
-          allowFrom: ["+15550001111"],
-        },
-      },
-    };
-    setAccessControlTestConfig(cfg);
-
-    const result = await checkInboundAccessControl({
-      cfg: getAccessControlTestConfig() as never,
-      accountId: "default",
-      from: "+15550009999",
-      selfE164: "+15550009999",
-      senderE164: "+15550009999",
-      group: false,
-      pushName: "Owner",
-      isFromMe: false,
-      sock: { sendMessage: sendMessageMock },
-      remoteJid: "15550009999@s.whatsapp.net",
+  it.each([true, false])(
+    "requires enabled self-chat for implicit same-phone access: %s",
+    async (enabled) => {
+      configure({ dmPolicy: "pairing", allowFrom: [PHONE], selfChatMode: enabled });
+      await checkBoth(enabled, { ...samePhone, accountId: "default", isFromMe: enabled });
+    },
+  );
+  it("honors an account overriding channel self-chat", async () => {
+    configure({
+      dmPolicy: "pairing",
+      selfChatMode: true,
+      accounts: { work: { allowFrom: [SELF], selfChatMode: false } },
     });
-    const commandAuthorized = await checkCommandAuthorizedForDm({
-      cfg,
-      accountId: "default",
-      from: "+15550009999",
-      senderE164: "+15550009999",
-      selfE164: "+15550009999",
-    });
-
-    expect(result.allowed).toBe(true);
-    expect(commandAuthorized).toBe(true);
-    expect(upsertPairingRequestMock).not.toHaveBeenCalled();
-    expect(sendMessageMock).not.toHaveBeenCalled();
+    expect(await access({ accountId: "work", ...samePhone, isFromMe: true })).toBeNull();
+    noPairing();
   });
-
-  it("allows DMs from generic message sender access groups", async () => {
-    const cfg = {
-      accessGroups: {
-        owners: {
-          type: "message.senders",
-          members: {
-            whatsapp: ["+15550001111"],
-          },
-        },
-      },
-      channels: {
-        whatsapp: {
-          dmPolicy: "allowlist",
-          accounts: {
-            work: {
-              allowFrom: ["accessGroup:owners"],
-            },
-          },
-        },
-      },
-    };
-    setAccessControlTestConfig(cfg);
-
-    const result = await checkInboundAccessControl({
-      cfg: getAccessControlTestConfig() as never,
-      accountId: "work",
-      from: "+15550001111",
-      selfE164: "+15550009999",
-      senderE164: "+15550001111",
-      group: false,
-      pushName: "Sam",
-      isFromMe: false,
-      sock: { sendMessage: sendMessageMock },
-      remoteJid: "15550001111@s.whatsapp.net",
-    });
-    const commandAuthorized = await checkCommandAuthorizedForDm({ cfg });
-
-    expect(result.allowed).toBe(true);
-    expect(commandAuthorized).toBe(true);
-    expect(upsertPairingRequestMock).not.toHaveBeenCalled();
-    expect(sendMessageMock).not.toHaveBeenCalled();
+  it("does not grant group command ownership through implicit linked-phone access", async () => {
+    configure({ dmPolicy: "pairing", groupPolicy: "open", allowFrom: [PHONE] });
+    expect(await command({ accountId: "default", senderE164: SELF }, true)).toBe(false);
   });
-
-  it("allows group messages from generic message sender access groups", async () => {
-    const cfg = {
-      accessGroups: {
-        operators: {
-          type: "message.senders",
-          members: {
-            whatsapp: ["+15550001111"],
-          },
-        },
+  it.each([false, true])("allows generic sender access groups (group: %s)", async (group) => {
+    configure(
+      {
+        dmPolicy: "allowlist",
+        ...(group ? { groupPolicy: "allowlist", groupAllowFrom: ["accessGroup:owners"] } : {}),
+        accounts: { work: { allowFrom: group ? ["+15559999999"] : ["accessGroup:owners"] } },
       },
-      channels: {
-        whatsapp: {
-          dmPolicy: "allowlist",
-          groupPolicy: "allowlist",
-          groupAllowFrom: ["accessGroup:operators"],
-          accounts: {
-            work: {
-              allowFrom: ["+15559999999"],
-            },
-          },
-        },
-      },
-    };
-    setAccessControlTestConfig(cfg);
-
-    const result = await checkInboundAccessControl({
-      cfg: getAccessControlTestConfig() as never,
-      accountId: "work",
-      from: "120363401234567890@g.us",
-      selfE164: "+15550009999",
-      senderE164: "+15550001111",
-      group: true,
-      pushName: "Sam",
-      isFromMe: false,
-      sock: { sendMessage: sendMessageMock },
-      remoteJid: "120363401234567890@g.us",
-    });
-    const commandAuthorized = await checkCommandAuthorizedForGroup({ cfg });
-
-    expect(result.allowed).toBe(true);
-    expect(commandAuthorized).toBe(true);
-    expect(upsertPairingRequestMock).not.toHaveBeenCalled();
-    expect(sendMessageMock).not.toHaveBeenCalled();
+      { accessGroups: { owners: { type: "message.senders", members: { whatsapp: [PHONE] } } } },
+    );
+    await checkBoth(true, {}, group);
   });
-
-  it("falls back from empty groupAllowFrom to allowFrom for group allowlists", async () => {
-    const cfg = {
-      channels: {
-        whatsapp: {
-          dmPolicy: "allowlist",
-          groupPolicy: "allowlist",
-          allowFrom: ["+15550001111"],
-          groupAllowFrom: [],
-        },
-      },
-    };
-    setAccessControlTestConfig(cfg);
-
-    const result = await checkInboundAccessControl({
-      cfg: getAccessControlTestConfig() as never,
-      accountId: "default",
-      from: "120363401234567890@g.us",
-      selfE164: "+15550009999",
-      senderE164: "+15550001111",
-      group: true,
-      pushName: "Sam",
-      isFromMe: false,
-      sock: { sendMessage: sendMessageMock },
-      remoteJid: "120363401234567890@g.us",
+  it("falls back from empty groupAllowFrom to allowFrom", async () => {
+    configure({
+      dmPolicy: "allowlist",
+      groupPolicy: "allowlist",
+      allowFrom: [PHONE],
+      groupAllowFrom: [],
     });
-    const commandAuthorized = await checkCommandAuthorizedForGroup({
-      cfg,
-      accountId: "default",
-    });
-
-    expect(result.allowed).toBe(true);
-    expect(commandAuthorized).toBe(true);
-    expect(upsertPairingRequestMock).not.toHaveBeenCalled();
-    expect(sendMessageMock).not.toHaveBeenCalled();
+    await checkBoth(true, { accountId: "default" }, true);
   });
-
-  it("does not broaden self-chat mode to every paired DM when allowFrom is empty", async () => {
-    const cfg = {
-      channels: {
-        whatsapp: {
-          dmPolicy: "pairing",
-          allowFrom: [],
-        },
-      },
-    };
-    setAccessControlTestConfig(cfg);
-
-    const result = await checkInboundAccessControl({
-      cfg: getAccessControlTestConfig() as never,
-      accountId: "default",
-      from: "+15550001111",
-      selfE164: "+15550009999",
-      senderE164: "+15550001111",
-      group: false,
-      pushName: "Sam",
-      isFromMe: false,
-      sock: { sendMessage: sendMessageMock },
-      remoteJid: "15550001111@s.whatsapp.net",
-    });
-
-    expect(result.allowed).toBe(false);
-    expect(result.isSelfChat).toBe(false);
+  it("resolves owner LIDs via authDir for group commands (#77755)", async () => {
+    const authDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-wa-lid-77755-"));
+    try {
+      fs.writeFileSync(
+        path.join(authDir, "lid-mapping-9876543210_reverse.json"),
+        JSON.stringify(PHONE),
+      );
+      configure({ dmPolicy: "allowlist", allowFrom: [PHONE] });
+      expect(
+        await command({ accountId: "default", senderJid: "9876543210@lid" }, true, authDir),
+      ).toBe(true);
+    } finally {
+      fs.rmSync(authDir, { recursive: true, force: true });
+    }
   });
-
-  it("treats same-phone DMs as self-chat only when explicitly configured", async () => {
-    const cfg = {
-      channels: {
-        whatsapp: {
-          dmPolicy: "pairing",
-          allowFrom: ["+15550009999"],
-        },
-      },
-    };
-    setAccessControlTestConfig(cfg);
-
-    const result = await checkInboundAccessControl({
-      cfg: getAccessControlTestConfig() as never,
-      accountId: "default",
-      from: "+15550009999",
-      selfE164: "+15550009999",
-      senderE164: "+15550009999",
-      group: false,
-      pushName: "Owner",
-      isFromMe: false,
-      sock: { sendMessage: sendMessageMock },
-      remoteJid: "15550009999@s.whatsapp.net",
-    });
-
-    expect(result.allowed).toBe(true);
-    expect(result.isSelfChat).toBe(true);
+  it("recognizes same-phone DMs when explicitly allowlisted", async () => {
+    configure({ dmPolicy: "pairing", allowFrom: [SELF] });
+    expect(await access(samePhone)).toMatchObject({ isSelfChat: true });
   });
 });

@@ -1,29 +1,28 @@
-import { getChannelPlugin } from "../../channels/plugins/index.js";
+import {
+  normalizeLowercaseStringOrEmpty,
+  normalizeOptionalLowercaseString,
+} from "@openclaw/normalization-core/string-coerce";
+import { normalizeStringEntries } from "@openclaw/normalization-core/string-normalization";
+import { resolveConfiguredAgentId } from "../../agents/agent-scope-config.js";
 import type {
   ChannelResolveKind,
   ChannelResolveResult,
 } from "../../channels/plugins/types.adapters.js";
+import type { AnyChannelPlugin as ChannelPlugin } from "../../channels/plugins/types.plugin.js";
 import { resolveCommandConfigWithSecrets } from "../../cli/command-config-resolution.js";
 import { formatCliCommand } from "../../cli/command-format.js";
 import { getChannelsCommandSecretTargetIds } from "../../cli/command-secret-targets.js";
 import { formatUnsupportedChannelActionMessage } from "../../cli/error-format.js";
-import { commitConfigWithPendingPluginInstalls } from "../../cli/plugins-install-record-commit.js";
-import { refreshPluginRegistryAfterConfigMutation } from "../../cli/plugins-registry-refresh.js";
-import {
-  getRuntimeConfig,
-  readConfigFileSnapshot,
-  replaceConfigFile,
-} from "../../config/config.js";
+import { throwExpectedCliError } from "../../cli/expected-cli-error.js";
+import { captureRuntimeConfigAsyncReader } from "../../config/config.js";
 import { danger } from "../../globals.js";
 import { resolveMessageChannelSelection } from "../../infra/outbound/channel-selection.js";
+import { groupPluginRecords as groupRecords } from "../../plugins/record-groups.js";
 import { type RuntimeEnv, writeRuntimeJson } from "../../runtime.js";
-import {
-  normalizeLowercaseStringOrEmpty,
-  normalizeOptionalLowercaseString,
-} from "../../shared/string-coerce.js";
 import { resolveInstallableChannelPlugin } from "../channel-setup/channel-plugin-resolution.js";
 
-export type ChannelsResolveOptions = {
+type ChannelsResolveOptions = {
+  agent?: string;
   channel?: string;
   account?: string;
   kind?: "auto" | "user" | "group" | "channel";
@@ -31,61 +30,27 @@ export type ChannelsResolveOptions = {
   entries?: string[];
 };
 
-type ResolveResult = {
-  input: string;
-  resolved: boolean;
-  id?: string;
-  name?: string;
-  error?: string;
-  note?: string;
-};
-
-function resolvePreferredKind(
-  kind?: ChannelsResolveOptions["kind"],
-): ChannelResolveKind | undefined {
-  if (!kind || kind === "auto") {
-    return undefined;
-  }
-  if (kind === "user") {
-    return "user";
-  }
-  return "group";
-}
-
-function detectAutoKind(input: string): ChannelResolveKind {
+function detectAutoKindForPlugin(input: string, plugin: ChannelPlugin): ChannelResolveKind {
   const trimmed = input.trim();
-  if (!trimmed) {
-    return "group";
-  }
-  if (trimmed.startsWith("@")) {
+  if (
+    trimmed.startsWith("@") ||
+    /^<@!?/.test(trimmed) ||
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed) ||
+    /^user:/i.test(trimmed)
+  ) {
     return "user";
   }
-  if (/^<@!?/.test(trimmed)) {
-    return "user";
+  try {
+    const chatType = plugin.messaging?.inferTargetChatType?.({ to: trimmed });
+    if (chatType === "direct") {
+      return "user";
+    }
+    if (chatType === "group" || chatType === "channel") {
+      return "group";
+    }
+  } catch {
+    // Some plugins only accept resolved IDs here; names still need directory lookup.
   }
-  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
-    return "user";
-  }
-  if (/^user:/i.test(trimmed)) {
-    return "user";
-  }
-  return "group";
-}
-
-function detectAutoKindForPlugin(
-  input: string,
-  plugin?: {
-    id: string;
-    meta?: {
-      aliases?: readonly string[];
-    };
-  },
-): ChannelResolveKind {
-  const generic = detectAutoKind(input);
-  if (generic === "user" || !plugin) {
-    return generic;
-  }
-  const trimmed = input.trim();
   const lowered = normalizeLowercaseStringOrEmpty(trimmed);
   const prefixes = [plugin.id, ...(plugin.meta?.aliases ?? [])]
     .map((entry) => normalizeOptionalLowercaseString(entry))
@@ -107,94 +72,60 @@ function detectAutoKindForPlugin(
     }
     return "user";
   }
-  return generic;
-}
-
-function formatResolveResult(result: ResolveResult): string {
-  if (!result.resolved || !result.id) {
-    return `${result.input} -> unresolved`;
-  }
-  const name = result.name ? ` (${result.name})` : "";
-  const note = result.note ? ` [${result.note}]` : "";
-  return `${result.input} -> ${result.id}${name}${note}`;
+  return "group";
 }
 
 export async function channelsResolveCommand(opts: ChannelsResolveOptions, runtime: RuntimeEnv) {
-  const sourceSnapshotPromise = readConfigFileSnapshot().catch(() => null);
-  const loadedRaw = getRuntimeConfig();
-  let { effectiveConfig: cfg } = await resolveCommandConfigWithSecrets({
+  const entries = normalizeStringEntries(opts.entries);
+  if (entries.length === 0) {
+    throwExpectedCliError(
+      `At least one entry is required. Example: ${formatCliCommand("openclaw channels resolve --channel discord <name-or-id>")}.`,
+    );
+  }
+
+  const loadedRaw = await captureRuntimeConfigAsyncReader()();
+  const requestedAgent = opts.agent?.trim();
+  if (opts.agent !== undefined && !requestedAgent) {
+    throwExpectedCliError("--agent must not be blank");
+  }
+  const agentId = requestedAgent ? resolveConfiguredAgentId(loadedRaw, requestedAgent) : undefined;
+  const { effectiveConfig: cfg } = await resolveCommandConfigWithSecrets({
     config: loadedRaw,
     commandName: "channels resolve",
     targetIds: getChannelsCommandSecretTargetIds(),
+    agentId,
     mode: "read_only_operational",
     runtime,
     autoEnable: true,
   });
-  const entries = (opts.entries ?? []).map((entry) => entry.trim()).filter(Boolean);
-  if (entries.length === 0) {
-    throw new Error(
-      `At least one entry is required. Example: ${formatCliCommand("openclaw channels resolve --channel discord <name-or-id>")}.`,
-    );
-  }
 
   const explicitChannel = opts.channel?.trim();
   const resolvedExplicit = explicitChannel
     ? await resolveInstallableChannelPlugin({
         cfg,
         runtime,
+        agentId,
         rawChannel: explicitChannel,
         allowInstall: false,
         supports: (plugin) => Boolean(plugin.resolver?.resolveTargets),
       })
     : null;
   if (explicitChannel && resolvedExplicit?.catalogEntry && !resolvedExplicit.plugin) {
-    throw new Error(
+    throwExpectedCliError(
       `Channel plugin "${resolvedExplicit.catalogEntry.id}" is not installed. Run ${formatCliCommand(`openclaw channels add --channel ${resolvedExplicit.catalogEntry.id}`)} first.`,
     );
   }
-  if (resolvedExplicit?.configChanged) {
-    cfg = resolvedExplicit.cfg;
-    const shouldMovePluginInstalls = Boolean(
-      cfg.plugins?.installs && Object.keys(cfg.plugins.installs).length > 0,
-    );
-    if (shouldMovePluginInstalls) {
-      const committed = await commitConfigWithPendingPluginInstalls({
-        nextConfig: cfg,
-        baseHash: (await sourceSnapshotPromise)?.hash,
-      });
-      cfg = committed.config;
-      await refreshPluginRegistryAfterConfigMutation({
-        config: cfg,
-        reason: "source-changed",
-        installRecords: committed.installRecords,
-        logger: { warn: (message) => runtime.log(message) },
-      });
-    } else {
-      await replaceConfigFile({
-        nextConfig: cfg,
-        baseHash: (await sourceSnapshotPromise)?.hash,
-      });
-      if (resolvedExplicit.pluginInstalled) {
-        await refreshPluginRegistryAfterConfigMutation({
-          config: cfg,
-          reason: "source-changed",
-          logger: { warn: (message) => runtime.log(message) },
-        });
-      }
-    }
-  }
-
   const selection = explicitChannel
     ? {
         channel: resolvedExplicit?.channelId,
+        plugin: resolvedExplicit?.plugin,
       }
     : await resolveMessageChannelSelection({
         cfg,
         channel: opts.channel ?? null,
+        agentId,
       });
-  const plugin =
-    (explicitChannel ? resolvedExplicit?.plugin : undefined) ??
-    (selection.channel ? getChannelPlugin(selection.channel) : undefined);
+  const plugin = selection.plugin;
   if (!plugin?.resolver?.resolveTargets) {
     const channelText = selection.channel ?? explicitChannel ?? "";
     throw new Error(
@@ -204,53 +135,35 @@ export async function channelsResolveCommand(opts: ChannelsResolveOptions, runti
       }),
     );
   }
-  const preferredKind = resolvePreferredKind(opts.kind);
+  const preferredKind =
+    !opts.kind || opts.kind === "auto" ? undefined : opts.kind === "user" ? "user" : "group";
 
-  let results: ResolveResult[] = [];
-  if (preferredKind) {
-    const resolved = await plugin.resolver.resolveTargets({
-      cfg,
-      accountId: opts.account ?? null,
-      inputs: entries,
-      kind: preferredKind,
-      runtime,
-    });
-    results = resolved.map((entry) => ({
-      input: entry.input,
-      resolved: entry.resolved,
-      id: entry.id,
-      name: entry.name,
-      note: entry.note,
-    }));
-  } else {
-    const byKind = new Map<ChannelResolveKind, string[]>();
-    for (const entry of entries) {
-      const kind = detectAutoKindForPlugin(entry, plugin);
-      byKind.set(kind, [...(byKind.get(kind) ?? []), entry]);
-    }
-    const resolved: ChannelResolveResult[] = [];
-    for (const [kind, inputs] of byKind.entries()) {
-      const batch = await plugin.resolver.resolveTargets({
+  const byKind: Map<ChannelResolveKind, string[]> = preferredKind
+    ? new Map([[preferredKind, entries]])
+    : groupRecords(entries, (entry) => detectAutoKindForPlugin(entry, plugin));
+  const resolved: ChannelResolveResult[] = [];
+  for (const [kind, inputs] of byKind) {
+    resolved.push(
+      ...(await plugin.resolver.resolveTargets({
         cfg,
         accountId: opts.account ?? null,
         inputs,
         kind,
         runtime,
-      });
-      resolved.push(...batch);
-    }
-    const byInput = new Map(resolved.map((entry) => [entry.input, entry]));
-    results = entries.map((input) => {
-      const entry = byInput.get(input);
-      return {
-        input,
-        resolved: entry?.resolved ?? false,
-        id: entry?.id,
-        name: entry?.name,
-        note: entry?.note,
-      };
-    });
+      })),
+    );
   }
+  const byInput = new Map(resolved.map((entry) => [entry.input, entry]));
+  const orderedResults: ChannelResolveResult[] = preferredKind
+    ? resolved
+    : entries.map((input) => byInput.get(input) ?? { input, resolved: false });
+  const results = orderedResults.map(({ input, resolved: isResolved, id, name, note }) => ({
+    input,
+    resolved: preferredKind ? isResolved : (isResolved ?? false),
+    id,
+    name,
+    note,
+  }));
 
   if (opts.json) {
     writeRuntimeJson(runtime, results);
@@ -259,12 +172,12 @@ export async function channelsResolveCommand(opts: ChannelsResolveOptions, runti
 
   for (const result of results) {
     if (result.resolved && result.id) {
-      runtime.log(formatResolveResult(result));
+      const name = result.name ? ` (${result.name})` : "";
+      const note = result.note ? ` [${result.note}]` : "";
+      runtime.log(`${result.input} -> ${result.id}${name}${note}`);
     } else {
       runtime.error(
-        danger(
-          `${result.input} -> unresolved${result.error ? ` (${result.error})` : result.note ? ` (${result.note})` : ""}`,
-        ),
+        danger(`${result.input} -> unresolved${result.note ? ` (${result.note})` : ""}`),
       );
     }
   }

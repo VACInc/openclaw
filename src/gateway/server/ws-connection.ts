@@ -1,510 +1,186 @@
-import { randomUUID } from "node:crypto";
-import type { Socket } from "node:net";
-import type { RawData, WebSocket, WebSocketServer } from "ws";
-import { getRuntimeConfig } from "../../config/io.js";
-import { removeRemoteNodeInfo } from "../../infra/skills-remote.js";
-import { upsertPresence } from "../../infra/system-presence.js";
-import { logRejectedLargePayload } from "../../logging/diagnostic-payload.js";
-import type { createSubsystemLogger } from "../../logging/subsystem.js";
-import { normalizeLowercaseStringOrEmpty } from "../../shared/string-coerce.js";
-import { truncateUtf16Safe } from "../../utils.js";
-import { isWebchatClient } from "../../utils/message-channel.js";
-import type { AuthRateLimiter } from "../auth-rate-limit.js";
-import type { ResolvedGatewayAuth } from "../auth.js";
-import { resolvePreauthHandshakeTimeoutMs } from "../handshake-timeouts.js";
-import { resolveHostedPluginSurfaceUrl } from "../hosted-plugin-surface-url.js";
-import type { GatewayMethodRegistry } from "../methods/registry.js";
-import { isLoopbackAddress } from "../net.js";
-import type { PluginNodeCapabilitySurface } from "../plugin-node-capability.js";
+// Physical WebSocket ingress adapts into the shared Gateway connection owner.
+import type { WebSocketServer } from "ws";
+import { WORKER_PROTOCOL_MAX_PAYLOAD_BYTES } from "../../../packages/gateway-protocol/src/index.js";
 import {
-  GATEWAY_STARTUP_CLOSE_CODE,
-  GATEWAY_STARTUP_PENDING_CLOSE_CAUSE,
-} from "../protocol/startup-unavailable.js";
-import { MAX_PAYLOAD_BYTES, MAX_PREAUTH_PAYLOAD_BYTES } from "../server-constants.js";
-import { clearNodeWakeState } from "../server-methods/nodes-wake-state.js";
-import type { GatewayRequestContext, GatewayRequestHandlers } from "../server-methods/types.js";
-import { formatError } from "../server-utils.js";
-import { logWs } from "../ws-log.js";
-import { getHealthVersion, incrementPresenceVersion } from "./health-state.js";
+  hasInternalDiagnosticEventInterest,
+  onInternalDiagnosticEventInterest,
+} from "../../infra/diagnostic-event-listener-presence.js";
+import { emitTrustedDiagnosticEvent } from "../../infra/diagnostic-events.js";
+import { formatErrorMessage as formatError } from "../../infra/errors.js";
+import { touchPresence } from "../../infra/system-presence.js";
+import { logRejectedLargePayload } from "../../logging/diagnostic-payload.js";
+import { resolveHostedPluginSurfaceUrl } from "../hosted-plugin-surface-url.js";
+import { readPreparedGatewayIngressAttribution } from "../ingress-attribution.js";
+import { recordOpenClawIdTunnelActivity } from "../openclaw-id/tunnel-principal.js";
+import { MAX_PAYLOAD_BYTES } from "../payload-limits.js";
+import { MAX_PREAUTH_PAYLOAD_BYTES } from "../server-constants.js";
+import { startWebSocketKeepalive } from "../websocket-keepalive.js";
+import { attachGatewayConnection, type GatewayConnectionOptions } from "./connection.js";
 import type { PreauthConnectionBudget } from "./preauth-connection-budget.js";
-import { broadcastPresenceSnapshot } from "./presence-events.js";
-import type {
-  GatewayWsMessageHandlerParams,
-  WsOriginCheckMetrics,
-} from "./ws-connection/message-handler.js";
-import { resolveSharedGatewaySessionGeneration } from "./ws-shared-generation.js";
-import type { GatewayWsClient } from "./ws-types.js";
+import { takePublicWorkerIngress } from "./public-worker-ingress-context.js";
+import { installGatewayDeflateCodec } from "./ws-compression.js";
+import { isWsPayloadLimitError, resolveSocketAddress } from "./ws-connection-diagnostics.js";
+import type { WsOriginCheckMetrics } from "./ws-connection/message-handler-types.js";
+import {
+  attachWorkerWsMessageHandler,
+  type WorkerConnectionService,
+} from "./ws-connection/worker-connection.js";
+import { prepareGatewayReceiverHandoff } from "./ws-receiver.js";
+import { createGatewayWebSocketTransport } from "./ws-transport.js";
+import {
+  GATEWAY_WS_CONNECTION_KIND_PROPERTY,
+  GATEWAY_WS_PREAUTH_BUDGET_PROPERTY,
+  type GatewayIngressWebSocket,
+} from "./ws-types.js";
 
-type SubsystemLogger = ReturnType<typeof createSubsystemLogger>;
-
-const LOG_HEADER_MAX_LEN = 300;
-const LOG_HEADER_FORMAT_REGEX = /\p{Cf}/gu;
-const MAX_QUEUED_MESSAGE_HANDLER_FRAMES = 16;
-
-function replaceControlChars(value: string): string {
-  let cleaned = "";
-  for (const char of value) {
-    const codePoint = char.codePointAt(0);
-    if (
-      codePoint !== undefined &&
-      (codePoint <= 0x1f || (codePoint >= 0x7f && codePoint <= 0x9f))
-    ) {
-      cleaned += " ";
-      continue;
-    }
-    cleaned += char;
-  }
-  return cleaned;
-}
-const sanitizeLogValue = (value: string | undefined): string | undefined => {
-  if (!value) {
-    return undefined;
-  }
-  const cleaned = replaceControlChars(value)
-    .replace(LOG_HEADER_FORMAT_REGEX, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!cleaned) {
-    return undefined;
-  }
-  if (cleaned.length <= LOG_HEADER_MAX_LEN) {
-    return cleaned;
-  }
-  return truncateUtf16Safe(cleaned, LOG_HEADER_MAX_LEN);
-};
-
-function formatSocketEndpoint(
-  address: string | undefined,
-  port: number | undefined,
-): string | undefined {
-  if (!address) {
-    return undefined;
-  }
-  if (port === undefined) {
-    return address;
-  }
-  return address.includes(":") ? `[${address}]:${port}` : `${address}:${port}`;
-}
-
-function resolveSocketAddress(socket: WebSocket): {
-  remoteAddr?: string;
-  remotePort?: number;
-  localAddr?: string;
-  localPort?: number;
-  endpoint?: string;
-} {
-  const rawSocket = (socket as WebSocket & { _socket?: Socket })._socket;
-  const remoteAddr = rawSocket?.remoteAddress;
-  const remotePort = rawSocket?.remotePort;
-  const localAddr = rawSocket?.localAddress;
-  const localPort = rawSocket?.localPort;
-  const remoteEndpoint = formatSocketEndpoint(remoteAddr, remotePort);
-  const localEndpoint = formatSocketEndpoint(localAddr, localPort);
-  return {
-    remoteAddr,
-    remotePort,
-    localAddr,
-    localPort,
-    endpoint:
-      remoteEndpoint && localEndpoint
-        ? `${remoteEndpoint}->${localEndpoint}`
-        : (remoteEndpoint ?? localEndpoint),
-  };
-}
-
-function isWsPayloadLimitError(err: unknown): boolean {
-  if (!err || typeof err !== "object") {
-    return false;
-  }
-  const code = (err as { code?: unknown }).code;
-  if (code === "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH") {
-    return true;
-  }
-  const message = (err as { message?: unknown }).message;
-  return typeof message === "string" && /max payload size exceeded/i.test(message);
-}
-
-export type GatewayWsSharedHandlerParams = {
+export type AttachGatewayWsConnectionHandlerParams = GatewayConnectionOptions & {
   wss: WebSocketServer;
-  clients: Set<GatewayWsClient>;
   preauthConnectionBudget: PreauthConnectionBudget;
   port: number;
   gatewayHost?: string;
   pluginSurfaceScheme?: "http" | "https";
-  getPluginNodeCapabilities?: () => PluginNodeCapabilitySurface[];
-  resolvedAuth: ResolvedGatewayAuth;
-  getResolvedAuth?: () => ResolvedGatewayAuth;
-  getRequiredSharedGatewaySessionGeneration?: () => string | undefined;
-  /** Optional rate limiter for auth brute-force protection. */
-  rateLimiter?: AuthRateLimiter;
-  /** Browser-origin fallback limiter (loopback is never exempt). */
-  browserRateLimiter?: AuthRateLimiter;
-  preauthHandshakeTimeoutMs?: number;
-  isStartupPending?: () => boolean;
-  gatewayMethods: string[];
-  events: string[];
-  refreshHealthSnapshot: GatewayRequestContext["refreshHealthSnapshot"];
+  workerConnectionService?: WorkerConnectionService;
 };
-
-export type AttachGatewayWsConnectionHandlerParams = GatewayWsSharedHandlerParams & {
-  logGateway: SubsystemLogger;
-  logHealth: SubsystemLogger;
-  logWsControl: SubsystemLogger;
-  extraHandlers: GatewayRequestHandlers;
-  getMethodRegistry?: () => GatewayMethodRegistry;
-  broadcast: (
-    event: string,
-    payload: unknown,
-    opts?: {
-      dropIfSlow?: boolean;
-      stateVersion?: { presence?: number; health?: number };
-    },
-  ) => void;
-  buildRequestContext: () => GatewayRequestContext;
-};
-
-function attachGatewayWsMessageHandlerOnDemand(params: GatewayWsMessageHandlerParams): void {
-  const queued: RawData[] = [];
-  const queueMessage = (data: RawData) => {
-    if (queued.length >= MAX_QUEUED_MESSAGE_HANDLER_FRAMES) {
-      params.setCloseCause("message-handler-loading-overflow", {
-        queuedFrames: queued.length,
-      });
-      params.close(1008, "gateway message handler loading");
-      return;
-    }
-    queued.push(data);
-  };
-  params.socket.on("message", queueMessage);
-  void import("./ws-connection/message-handler.js")
-    .then(({ attachGatewayWsMessageHandler }) => {
-      params.socket.off("message", queueMessage);
-      if (params.isClosed()) {
-        return;
-      }
-      attachGatewayWsMessageHandler(params);
-      for (const data of queued) {
-        params.socket.emit("message", data);
-      }
-    })
-    .catch((error: unknown) => {
-      params.socket.off("message", queueMessage);
-      params.setCloseCause("message-handler-load-failed", {
-        error: formatError(error),
-      });
-      params.logWsControl.warn(
-        `failed to load ws message handler conn=${params.connId}: ${formatError(error)}`,
-      );
-      params.close(1011, "gateway message handler unavailable");
-    });
-}
 
 export function attachGatewayWsConnectionHandler(params: AttachGatewayWsConnectionHandlerParams) {
-  const {
-    wss,
-    clients,
-    preauthConnectionBudget,
-    port,
-    pluginSurfaceScheme,
-    getPluginNodeCapabilities,
-    resolvedAuth,
-    getResolvedAuth = () => resolvedAuth,
-    getRequiredSharedGatewaySessionGeneration = () =>
-      resolveSharedGatewaySessionGeneration(
-        getResolvedAuth(),
-        getRuntimeConfig().gateway?.trustedProxies,
-      ),
-    rateLimiter,
-    browserRateLimiter,
-    isStartupPending,
-    gatewayMethods,
-    events,
-    refreshHealthSnapshot,
-    logGateway,
-    logHealth,
-    logWsControl,
-    extraHandlers,
-    getMethodRegistry,
-    broadcast,
-    buildRequestContext,
-  } = params;
   const originCheckMetrics: WsOriginCheckMetrics = { hostHeaderFallbackAccepted: 0 };
-
-  wss.on("connection", (socket, upgradeReq) => {
-    let client: GatewayWsClient | null = null;
-    let closed = false;
-    const openedAt = Date.now();
-    const connId = randomUUID();
-    const { remoteAddr, remotePort, localAddr, localPort, endpoint } = resolveSocketAddress(socket);
-    const preauthBudgetKey = (
-      socket as WebSocket & {
-        __openclawPreauthBudgetClaimed?: boolean;
-        __openclawPreauthBudgetKey?: string;
-      }
-    ).__openclawPreauthBudgetKey;
-    (
-      socket as WebSocket & {
-        __openclawPreauthBudgetClaimed?: boolean;
-      }
-    ).__openclawPreauthBudgetClaimed = true;
-    const headerValue = (value: string | string[] | undefined) =>
-      Array.isArray(value) ? value[0] : value;
-    const requestHost = headerValue(upgradeReq.headers.host);
-    const requestOrigin = headerValue(upgradeReq.headers.origin);
-    const requestUserAgent = headerValue(upgradeReq.headers["user-agent"]);
-    const forwardedFor = headerValue(upgradeReq.headers["x-forwarded-for"]);
-    const realIp = headerValue(upgradeReq.headers["x-real-ip"]);
-
-    const pluginNodeCapabilities = getPluginNodeCapabilities?.() ?? [];
+  let warnedDeflateCodec = false;
+  let operators = 0;
+  let connectionMetricsTimer: ReturnType<typeof setInterval> | undefined;
+  const publishConnections = () => {
+    if (!hasInternalDiagnosticEventInterest("gateway.ws.connections")) {
+      clearInterval(connectionMetricsTimer);
+      connectionMetricsTimer = undefined;
+      return;
+    }
+    // Refresh late exporters and dropped snapshots, including after diagnostics re-enable.
+    connectionMetricsTimer ??= setInterval(publishConnections, 30_000).unref();
+    emitTrustedDiagnosticEvent({ type: "gateway.ws.connections", operators });
+  };
+  const stopConnectionMetrics = onInternalDiagnosticEventInterest(
+    "gateway.ws.connections",
+    publishConnections,
+  );
+  params.wss.on("close", () => {
+    stopConnectionMetrics();
+    clearInterval(connectionMetricsTimer);
+  });
+  publishConnections();
+  params.wss.on("connection", (socket, upgradeReq) => {
+    if (params.connectionWork.isClosing) {
+      socket.terminate();
+      return;
+    }
+    // Install before ws parses the first frame; the upgrade emits synchronously.
+    const compression = installGatewayDeflateCodec(socket);
+    if (!compression && !warnedDeflateCodec) {
+      warnedDeflateCodec = true;
+      params.logWsControl.warn(
+        "unsupported ws permessage-deflate extension; compressed frames use the slower ws path",
+      );
+    }
+    const transport = createGatewayWebSocketTransport(socket, upgradeReq.socket, compression);
+    const ingressSocket = socket as GatewayIngressWebSocket;
+    const connectionKind = ingressSocket[GATEWAY_WS_CONNECTION_KIND_PROPERTY] ?? "gateway";
+    const publicWorkerIngress =
+      connectionKind === "worker" ? takePublicWorkerIngress(socket) : undefined;
+    const preauthBudget =
+      ingressSocket[GATEWAY_WS_PREAUTH_BUDGET_PROPERTY] ?? params.preauthConnectionBudget;
+    const preauthBudgetKey = ingressSocket["__openclawPreauthBudgetKey"];
+    ingressSocket["__openclawPreauthBudgetClaimed"] = true;
+    const addresses = resolveSocketAddress(socket);
+    const pluginNodeCapabilities =
+      connectionKind === "gateway" ? (params.getPluginNodeCapabilities?.() ?? []) : [];
     const pluginSurfaceBaseUrl =
       pluginNodeCapabilities.length > 0
         ? resolveHostedPluginSurfaceUrl({
-            port,
+            port: params.port,
             forwardedHost: upgradeReq.headers["x-forwarded-host"],
             requestHost: upgradeReq.headers.host,
             forwardedProto: upgradeReq.headers["x-forwarded-proto"],
             localAddress: upgradeReq.socket?.localAddress,
-            scheme: pluginSurfaceScheme,
+            scheme: params.pluginSurfaceScheme,
           })
         : undefined;
 
-    logWs("in", "open", { connId, remoteAddr, remotePort, localAddr, localPort, endpoint });
-    let handshakeState: "pending" | "connected" | "failed" = "pending";
-    let holdsPreauthBudget = true;
-    let closeCause: string | undefined;
-    let closeMeta: Record<string, unknown> = {};
-    let lastFrameType: string | undefined;
-    let lastFrameMethod: string | undefined;
-    let lastFrameId: string | undefined;
-
-    const setCloseCause = (cause: string, meta?: Record<string, unknown>) => {
-      if (!closeCause) {
-        closeCause = cause;
-      }
-      if (meta && Object.keys(meta).length > 0) {
-        closeMeta = { ...closeMeta, ...meta };
-      }
-    };
-
-    const releasePreauthBudget = () => {
-      if (!holdsPreauthBudget) {
-        return;
-      }
-      holdsPreauthBudget = false;
-      preauthConnectionBudget.release(preauthBudgetKey);
-    };
-
-    const setLastFrameMeta = (meta: { type?: string; method?: string; id?: string }) => {
-      if (meta.type || meta.method || meta.id) {
-        lastFrameType = meta.type ?? lastFrameType;
-        lastFrameMethod = meta.method ?? lastFrameMethod;
-        lastFrameId = meta.id ?? lastFrameId;
-      }
-    };
-
-    const send = (obj: unknown) => {
-      try {
-        socket.send(JSON.stringify(obj));
-      } catch {
-        /* ignore */
-      }
-    };
-
-    const connectNonce = randomUUID();
-    send({
-      type: "event",
-      event: "connect.challenge",
-      payload: { nonce: connectNonce, ts: Date.now() },
-    });
-
-    let pingTimer: ReturnType<typeof setInterval> | undefined;
-
-    const close = (code = 1000, reason?: string) => {
-      if (closed) {
-        return;
-      }
-      closed = true;
-      clearTimeout(handshakeTimer);
-      if (pingTimer !== undefined) {
-        clearInterval(pingTimer);
-      }
-      releasePreauthBudget();
-      if (client) {
-        clients.delete(client);
-      }
-      try {
-        socket.close(code, reason);
-      } catch {
-        /* ignore */
-      }
-    };
-
-    socket.once("error", (err) => {
-      if (isWsPayloadLimitError(err)) {
-        logRejectedLargePayload({
-          surface: client ? "gateway.ws.frame" : "gateway.ws.preauth",
-          limitBytes: client ? MAX_PAYLOAD_BYTES : MAX_PREAUTH_PAYLOAD_BYTES,
-          reason: client ? "ws_frame_limit" : "preauth_frame_limit",
-        });
-      }
-      logWsControl.warn(`error conn=${connId} remote=${remoteAddr ?? "?"}: ${formatError(err)}`);
-      close();
-    });
-
-    const isNoisySwiftPmHelperClose = (userAgent: string | undefined, remote: string | undefined) =>
-      normalizeLowercaseStringOrEmpty(userAgent).includes("swiftpm-testing-helper") &&
-      isLoopbackAddress(remote);
-
-    socket.once("close", (code, reason) => {
-      const durationMs = Date.now() - openedAt;
-      const logForwardedFor = sanitizeLogValue(forwardedFor);
-      const logOrigin = sanitizeLogValue(requestOrigin);
-      const logHost = sanitizeLogValue(requestHost);
-      const logUserAgent = sanitizeLogValue(requestUserAgent);
-      const logReason = sanitizeLogValue(reason?.toString());
-      const closeContext = {
-        cause: closeCause,
-        handshake: handshakeState,
-        durationMs,
-        lastFrameType,
-        lastFrameMethod,
-        lastFrameId,
-        host: logHost,
-        origin: logOrigin,
-        userAgent: logUserAgent,
-        forwardedFor: logForwardedFor,
-        remoteAddr,
-        remotePort,
-        localAddr,
-        localPort,
-        endpoint,
-        ...closeMeta,
-      };
-      if (!client) {
-        const isExpectedStartupRetryClose =
-          closeCause === GATEWAY_STARTUP_PENDING_CLOSE_CAUSE && code === GATEWAY_STARTUP_CLOSE_CODE;
-        const logFn =
-          isNoisySwiftPmHelperClose(requestUserAgent, remoteAddr) || isExpectedStartupRetryClose
-            ? logWsControl.debug
-            : logWsControl.warn;
-        logFn(
-          `closed before connect conn=${connId} peer=${endpoint ?? "n/a"} remote=${remoteAddr ?? "?"} fwd=${logForwardedFor || "n/a"} origin=${logOrigin || "n/a"} host=${logHost || "n/a"} ua=${logUserAgent || "n/a"} code=${code ?? "n/a"} reason=${logReason || "n/a"}`,
-          closeContext,
-        );
-      }
-      if (client && isWebchatClient(client.connect.client)) {
-        logWsControl.info(
-          `webchat disconnected code=${code} reason=${logReason || "n/a"} conn=${connId}`,
-        );
-      }
-      const context = buildRequestContext();
-      context.unsubscribeAllSessionEvents(connId);
-      let currentDisconnectedNodeId: string | null = null;
-      if (client?.connect?.role === "node") {
-        currentDisconnectedNodeId = context.nodeRegistry.unregister(connId);
-      }
-      if (
-        client?.presenceKey &&
-        (client.connect.role !== "node" || currentDisconnectedNodeId !== null)
-      ) {
-        upsertPresence(client.presenceKey, { reason: "disconnect" });
-        broadcastPresenceSnapshot({ broadcast, incrementPresenceVersion, getHealthVersion });
-      }
-      if (currentDisconnectedNodeId) {
-        removeRemoteNodeInfo(currentDisconnectedNodeId);
-        context.nodeUnsubscribeAll(currentDisconnectedNodeId);
-        clearNodeWakeState(currentDisconnectedNodeId);
-      }
-      logWs("out", "close", {
-        connId,
-        code,
-        reason: logReason,
-        durationMs,
-        cause: closeCause,
-        handshake: handshakeState,
-        lastFrameType,
-        lastFrameMethod,
-        lastFrameId,
-        endpoint,
-      });
-      close();
-    });
-
-    const handshakeTimeoutMs = resolvePreauthHandshakeTimeoutMs({
-      configuredTimeoutMs: params.preauthHandshakeTimeoutMs,
-    });
-    const handshakeTimer = setTimeout(() => {
-      if (!client) {
-        handshakeState = "failed";
-        setCloseCause("handshake-timeout", {
-          handshakeMs: Date.now() - openedAt,
-          endpoint,
-        });
-        logWsControl.warn(
-          `handshake timeout conn=${connId} peer=${endpoint ?? "n/a"} remote=${remoteAddr ?? "?"}`,
-        );
-        close();
-      }
-    }, handshakeTimeoutMs);
-
-    attachGatewayWsMessageHandlerOnDemand({
-      socket,
-      upgradeReq,
-      connId,
-      remoteAddr,
-      remotePort,
-      localAddr,
-      localPort,
-      endpoint,
-      forwardedFor,
-      realIp,
-      requestHost,
-      requestOrigin,
-      requestUserAgent,
-      pluginSurfaceBaseUrl,
+    attachGatewayConnection({
+      ...params,
+      socket: transport,
+      connectionKind,
+      request: upgradeReq,
+      ingressAttribution: readPreparedGatewayIngressAttribution(upgradeReq),
+      releasePreauth: () => preauthBudget.release(preauthBudgetKey),
+      addresses,
       pluginNodeCapabilities,
-      connectNonce,
-      getResolvedAuth,
-      getRequiredSharedGatewaySessionGeneration,
-      rateLimiter,
-      browserRateLimiter,
-      isStartupPending,
-      gatewayMethods,
-      events,
-      extraHandlers,
-      getMethodRegistry,
-      buildRequestContext,
-      refreshHealthSnapshot,
-      send,
-      close,
-      isClosed: () => closed,
-      clearHandshakeTimer: () => clearTimeout(handshakeTimer),
-      getClient: () => client,
-      setClient: (next) => {
-        if (closed) {
-          return false;
-        }
-        releasePreauthBudget();
-        client = next;
-        clients.add(next);
-        pingTimer = setInterval(() => {
-          try {
-            socket.ping();
-          } catch {
-            // close() clears the timer; ping can race with a socket already entering CLOSING.
-          }
-        }, 25_000);
-        return true;
-      },
-      setHandshakeState: (next) => {
-        handshakeState = next;
-      },
-      setCloseCause,
-      setLastFrameMeta,
+      pluginSurfaceBaseUrl,
       originCheckMetrics,
-      logGateway,
-      logHealth,
-      logWsControl,
+      prepareAuthenticatedReceive: (role) => prepareGatewayReceiverHandoff(socket, role),
+      onAuthenticated: (client, onHeartbeatTimeout) => {
+        client.socket = transport;
+        client.webSocket = socket;
+        const stopKeepalive = startWebSocketKeepalive(
+          socket,
+          onHeartbeatTimeout,
+          upgradeReq.socket,
+        );
+        const operator =
+          connectionKind === "gateway" && (client.connect.role ?? "operator") === "operator";
+        if (operator) {
+          operators++;
+          publishConnections();
+        }
+        return () => {
+          stopKeepalive();
+          if (operator) {
+            operators--;
+            publishConnections();
+          }
+        };
+      },
+      attachTransport: (lifecycle) => {
+        socket.once("error", (err) => {
+          const client = lifecycle.getClient();
+          if (isWsPayloadLimitError(err)) {
+            logRejectedLargePayload({
+              surface: client ? "gateway.ws.frame" : "gateway.ws.preauth",
+              limitBytes:
+                connectionKind === "worker"
+                  ? WORKER_PROTOCOL_MAX_PAYLOAD_BYTES
+                  : client
+                    ? MAX_PAYLOAD_BYTES
+                    : MAX_PREAUTH_PAYLOAD_BYTES,
+              reason: client ? "ws_frame_limit" : "preauth_frame_limit",
+            });
+          }
+          params.logWsControl.warn(
+            `error conn=${lifecycle.connId} remote=${addresses.remoteAddr ?? "?"}: ${formatError(err)}`,
+          );
+          if (connectionKind === "worker") {
+            lifecycle.close(1008, client ? "invalid-frame" : "invalid-handshake");
+          } else {
+            lifecycle.close();
+          }
+        });
+        socket.on("pong", () => {
+          const client = lifecycle.getClient();
+          if (client?.internal?.openclawIdPrincipal) {
+            recordOpenClawIdTunnelActivity(client.internal.openclawIdPrincipal);
+          }
+          if (client?.presenceKey) {
+            touchPresence(client.presenceKey);
+          }
+        });
+        if (connectionKind === "worker") {
+          return attachWorkerWsMessageHandler({
+            ...lifecycle,
+            socket,
+            transport,
+            service: params.workerConnectionService,
+            publicAdmission: publicWorkerIngress,
+          });
+        }
+        return undefined;
+      },
     });
   });
 }

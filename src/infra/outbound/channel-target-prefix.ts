@@ -1,8 +1,8 @@
-import { getActivePluginChannelRegistryFromState } from "../../plugins/runtime-channel-state.js";
-import { normalizeOptionalLowercaseString } from "../../shared/string-coerce.js";
+import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
 import { normalizeMessageChannel } from "../../utils/message-channel-core.js";
+import { listRuntimeVisibleChannelPlugins } from "./runtime-visible-channels.js";
 
-const TARGET_KIND_PREFIXES = new Set([
+const TARGET_KIND_PREFIXES: readonly string[] = [
   "channel",
   "conversation",
   "dm",
@@ -10,57 +10,69 @@ const TARGET_KIND_PREFIXES = new Set([
   "room",
   "thread",
   "user",
-]);
+];
+const TARGET_KIND_PATTERN = new RegExp(`^(${TARGET_KIND_PREFIXES.join("|")}):`, "i");
 
-export type ChannelTargetProviderPrefix = {
-  prefix: string;
-  channel: string;
-};
+/** Removes a selected channel/provider prefix from an outbound target string. */
+export function stripTargetProviderPrefix(raw: string, ...providers: string[]): string {
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  for (const provider of providers) {
+    const normalizedProvider = normalizeOptionalLowercaseString(provider);
+    if (normalizedProvider && lower.startsWith(`${normalizedProvider}:`)) {
+      return trimmed.slice(normalizedProvider.length + 1).trim();
+    }
+  }
+  return trimmed;
+}
 
-function resolvePluginTargetPrefix(prefix: string): string | undefined {
-  const normalizedPrefix = normalizeOptionalLowercaseString(prefix);
-  if (!normalizedPrefix) {
+/** Removes generic target-kind prefixes such as room:, thread:, or user:. */
+export function stripOutboundTargetKindPrefix(
+  raw: string,
+  kinds: readonly string[] = TARGET_KIND_PREFIXES,
+): string {
+  if (kinds === TARGET_KIND_PREFIXES) {
+    return raw.replace(TARGET_KIND_PATTERN, "").trim();
+  }
+  const kindPattern = kinds
+    .map((kind) => normalizeOptionalLowercaseString(kind))
+    .filter((kind): kind is string => Boolean(kind))
+    .join("|");
+  return kindPattern ? raw.replace(new RegExp(`^(${kindPattern}):`, "i"), "").trim() : raw.trim();
+}
+
+function resolveChannelTargetProviderPrefix(
+  raw?: string | null,
+): { prefix: string; channel: string } | undefined {
+  const match = /^\s*([a-z][a-z0-9_-]*):/i.exec(raw ?? "");
+  const prefix = normalizeOptionalLowercaseString(match?.[1]);
+  if (!prefix || TARGET_KIND_PREFIXES.includes(prefix)) {
     return undefined;
   }
-  const registry = getActivePluginChannelRegistryFromState();
-  for (const entry of registry?.channels ?? []) {
-    const plugin = entry.plugin;
+  for (const plugin of listRuntimeVisibleChannelPlugins()) {
     const channelId = normalizeOptionalLowercaseString(plugin.id);
     const candidates = plugin.messaging?.targetPrefixes ?? [];
     if (
       channelId &&
-      candidates.some(
-        (candidate) => normalizeOptionalLowercaseString(candidate) === normalizedPrefix,
-      )
+      candidates.some((candidate) => normalizeOptionalLowercaseString(candidate) === prefix)
     ) {
-      return channelId;
+      return { prefix, channel: channelId };
     }
   }
   return undefined;
 }
 
-function resolveChannelTargetProviderPrefix(
-  raw?: string | null,
-): ChannelTargetProviderPrefix | undefined {
-  const match = /^\s*([a-z][a-z0-9_-]*):/i.exec(raw ?? "");
-  const prefix = normalizeOptionalLowercaseString(match?.[1]);
-  if (!prefix || TARGET_KIND_PREFIXES.has(prefix)) {
-    return undefined;
-  }
-  const channel = resolvePluginTargetPrefix(prefix);
-  return channel ? { prefix, channel } : undefined;
-}
-
+/** Resolves the channel implied by a plugin-owned target prefix, if any. */
 export function resolveTargetPrefixedChannel(raw?: string | null): string | undefined {
   return resolveChannelTargetProviderPrefix(raw)?.channel;
 }
 
+/** Rejects targets whose plugin-owned prefix belongs to a different selected channel. */
 export function validateTargetProviderPrefix(params: {
   channel: string;
   to?: string | null;
 }): Error | undefined {
-  const selectedChannel =
-    normalizeMessageChannel(params.channel) ?? normalizeOptionalLowercaseString(params.channel);
+  const selectedChannel = normalizeMessageChannel(params.channel);
   if (!selectedChannel || selectedChannel === "last") {
     return undefined;
   }

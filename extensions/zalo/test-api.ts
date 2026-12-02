@@ -1,1 +1,1 @@
-export { resolveZaloRuntimeGroupPolicy } from "./src/group-access.js";
+export { zaloIngressIdentity } from "./src/group-access.js";

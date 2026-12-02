@@ -1,742 +1,596 @@
-import { createHash } from "node:crypto";
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
+import { createServer } from "node:http";
+import { resetPluginStateStoreForTests } from "openclaw/plugin-sdk/plugin-state-test-runtime";
+import {
+  closeOpenClawAgentDatabasesAsync,
+  closeOpenClawAgentDatabasesForTest,
+  closeOpenClawStateDatabaseAsync,
+} from "openclaw/plugin-sdk/sqlite-runtime-testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { listenOnLoopback } from "../../test-support/hanging-loopback-server.js";
+import { stableHash } from "./parity-shared.js";
+import type { RuntimeId } from "./runtime-id.js";
 import {
   captureRuntimeParityCell,
   isRuntimeParityResultPass,
+  resolveRuntimeParityUsagePolicy,
   runRuntimeParityScenario,
-  type RuntimeId,
-  type RuntimeParityCell,
-  type RuntimeParityToolCall,
 } from "./runtime-parity.js";
+import { createRuntimeParityTranscriptHarness } from "./runtime-parity.test-helper.js";
+import type {
+  RuntimeParityCell,
+  RuntimeParityScenarioExecution,
+  RuntimeParityToolCall,
+} from "./runtime-parity.types.js";
+import { readQaScenarioFile } from "./scenario-catalog.js";
+import { buildQaToolCoverageReport } from "./tool-coverage-report.js";
 
-const tempRoots: string[] = [];
+const { seedRuntimeParityTranscript: seedTranscript, cleanup } =
+  createRuntimeParityTranscriptHarness();
+const PARENT_PROMPT = "Delegate one bounded QA task to a subagent.";
+type CellOutcome = Partial<Pick<RuntimeParityScenarioExecution, "status" | "details">> &
+  Partial<RuntimeParityCell>;
+type CaptureParams = Parameters<typeof captureRuntimeParityCell>[0];
 
-function makeToolCall(overrides: Partial<RuntimeParityToolCall> = {}): RuntimeParityToolCall {
-  return {
-    tool: "read_file",
-    argsHash: "args-a",
-    resultHash: "result-a",
-    ...overrides,
-  };
-}
-
-function makeCell(
-  runtime: RuntimeId,
-  overrides: Partial<RuntimeParityCell> = {},
-): RuntimeParityCell {
-  return {
-    runtime,
-    transcriptBytes: '{"role":"assistant"}\n',
-    toolCalls: [],
-    finalText: "same reply",
-    usage: {
-      inputTokens: 10,
-      outputTokens: 5,
-      totalTokens: 15,
-    },
-    wallClockMs: 25,
-    bootStateLines: [],
-    ...overrides,
-  };
-}
-
-function normalizeForStableHashForTest(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((entry) => normalizeForStableHashForTest(entry));
-  }
-  if (value && typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    return Object.fromEntries(
-      Object.keys(record)
-        .toSorted((left, right) => left.localeCompare(right))
-        .map((key) => [key, normalizeForStableHashForTest(record[key])]),
-    );
-  }
-  return value;
-}
-
-function stableHashForTest(value: unknown) {
-  return createHash("sha256")
-    .update(JSON.stringify(normalizeForStableHashForTest(value)) ?? "null")
-    .digest("hex");
-}
-
-type RuntimeParityGatewaySessionFixture = {
-  sessionId: string;
-  sessionFile?: string;
-  updatedAt: number;
-  transcriptBytes: string;
-  spawnedBy?: string;
-  parentSessionKey?: string;
-  spawnDepth?: number;
-  subagentRole?: string;
-};
-
-async function createRuntimeParityGatewayTempRoot(
-  fixture: string | RuntimeParityGatewaySessionFixture[],
+function runPair(
+  codex: CellOutcome = {},
+  openclaw: CellOutcome = {},
+  scenarioId = "outcome-fixture",
 ) {
-  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "runtime-parity-"));
-  tempRoots.push(tempRoot);
-  const sessionsDir = path.join(tempRoot, "state", "agents", "qa", "sessions");
-  await fs.mkdir(sessionsDir, { recursive: true });
-  const fixtures =
-    typeof fixture === "string"
-      ? [
-          {
-            sessionId: "session-1",
-            sessionFile: "session-1.jsonl",
-            updatedAt: 1,
-            transcriptBytes: fixture,
-          },
-        ]
-      : fixture;
-  const store = Object.fromEntries(
-    fixtures.map(({ transcriptBytes: _transcriptBytes, ...entry }) => [
-      entry.sessionId,
-      {
-        ...entry,
-        sessionFile: entry.sessionFile ?? `${entry.sessionId}.jsonl`,
-      },
-    ]),
-  );
-  await fs.writeFile(path.join(sessionsDir, "sessions.json"), JSON.stringify(store), "utf8");
-  await Promise.all(
-    fixtures.map((entry) =>
-      fs.writeFile(
-        path.join(sessionsDir, entry.sessionFile ?? `${entry.sessionId}.jsonl`),
-        entry.transcriptBytes,
-        "utf8",
-      ),
-    ),
-  );
-  return tempRoot;
+  return runRuntimeParityScenario({
+    scenarioId,
+    runCell: async (runtime) => {
+      const { status = "pass", details, ...cell } = runtime === "codex" ? codex : openclaw;
+      return {
+        status,
+        details,
+        cell: { ...makeRuntimeParityCell(runtime), ...cell, runtime },
+      };
+    },
+  });
+}
+
+function seedRuntimeParityTranscript(
+  params: Omit<Parameters<typeof seedTranscript>[0], "sessionId" | "sessionKey"> & {
+    sessionId?: string;
+    sessionKey?: string;
+  },
+) {
+  const sessionId = params.sessionId ?? "runtime-parity";
+  return seedTranscript({
+    ...params,
+    sessionId,
+    sessionKey: params.sessionKey ?? `agent:qa:${sessionId}`,
+  });
+}
+
+function captureCell(
+  runtime: RuntimeId,
+  tempRoot: string,
+  params: Partial<Omit<CaptureParams, "runtime" | "gateway" | "wallClockMs">> = {},
+) {
+  return captureRuntimeParityCell({
+    runtime,
+    gateway: { tempRoot },
+    scenarioResult: { status: "pass" },
+    wallClockMs: 10,
+    ...params,
+  });
+}
+function assistant(...content: unknown[]) {
+  return { role: "assistant", content };
+}
+function user(content: unknown) {
+  return { role: "user", content };
+}
+function toolResult(toolName: string, text: string, toolCallId?: string) {
+  return {
+    role: "toolResult",
+    toolName,
+    content: [{ type: "text", text }],
+    ...(toolCallId === undefined ? {} : { toolCallId }),
+  };
+}
+function makeToolCall(id: string, name: string, args: Record<string, unknown>) {
+  return { type: "toolCall", id, name, arguments: args };
+}
+function callEvent(toolCallId: string, name: string, args: Record<string, unknown>) {
+  return { type: "tool.call", data: { toolCallId, name, arguments: args } };
+}
+function resultEvent(toolCallId: string, name: string, result: Record<string, unknown>) {
+  return { type: "tool.result", data: { toolCallId, name, ...result } };
+}
+function searchEvents(
+  id: string,
+  query: string,
+  result: Record<string, unknown> = { status: "completed" },
+) {
+  return [
+    callEvent(id, "web_search", { query }),
+    resultEvent(id, "web_search", { ...result, result: { status: "completed", query } }),
+  ];
 }
 
 afterEach(async () => {
-  await Promise.all(
-    tempRoots.splice(0).map((tempRoot) => fs.rm(tempRoot, { recursive: true, force: true })),
-  );
   vi.unstubAllGlobals();
+  // Join worker cleanup before removing its databases. Agent lease release can reopen
+  // shared state, so drain agent resources first and shared state second.
+  await closeOpenClawAgentDatabasesAsync();
+  closeOpenClawAgentDatabasesForTest();
+  await closeOpenClawStateDatabaseAsync();
+  resetPluginStateStoreForTests();
+  await cleanup();
 });
 
-describe("runtime parity", () => {
-  it("classifies identical cells as none", async () => {
-    const result = await runRuntimeParityScenario({
-      scenarioId: "same",
-      runCell: async (runtime) => ({
-        scenarioStatus: "pass",
-        cell: makeCell(runtime),
-      }),
+async function captureMock(params: {
+  messages?: Array<Record<string, unknown>>;
+  requests: Array<Record<string, unknown>>;
+  scenarioResult?: CaptureParams["scenarioResult"];
+}) {
+  const tempRoot = await seedRuntimeParityTranscript({
+    messages: params.messages ?? [user(PARENT_PROMPT)],
+  });
+  const requests = params.requests.map((request) => ({
+    prompt: PARENT_PROMPT,
+    allInputText: PARENT_PROMPT,
+    ...request,
+  }));
+  const server = createServer((request, response) => {
+    if (request.url !== "/debug/requests") {
+      response.statusCode = 404;
+      response.end();
+      return;
+    }
+    response.setHeader("Content-Type", "application/json");
+    response.end(JSON.stringify(requests));
+  });
+  const port = await listenOnLoopback(server);
+  try {
+    return await captureCell("openclaw", tempRoot, {
+      mockBaseUrl: `http://127.0.0.1:${port}`,
+      scenarioResult: params.scenarioResult ?? { status: "pass" },
     });
+  } finally {
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => (error ? reject(error) : resolve()));
+    });
+  }
+}
 
-    expect(result.drift).toBe("none");
+function makeRuntimeParityCell(
+  runtime: RuntimeId,
+  toolCalls: RuntimeParityToolCall[] = [],
+): RuntimeParityCell {
+  return {
+    runtime,
+    transcriptBytes: '{"message":{"role":"assistant","content":"done"}}\n',
+    toolCalls,
+    finalText: "done",
+    usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+    wallClockMs: 10,
+    bootStateLines: [],
+  };
+}
+
+describe("runtime parity", () => {
+  it("cancels a failed mock-request response before falling back to transcript calls", async () => {
+    const tempRoot = await seedRuntimeParityTranscript({
+      messages: [user(PARENT_PROMPT)],
+    });
+    const cancel = vi.fn(() => {
+      throw new Error("cancel failed");
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(new ReadableStream<Uint8Array>({ cancel }), { status: 503 })),
+    );
+
+    const cell = await captureCell("openclaw", tempRoot, { mockBaseUrl: "http://127.0.0.1:43123" });
+
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(cell.toolCalls).toEqual([]);
   });
 
-  it("runs runtime cells serially so shared QA state cannot cross-contaminate", async () => {
-    const events: string[] = [];
-    const result = await runRuntimeParityScenario({
-      scenarioId: "serial",
-      runCell: async (runtime) => {
-        events.push(`start:${runtime}`);
-        await Promise.resolve();
-        events.push(`finish:${runtime}`);
-        return {
-          scenarioStatus: "pass",
-          cell: makeCell(runtime),
-        };
+  it.each(["toolResult", "tool_result"] as const)(
+    "counts successful %s reads containing failure prose in tool coverage",
+    async (format) => {
+      const results = [
+        ["read-happy", { path: "QA_KICKOFF_TASK.md" }, "Track what worked and what failed.", false],
+        ["read-typed-error", {}, "Unavailable", true],
+        ["read-untyped-error", {}, "ENOENT: missing file", undefined],
+        ...(format === "tool_result"
+          ? [["read-error-block", {}, "Unavailable", false] as const]
+          : []),
+      ] as const;
+      const tempRoot = await seedRuntimeParityTranscript({
+        messages: results.flatMap(([id, args, text, isError]) => [
+          assistant(makeToolCall(id, "read", args)),
+          format === "toolResult"
+            ? {
+                ...toolResult("read", text, id),
+                ...(isError === undefined ? {} : { isError }),
+              }
+            : user([
+                {
+                  type: id === "read-error-block" ? "tool_result_error" : "tool_result",
+                  tool_use_id: id,
+                  content: [{ type: "text", text }],
+                  ...(isError === undefined ? {} : { is_error: isError }),
+                },
+              ]),
+        ]),
+      });
+      const openclaw = await captureCell("openclaw", tempRoot);
+      const scenario = readQaScenarioFile("qa/scenarios/runtime/tools/fs-read.yaml");
+      const runtimeParity = await runPair(
+        { toolCalls: [{ tool: "bash", argsHash: "native-read", resultHash: "file-contents" }] },
+        openclaw,
+        scenario.id,
+      );
+      const report = buildQaToolCoverageReport({
+        scenarios: [scenario],
+        summary: { scenarios: [{ name: scenario.id, status: "pass", runtimeParity }] },
+      });
+
+      expect(report.pass).toBe(true);
+      expect(report.failures).toEqual([]);
+      expect(report.rows[0]).toMatchObject({
+        tool: "fs.read",
+        openclawToolCalls: results.length,
+        openclawSuccessfulToolCalls: 1,
+      });
+      expect(openclaw.toolCalls.map((call) => call.errorClass)).toEqual([
+        undefined,
+        ...results.slice(1).map(() => "tool-result-error"),
+      ]);
+    },
+  );
+
+  it("captures SQLite transcript text and merges trajectory-only calls without duplicates", async () => {
+    const tempRoot = await seedRuntimeParityTranscript({
+      messages: [
+        user([{ type: "text", text: "Read, run, search, and generate." }]),
+        assistant(makeToolCall("call-image-1", "image_generate", { prompt: "QA lighthouse" })),
+        toolResult("image_generate", "Image generation started", "call-image-1"),
+        assistant(
+          makeToolCall("read-1", "read", { path: "README.md" }),
+          makeToolCall("exec-1", "exec", { command: "pwd" }),
+        ),
+        toolResult("read", "README contents", "read-1"),
+        assistant({ type: "toolCall", name: "web_search", arguments: { query: "same marker" } }),
+        toolResult("web_search", "result A"),
+        assistant(
+          "  plain  ",
+          { type: "output_text", content: "nested" },
+          { type: "message", content: "message" },
+          { type: "unknown", text: " priority ", content: "ignored" },
+          { type: "toolResult", content: "ignored tool result" },
+          { type: "Output_Text", content: "ignored normalized type" },
+        ),
+      ],
+      trajectoryEvents: [
+        resultEvent("exec-1", "exec", {
+          success: true,
+          contentItems: [{ type: "text", text: "/workspace" }],
+        }),
+        ...searchEvents("search-b", "same marker"),
+      ],
+    });
+
+    const cell = await captureCell("codex", tempRoot);
+
+    expect(cell.finalText).toBe("plain nested message priority");
+    expect(cell.toolCalls.map((toolCall) => toolCall.tool)).toEqual([
+      "image_generate",
+      "read",
+      "exec",
+      "web_search",
+      "web_search",
+    ]);
+    expect(cell.toolCalls[0]?.errorClass).toBeUndefined();
+    expect(cell.toolCalls[1]?.errorClass).toBeUndefined();
+    expect(cell.toolCalls[2]?.errorClass).toBeUndefined();
+    expect(cell.toolCalls[2]?.argsHash).toBe(stableHash({ command: "pwd" }));
+    expect(cell.toolCalls[3]?.argsHash).toBe(cell.toolCalls[4]?.argsHash);
+  });
+
+  it("selects fixture-owned root evidence without newer heartbeat or unrelated sessions", async () => {
+    const now = Date.now();
+    const prefix = "agent:qa:runtime-tool:session_status";
+    const tempRoot = await seedRuntimeParityTranscript({
+      sessionId: "session-status-happy",
+      sessionKey: `${prefix}:happy`,
+      messages: [],
+      updatedAt: now - 1_000,
+      trajectoryEvents: [
+        callEvent("session-status-1", "session_status", {}),
+        resultEvent("session-status-1", "session_status", {
+          status: "completed",
+          result: { status: "completed" },
+        }),
+      ],
+    });
+    await seedRuntimeParityTranscript({
+      tempRoot,
+      sessionId: "heartbeat-session",
+      sessionKey: "agent:qa:main:heartbeat",
+      heartbeatIsolatedBaseSessionKey: "agent:qa:main",
+      messages: [],
+      updatedAt: now,
+      trajectoryEvents: searchEvents("heartbeat-1", "heartbeat background search", {
+        success: true,
+      }),
+    });
+    const unfiltered = await captureCell("codex", tempRoot);
+    expect(unfiltered.toolCalls).toEqual([
+      expect.objectContaining({ tool: "session_status", argsHash: stableHash({}) }),
+    ]);
+    expect(unfiltered.toolCalls[0]?.errorClass).toBeUndefined();
+    await seedRuntimeParityTranscript({
+      tempRoot,
+      sessionId: "session-status-happy",
+      sessionKey: "agent:qa:runtime-tool:session_status:happy",
+      messages: [user("tool search qa check target=session_status")],
+      updatedAt: now - 1_000,
+    });
+    await seedRuntimeParityTranscript({
+      tempRoot,
+      sessionId: "session-status-failure",
+      sessionKey: `${prefix}:failure`,
+      messages: [user("tool search qa failure target=session_status")],
+      updatedAt: now,
+    });
+    await seedRuntimeParityTranscript({
+      tempRoot,
+      sessionId: "unrelated-newer-root",
+      sessionKey: "agent:qa:unrelated-newer-root",
+      messages: [user("Unrelated setup.")],
+      updatedAt: now + 1_000,
+    });
+
+    const cell = await captureCell("codex", tempRoot, {
+      scenarioResult: {
+        status: "pass",
+        runtimeParitySessionKeys: [`${prefix}:happy`, `${prefix}:failure`],
       },
     });
 
+    expect(cell.transcriptBytes).toContain("failure target=session_status");
+    expect(cell.transcriptBytes).not.toContain("Unrelated setup.");
+    expect(cell.toolCalls).toEqual([expect.objectContaining({ tool: "session_status" })]);
+
+    const missingCell = await captureCell("codex", tempRoot, {
+      scenarioResult: {
+        status: "fail",
+        runtimeParitySessionKeys: ["agent:qa:runtime-tool:missing:happy"],
+      },
+    });
+    expect(missingCell.transcriptBytes).toBe("");
+    expect(missingCell.toolCalls).toEqual([]);
+  });
+
+  it.each([
+    ["openclaw", "fail", "timed out after 20000ms", "timeout"],
+    ["codex", "skip", "expected-unavailable tool: this fixture is report-only", undefined],
+  ] as const)("classifies %s/%s diagnostics", async (runtime, status, details, expected) => {
+    const cell = await captureCell(
+      runtime,
+      `/tmp/openclaw-qa-runtime-parity-missing-${process.pid}`,
+      { scenarioResult: { status, details } },
+    );
+    expect(cell.runtimeErrorClass).toBe(expected);
+  });
+
+  it.each([
+    { name: "object", toolOutput: '{"ok":true}', expected: { ok: true } },
+    { name: "array", toolOutput: '[{"ok":true}]', expected: '[{"ok":true}]' },
+    { name: "malformed JSON", toolOutput: "not-json", expected: "not-json" },
+  ])(
+    "records resolved mock calls as provider-plan evidence ($name)",
+    async ({ toolOutput, expected }) => {
+      const cell = await captureMock({
+        requests: [
+          { plannedToolName: "read_file", plannedToolArgs: { path: "README.md" } },
+          { toolOutput },
+        ],
+      });
+
+      expect(cell.toolCalls).toEqual([]);
+      expect(cell.providerPlanToolCalls).toEqual([
+        {
+          tool: "read_file",
+          argsHash: stableHash({ path: "README.md" }),
+          resultHash: stableHash(expected),
+        },
+      ]);
+    },
+  );
+
+  it("preserves explicit usage-not-applicable metadata on parity results", async () => {
+    const result = await runRuntimeParityScenario({
+      scenarioId: "local-fixture",
+      runtimeParityUsage: {
+        expectation: "not-applicable",
+        reason: " Local fixture only; no assistant turn runs. ",
+      },
+      runCell: async (runtime) => ({ status: "pass", cell: makeRuntimeParityCell(runtime, []) }),
+    });
+    expect(result.runtimeParityUsage).toEqual({
+      expectation: "not-applicable",
+      reason: "Local fixture only; no assistant turn runs.",
+    });
+  });
+
+  it("defaults malformed usage metadata to assistant-message-required", () => {
+    for (const reason of [undefined, "   "]) {
+      expect(resolveRuntimeParityUsagePolicy({ expectation: "not-applicable", reason })).toEqual({
+        expectation: "assistant-message-required",
+      });
+    }
+  });
+
+  it("treats matching controlled tool errors as equivalent results", async () => {
+    const tool = { tool: "web_search", argsHash: "same-args", errorClass: "tool-result-error" };
+    const result = await runPair(
+      { runtimeErrorClass: "tool-error", toolCalls: [{ ...tool, resultHash: "provider-error" }] },
+      { toolCalls: [{ ...tool, resultHash: "validation-error" }] },
+    );
+
     expect(result.drift).toBe("none");
-    expect(events).toEqual(["start:pi", "finish:pi", "start:codex", "finish:codex"]);
-  });
-
-  it("classifies final-text-only differences as text-only", async () => {
-    const result = await runRuntimeParityScenario({
-      scenarioId: "text-only",
-      runCell: async (runtime) => ({
-        scenarioStatus: "pass",
-        cell: makeCell(runtime, {
-          finalText: runtime === "pi" ? "hello from pi" : "hello from codex",
-        }),
-      }),
-    });
-
-    expect(result.drift).toBe("text-only");
-  });
-
-  it("classifies tool call shape drift", async () => {
-    const result = await runRuntimeParityScenario({
-      scenarioId: "tool-call-shape",
-      runCell: async (runtime) => ({
-        scenarioStatus: "pass",
-        cell: makeCell(runtime, {
-          toolCalls: [makeToolCall(runtime === "pi" ? {} : { argsHash: "args-b" })],
-        }),
-      }),
-    });
-
-    expect(result.drift).toBe("tool-call-shape");
     expect(isRuntimeParityResultPass(result)).toBe(true);
   });
 
-  it("classifies tool result shape drift", async () => {
-    const result = await runRuntimeParityScenario({
-      scenarioId: "tool-result-shape",
-      runCell: async (runtime) => ({
-        scenarioStatus: "pass",
-        cell: makeCell(runtime, {
-          toolCalls: [makeToolCall(runtime === "pi" ? {} : { resultHash: "result-b" })],
-        }),
-      }),
+  it.each([
+    ["pass", "QA-CAPABILITY-1234\nimage_generate=true\nMEDIA:/tmp/qa-image.png", undefined],
+    ["pass", "MEDIA:/tmp/unrelated-screenshot.png", "tool-result-missing"],
+    ["fail", "image_generate=true\nMEDIA:/tmp/failed-image.png", "tool-result-missing"],
+  ] as const)("requires linked image evidence for %s/%s", async (status, details, expected) => {
+    const cell = await captureMock({
+      requests: [{ plannedToolName: "image_generate", plannedToolArgs: { prompt: "same" } }],
+      messages: [
+        user("Generate the QA image."),
+        assistant(makeToolCall("image-call", "image_generate", { prompt: "same" })),
+      ],
+      scenarioResult: { status: "pass", steps: [{ status, details }] },
     });
-
-    expect(result.drift).toBe("tool-result-shape");
+    expect(cell.toolCalls[0]?.errorClass).toBe(expected);
   });
 
-  it("classifies transcript-structure drift", async () => {
-    const result = await runRuntimeParityScenario({
-      scenarioId: "structural",
-      runCell: async (runtime) => ({
-        scenarioStatus: "pass",
-        cell: makeCell(runtime, {
-          transcriptBytes:
-            runtime === "pi" ? '{"role":"assistant"}\n' : '{"role":"assistant"}\n{"role":"tool"}\n',
-        }),
-      }),
-    });
-
-    expect(result.drift).toBe("structural");
-  });
-
-  it("classifies runtime failures before other drift types", async () => {
-    const result = await runRuntimeParityScenario({
-      scenarioId: "failure-mode",
-      runCell: async (runtime) => ({
-        scenarioStatus: runtime === "pi" ? "fail" : "pass",
-        cell: makeCell(runtime, runtime === "pi" ? { runtimeErrorClass: "timeout" } : {}),
-      }),
-    });
-
-    expect(result.drift).toBe("failure-mode");
-    expect(isRuntimeParityResultPass(result)).toBe(false);
-  });
-
-  it("surfaces tool-call-shape when one runtime fails because the tool path drifted", async () => {
-    const result = await runRuntimeParityScenario({
-      scenarioId: "tool-call-failure",
-      runCell: async (runtime) => ({
-        scenarioStatus: runtime === "pi" ? "pass" : "fail",
-        cell: makeCell(runtime, {
-          toolCalls: runtime === "pi" ? [makeToolCall()] : [],
-          ...(runtime === "codex" ? { runtimeErrorClass: "tool-error" } : {}),
-        }),
-      }),
-    });
-
-    expect(result.drift).toBe("tool-call-shape");
-    expect(isRuntimeParityResultPass(result)).toBe(false);
-  });
-
-  it("surfaces tool-result-shape when a downstream timeout follows divergent tool output", async () => {
-    const result = await runRuntimeParityScenario({
-      scenarioId: "tool-result-timeout",
-      runCell: async (runtime) => ({
-        scenarioStatus: runtime === "pi" ? "pass" : "fail",
-        cell: makeCell(runtime, {
-          toolCalls: [makeToolCall(runtime === "pi" ? {} : { resultHash: "result-b" })],
-          ...(runtime === "codex" ? { runtimeErrorClass: "timeout" } : {}),
-        }),
-      }),
-    });
-
-    expect(result.drift).toBe("tool-result-shape");
-  });
-
-  it("prefers provider-side mock request snapshots for tool call rows", async () => {
-    const tempRoot = await createRuntimeParityGatewayTempRoot('{"message":{"role":"assistant"}}\n');
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => [
-          {
-            plannedToolName: "read",
-            plannedToolArgs: { path: "QA_KICKOFF_TASK.md" },
-            toolOutput: "",
-          },
-          {
-            toolOutput: JSON.stringify({
-              status: "ok",
-              text: "QA mission: Understand this OpenClaw repo from source + docs before acting.",
-            }),
-          },
-        ],
-      }),
-    );
-
-    const cell = await captureRuntimeParityCell({
-      runtime: "codex",
-      gateway: {
-        tempRoot,
-      },
-      scenarioResult: {
-        status: "pass",
-      },
-      wallClockMs: 42,
-      mockBaseUrl: "http://127.0.0.1:9999",
-    });
-
-    expect(cell.toolCalls).toEqual([
-      {
-        tool: "read",
-        argsHash: stableHashForTest({ path: "QA_KICKOFF_TASK.md" }),
-        resultHash: stableHashForTest({
-          status: "ok",
-          text: "QA mission: Understand this OpenClaw repo from source + docs before acting.",
-        }),
-      },
-    ]);
-  });
-
-  it("captures chained provider-side tool plans and error outputs in request order", async () => {
-    const tempRoot = await createRuntimeParityGatewayTempRoot('{"message":{"role":"assistant"}}\n');
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => [
-          {
-            plannedToolName: "read",
-            plannedToolArgs: { path: "audit-fixture/README.md" },
-            toolOutput: "",
-          },
-          {
-            toolOutput: JSON.stringify({
-              status: "ok",
-              text: "Release readiness task",
-            }),
-            plannedToolName: "write",
-            plannedToolArgs: { path: "release-audit.json", content: "{}" },
-          },
-          {
-            toolOutput: JSON.stringify({
-              status: "failed",
-              error: "permission denied",
-            }),
-          },
-        ],
-      }),
-    );
-
-    const cell = await captureRuntimeParityCell({
-      runtime: "pi",
-      gateway: {
-        tempRoot,
-      },
-      scenarioResult: {
-        status: "pass",
-      },
-      wallClockMs: 42,
-      mockBaseUrl: "http://127.0.0.1:9999",
-    });
-
-    expect(cell.toolCalls).toEqual([
-      {
-        tool: "read",
-        argsHash: stableHashForTest({ path: "audit-fixture/README.md" }),
-        resultHash: stableHashForTest({
-          status: "ok",
-          text: "Release readiness task",
-        }),
-      },
-      {
-        tool: "write",
-        argsHash: stableHashForTest({ content: "{}", path: "release-audit.json" }),
-        resultHash: stableHashForTest({
-          status: "failed",
-          error: "permission denied",
-        }),
-        errorClass: "tool-result-error",
-      },
-    ]);
-  });
-
-  it("ignores newer spawned-session transcripts when selecting the final scenario reply", async () => {
-    const tempRoot = await createRuntimeParityGatewayTempRoot([
-      {
-        sessionId: "parent",
-        updatedAt: 10,
-        transcriptBytes: JSON.stringify({
-          message: {
-            role: "assistant",
-            content: "parent scenario final",
-          },
-        }),
-      },
-      {
-        sessionId: "child",
-        updatedAt: 20,
-        spawnedBy: "agent:main:qa",
-        spawnDepth: 1,
-        subagentRole: "leaf",
-        transcriptBytes: JSON.stringify({
-          message: {
-            role: "assistant",
-            content: "child worker final",
-          },
-        }),
-      },
-    ]);
-
-    const cell = await captureRuntimeParityCell({
-      runtime: "codex",
-      gateway: {
-        tempRoot,
-      },
-      scenarioResult: {
-        status: "pass",
-      },
-      wallClockMs: 42,
-    });
-
-    expect(cell.finalText).toBe("parent scenario final");
-    expect(cell.transcriptBytes).not.toContain("child worker final");
-  });
-
-  it("ignores newer heartbeat-only operational transcripts when selecting the scenario reply", async () => {
-    const tempRoot = await createRuntimeParityGatewayTempRoot([
-      {
-        sessionId: "scenario",
-        updatedAt: 10,
-        transcriptBytes: JSON.stringify({
-          message: {
-            role: "assistant",
-            content: "scenario final",
-            usage: {
-              input: 10,
-              output: 5,
-              totalTokens: 15,
-            },
-          },
-        }),
-      },
-      {
-        sessionId: "heartbeat",
-        updatedAt: 20,
-        transcriptBytes: [
-          JSON.stringify({
-            message: {
-              role: "user",
-              content:
-                "Read HEARTBEAT.md if it exists. If nothing needs attention, reply HEARTBEAT_OK.",
-            },
-          }),
-          JSON.stringify({
-            message: {
-              role: "assistant",
-              content: "HEARTBEAT_OK",
-              usage: {
-                input: 100,
-                output: 50,
-                totalTokens: 150,
-              },
-            },
-          }),
-        ].join("\n"),
-      },
-    ]);
-
-    const cell = await captureRuntimeParityCell({
-      runtime: "pi",
-      gateway: {
-        tempRoot,
-      },
-      scenarioResult: {
-        status: "pass",
-      },
-      wallClockMs: 42,
-    });
-
-    expect(cell.finalText).toBe("scenario final");
-    expect(cell.usage.totalTokens).toBe(15);
-    expect(cell.transcriptBytes).not.toContain("HEARTBEAT_OK");
-  });
-
-  it("ignores production heartbeat poll transcripts when selecting the scenario reply", async () => {
-    const tempRoot = await createRuntimeParityGatewayTempRoot([
-      {
-        sessionId: "scenario",
-        updatedAt: 10,
-        transcriptBytes: JSON.stringify({
-          message: {
-            role: "assistant",
-            content: "scenario final",
-          },
-        }),
-      },
-      {
-        sessionId: "heartbeat",
-        updatedAt: 20,
-        transcriptBytes: [
-          JSON.stringify({
-            message: {
-              role: "user",
-              content: "[OpenClaw heartbeat poll]",
-            },
-          }),
-          JSON.stringify({
-            message: {
-              role: "assistant",
-              content: "HEARTBEAT_OK",
-            },
-          }),
-        ].join("\n"),
-      },
-    ]);
-
-    const cell = await captureRuntimeParityCell({
-      runtime: "pi",
-      gateway: {
-        tempRoot,
-      },
-      scenarioResult: {
-        status: "pass",
-      },
-      wallClockMs: 42,
-    });
-
-    expect(cell.finalText).toBe("scenario final");
-    expect(cell.transcriptBytes).not.toContain("[OpenClaw heartbeat poll]");
-  });
-
-  it("ignores heartbeat tool-response transcripts when selecting the scenario reply", async () => {
-    const tempRoot = await createRuntimeParityGatewayTempRoot([
-      {
-        sessionId: "scenario",
-        updatedAt: 10,
-        transcriptBytes: JSON.stringify({
-          message: {
-            role: "assistant",
-            content: "scenario final",
-          },
-        }),
-      },
-      {
-        sessionId: "heartbeat-tool",
-        updatedAt: 20,
-        transcriptBytes: [
-          JSON.stringify({
-            message: {
-              role: "user",
-              content: "[OpenClaw heartbeat poll]",
-            },
-          }),
-          JSON.stringify({
-            message: {
-              role: "assistant",
-              content: [
-                {
-                  type: "tool_call",
-                  id: "call-heartbeat",
-                  name: "heartbeat_respond",
-                  arguments: {
-                    notify: false,
-                    outcome: "no_change",
-                    summary: "nothing due",
-                  },
-                },
-              ],
-            },
-          }),
-          JSON.stringify({
-            message: {
-              role: "tool",
-              toolCallId: "call-heartbeat",
-              content: JSON.stringify({ status: "ok" }),
-            },
-          }),
-        ].join("\n"),
-      },
-    ]);
-
-    const cell = await captureRuntimeParityCell({
-      runtime: "codex",
-      gateway: {
-        tempRoot,
-      },
-      scenarioResult: {
-        status: "pass",
-      },
-      wallClockMs: 42,
-    });
-
-    expect(cell.finalText).toBe("scenario final");
-    expect(cell.transcriptBytes).not.toContain("heartbeat_respond");
-  });
-
-  it("ignores due-task heartbeats that run ordinary tools before responding", async () => {
-    const tempRoot = await createRuntimeParityGatewayTempRoot([
-      {
-        sessionId: "scenario",
-        updatedAt: 10,
-        transcriptBytes: JSON.stringify({
-          message: {
-            role: "assistant",
-            content: "scenario final",
-          },
-        }),
-      },
-      {
-        sessionId: "heartbeat-tool-check",
-        updatedAt: 20,
-        transcriptBytes: [
-          JSON.stringify({
-            message: {
-              role: "user",
-              content: [
-                {
-                  type: "text",
-                  text: [
-                    "Run the following periodic tasks (only those due based on their intervals):",
-                    "",
-                    "- status: Check deployment status",
-                    "",
-                    "After completing all due tasks, use heartbeat_respond to report the outcome.",
-                  ].join("\n"),
-                },
-              ],
-            },
-          }),
-          JSON.stringify({
-            message: {
-              role: "assistant",
-              content: [
-                {
-                  type: "toolCall",
-                  id: "call-read",
-                  name: "read",
-                  arguments: { file: "HEARTBEAT.md" },
-                },
-              ],
-            },
-          }),
-          JSON.stringify({
-            message: {
-              role: "user",
-              content: [
-                {
-                  type: "tool_result",
-                  tool_call_id: "call-read",
-                  content: "deployment ok",
-                },
-              ],
-            },
-          }),
-          JSON.stringify({
-            message: {
-              role: "assistant",
-              content: [
-                {
-                  type: "toolCall",
-                  id: "call-heartbeat",
-                  name: "heartbeat_respond",
-                  arguments: {
-                    notify: false,
-                    outcome: "no_change",
-                    summary: "deployment ok",
-                  },
-                },
-              ],
-            },
-          }),
-        ].join("\n"),
-      },
-    ]);
-
-    const cell = await captureRuntimeParityCell({
-      runtime: "codex",
-      gateway: {
-        tempRoot,
-      },
-      scenarioResult: {
-        status: "pass",
-      },
-      wallClockMs: 42,
-    });
-
-    expect(cell.finalText).toBe("scenario final");
-    expect(cell.transcriptBytes).not.toContain("deployment ok");
-  });
-
-  it("marks captured cells failed when gateway logs contain QA sentinel signatures", async () => {
-    const tempRoot = await createRuntimeParityGatewayTempRoot(
-      JSON.stringify({
-        message: {
-          role: "assistant",
-          content: "scenario final",
+  it("scopes process-global mock requests to the parent session prompt", async () => {
+    const child = "Fanout worker alpha: inspect the QA workspace and finish with exactly ALPHA-OK.";
+    const followup = "Continue the bounded QA task with the retained child result.";
+    const cell = await captureMock({
+      messages: [PARENT_PROMPT, followup].map(user),
+      requests: [
+        {
+          prompt: child,
+          allInputText: `${PARENT_PROMPT} ${child}`,
+          plannedToolName: "read",
         },
-      }),
-    );
-
-    const cell = await captureRuntimeParityCell({
-      runtime: "codex",
-      gateway: {
-        tempRoot,
-        logs: () => "codex_app_server progress stalled for run abc123",
-      },
-      scenarioResult: {
-        status: "pass",
-      },
-      wallClockMs: 42,
+        { plannedToolName: "sessions_spawn" },
+        {
+          prompt: followup,
+          allInputText: `${PARENT_PROMPT} ${followup}`,
+          plannedToolName: "sessions_spawn",
+        },
+        {
+          prompt: undefined,
+          allInputText: "Inspect the QA workspace and return one concise protocol note.",
+          plannedToolName: "read",
+        },
+        {
+          allInputText: `${PARENT_PROMPT} Tool result: child accepted.`,
+          toolOutput: "child accepted",
+        },
+      ],
     });
 
-    expect(cell.runtimeErrorClass).toBe("sentinel:stalled-agent-run");
-    expect(cell.sentinelFindings?.map((finding) => finding.kind)).toEqual(["stalled-agent-run"]);
+    expect(cell.toolCalls).toEqual([]);
+    expect(cell.providerPlanToolCalls?.map(({ tool, errorClass }) => [tool, errorClass])).toEqual([
+      ["sessions_spawn", undefined],
+      ["sessions_spawn", "tool-result-missing"],
+    ]);
   });
 
-  it("marks direct-reply self-message transcripts as captured cell failures", async () => {
-    const tempRoot = await createRuntimeParityGatewayTempRoot(
-      [
-        JSON.stringify({
-          message: {
-            role: "assistant",
-            content: [
-              {
-                type: "tool_use",
-                name: "message",
-                input: { action: "send", conversationId: "qa-operator", text: "hello" },
-              },
-            ],
-          },
-        }),
-        JSON.stringify({
-          message: {
-            role: "assistant",
-            content: "Sent.",
-          },
-        }),
-      ].join("\n"),
-    );
-
-    const cell = await captureRuntimeParityCell({
-      runtime: "pi",
-      gateway: {
-        tempRoot,
-      },
-      scenarioResult: {
-        status: "pass",
-      },
-      wallClockMs: 42,
+  it("copies model-switch evidence into the runtime parity cell", async () => {
+    const modelSwitchEvidence = {
+      primary: { runId: "run-1", responseModel: "primary-model" },
+      alternate: { runId: "run-2", responseModel: "alternate-model" },
+    };
+    const cell = await captureMock({
+      requests: [],
+      scenarioResult: { status: "pass", modelSwitchEvidence },
     });
+    expect(cell.modelSwitchEvidence).toEqual(modelSwitchEvidence);
+    expect(cell.providerPlanToolCalls).toEqual([]);
+  });
+});
 
-    expect(cell.finalText).toBe("Sent.");
-    expect(cell.runtimeErrorClass).toBe("sentinel:direct-reply-self-message");
-    expect(cell.sentinelFindings?.map((finding) => finding.kind)).toEqual([
-      "direct-reply-self-message",
-    ]);
+describe("runtime parity outcomes", () => {
+  const skipped = { status: "skip", details: "implementation unavailable" } as const;
+  const knownGap = { status: "skip", details: "known-harness-gap exec: tracked" } as const;
+  it.each([
+    [{ runtimeErrorClass: "scenario-failure" }, {}, "at least one runtime failed", false],
+    [skipped, skipped, "both canonical runtime-pair cells skipped", false],
+    [knownGap, {}, "known harness gap in codex runtime; paired runtime passed", true],
+    [skipped, {}, "runtime-pair cell status differs (pass vs skip)", false],
+    [knownGap, { status: "skip" }, "both canonical runtime-pair cells skipped", false],
+    [
+      { ...knownGap, runtimeErrorClass: "auth" },
+      {},
+      "at least one runtime hit a hard runtime failure",
+      false,
+    ],
+  ] as const)("classifies cells %j / %j", async (codex, openclaw, driftDetails, pass) => {
+    const result = await runPair(codex, openclaw);
+    expect(result).toMatchObject({
+      cells: { codex, openclaw: { status: "pass", ...openclaw } },
+      drift: pass ? "structural" : "failure-mode",
+      driftDetails,
+    });
+    expect(isRuntimeParityResultPass(result)).toBe(pass);
+  });
+
+  it("rejects a missing canonical runtime-pair cell", async () => {
+    const result = await runPair();
+    expect(
+      isRuntimeParityResultPass({
+        ...result,
+        cells: { openclaw: result.cells.openclaw } as typeof result.cells,
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("runtime parity execution order", () => {
+  it.each([
+    [undefined, false],
+    [["codex", "openclaw"], true],
+  ] satisfies Array<[[RuntimeId, RuntimeId] | undefined, boolean]>)(
+    "runs pair %j (Codex failure: %s) with canonical result cells",
+    async (runtimePair, failCodex) => {
+      const runCell = vi.fn(async (runtime: RuntimeId) => ({
+        status: failCodex && runtime === "codex" ? ("fail" as const) : ("pass" as const),
+        ...(failCodex && runtime === "codex" ? { details: "Codex scenario failed" } : {}),
+        cell: makeRuntimeParityCell(runtime, [
+          { tool: "web_search", argsHash: "same", resultHash: failCodex ? runtime : "same" },
+        ]),
+      }));
+      const result = await runRuntimeParityScenario({
+        scenarioId: "runtime-execution-order",
+        ...(runtimePair ? { runtimePair } : {}),
+        runCell,
+      });
+      expect(runCell.mock.calls.map(([runtime]) => runtime)).toEqual(
+        runtimePair ?? ["openclaw", "codex"],
+      );
+      expect(result.runtimeParityUsage).toEqual({ expectation: "assistant-message-required" });
+      expect(result).toMatchObject({
+        cells: {
+          openclaw: { runtime: "openclaw", status: "pass" },
+          codex: { runtime: "codex", status: failCodex ? "fail" : "pass" },
+        },
+        drift: failCodex ? "failure-mode" : "none",
+      });
+      if (failCodex) {
+        expect(result.cells.codex.details).toBe("Codex scenario failed");
+        expect(result.driftDetails).toBe("runtime-pair cell status differs (pass vs fail)");
+        expect(isRuntimeParityResultPass(result)).toBe(false);
+      }
+    },
+  );
+
+  it("rejects duplicate runtimes before executing a parity cell", async () => {
+    const runCell = vi.fn(async (runtime: RuntimeId) => ({
+      status: "pass" as const,
+      cell: makeRuntimeParityCell(runtime),
+    }));
+    await expect(
+      runRuntimeParityScenario({
+        scenarioId: "duplicate-runtime-pair",
+        runtimePair: ["openclaw", "openclaw"],
+        runCell,
+      }),
+    ).rejects.toThrow(/different|distinct|duplicate/i);
+    expect(runCell).not.toHaveBeenCalled();
   });
 });

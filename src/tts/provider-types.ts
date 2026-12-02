@@ -1,46 +1,26 @@
 import type { TalkProviderConfig } from "../config/types.gateway.js";
 import type { OpenClawConfig } from "../config/types.js";
-import type { ResolvedTtsPersona } from "../config/types.tts.js";
+import type { ResolvedTtsPersona, TtsModelOverrideConfig } from "../config/types.tts.js";
+import type {
+  SpeechProviderConfig,
+  SpeechProviderId,
+  SpeechProviderOverrides,
+  SpeechSynthesisTarget,
+} from "./tts-runtime-types.js";
 
-export type SpeechProviderId = string;
-
-export type SpeechSynthesisTarget = "audio-file" | "voice-note" | "telephony";
-
-export type SpeechProviderConfig = Record<string, unknown>;
-
-export type SpeechProviderOverrides = Record<string, unknown>;
-
+/** Policy controlling which [[tts:*]] directive fields can affect synthesis. */
 export type SpeechModelOverridePolicy = {
-  enabled: boolean;
-  allowText: boolean;
-  allowProvider: boolean;
-  allowVoice: boolean;
-  allowModelId: boolean;
-  allowVoiceSettings: boolean;
-  allowNormalization: boolean;
-  allowSeed: boolean;
+  [Key in keyof TtsModelOverrideConfig]-?: Exclude<TtsModelOverrideConfig[Key], undefined>;
 };
 
-export type TtsDirectiveOverrides = {
-  ttsText?: string;
-  provider?: SpeechProviderId;
-  providerOverrides?: Record<string, SpeechProviderOverrides>;
-};
-
-export type TtsDirectiveParseResult = {
-  cleanedText: string;
-  ttsText?: string;
-  hasDirective: boolean;
-  overrides: TtsDirectiveOverrides;
-  warnings: string[];
-};
-
+/** Context for checking whether a provider has enough config to synthesize. */
 export type SpeechProviderConfiguredContext = {
   cfg?: OpenClawConfig;
   providerConfig: SpeechProviderConfig;
   timeoutMs: number;
 };
 
+/** Request for buffered speech synthesis. */
 export type SpeechSynthesisRequest = {
   text: string;
   cfg: OpenClawConfig;
@@ -50,77 +30,35 @@ export type SpeechSynthesisRequest = {
   timeoutMs: number;
 };
 
-export type SpeechSynthesisResult = {
-  audioBuffer: Buffer;
-  outputFormat: string;
-  fileExtension: string;
-  voiceCompatible: boolean;
-};
-
 export type SpeechSynthesisStreamRequest = SpeechSynthesisRequest;
 
-export type SpeechSynthesisStreamResult = {
-  audioStream: ReadableStream<Uint8Array>;
-  outputFormat: string;
-  fileExtension: string;
-  voiceCompatible: boolean;
-  release?: () => Promise<void>;
-};
+/** Telephony synthesis request for provider output that needs a fixed sample rate. */
+export type SpeechTelephonySynthesisRequest = Omit<SpeechSynthesisRequest, "target">;
 
-export type SpeechTelephonySynthesisRequest = {
-  text: string;
-  cfg: OpenClawConfig;
-  providerConfig: SpeechProviderConfig;
-  providerOverrides?: SpeechProviderOverrides;
-  timeoutMs: number;
-};
-
-export type SpeechTelephonySynthesisResult = {
-  audioBuffer: Buffer;
-  outputFormat: string;
-  sampleRate: number;
-};
-
-export type SpeechProviderPrepareSynthesisContext = {
-  text: string;
-  cfg: OpenClawConfig;
-  providerConfig: SpeechProviderConfig;
-  providerOverrides?: SpeechProviderOverrides;
+/** Provider hook input for applying persona/config before synthesis. */
+export type SpeechProviderPrepareSynthesisContext = SpeechSynthesisRequest & {
   persona?: ResolvedTtsPersona;
   personaProviderConfig?: SpeechProviderConfig;
-  target: SpeechSynthesisTarget;
-  timeoutMs: number;
 };
 
-export type SpeechProviderPreparedSynthesis = {
-  text?: string;
-  providerConfig?: SpeechProviderConfig;
-  providerOverrides?: SpeechProviderOverrides;
-};
-
-export type SpeechVoiceOption = {
-  id: string;
-  name?: string;
-  category?: string;
-  description?: string;
-  locale?: string;
-  gender?: string;
-  personalities?: string[];
-};
-
+/** Provider voice-listing request with optional direct auth/URL overrides. */
 export type SpeechListVoicesRequest = {
   cfg?: OpenClawConfig;
   providerConfig?: SpeechProviderConfig;
   apiKey?: string;
   baseUrl?: string;
+  /** Core-resolved request timeout after config and provider defaults. */
+  timeoutMs?: number;
 };
 
+/** Provider hook input for resolving normalized config from raw OpenClaw config. */
 export type SpeechProviderResolveConfigContext = {
   cfg: OpenClawConfig;
   rawConfig: Record<string, unknown>;
   timeoutMs: number;
 };
 
+/** One parsed directive key/value plus current provider override state. */
 export type SpeechDirectiveTokenParseContext = {
   key: string;
   value: string;
@@ -130,12 +68,7 @@ export type SpeechDirectiveTokenParseContext = {
   currentOverrides?: SpeechProviderOverrides;
 };
 
-export type SpeechDirectiveTokenParseResult = {
-  handled: boolean;
-  overrides?: SpeechProviderOverrides;
-  warnings?: string[];
-};
-
+/** Provider hook input for resolving talk-command speech config. */
 export type SpeechProviderResolveTalkConfigContext = {
   cfg: OpenClawConfig;
   baseTtsConfig: Record<string, unknown>;
@@ -143,6 +76,7 @@ export type SpeechProviderResolveTalkConfigContext = {
   timeoutMs: number;
 };
 
+/** Provider hook input for per-call talk-command overrides. */
 export type SpeechProviderResolveTalkOverridesContext = {
   talkProviderConfig: TalkProviderConfig;
   params: Record<string, unknown>;

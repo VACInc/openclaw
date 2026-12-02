@@ -1,3 +1,10 @@
+import { asNullableRecord as getRecord } from "@openclaw/normalization-core/record-coerce";
+import { isSafeExecutableValue } from "../infra/exec-safety.js";
+import { readObjectPath } from "../shared/dot-path.js";
+import type { LegacyConfigIssue } from "./types.js";
+
+export { ensureRecord } from "@openclaw/normalization-core/record-coerce";
+export { getRecord };
 export type LegacyConfigRule = {
   path: string[];
   message: string;
@@ -5,52 +12,76 @@ export type LegacyConfigRule = {
   // If true, only report when the legacy value is present in the original parsed
   // source (not only after include/env resolution).
   requireSourceLiteral?: boolean;
+  /** Valid config Doctor reports for operator review; it never blocks automatic repair. */
+  reviewOnly?: true;
 };
 
-type LegacyConfigMigration = {
+/** Evaluate exactly the rules selected by the migration owner. */
+export function findLegacyConfigRuleIssues(
+  raw: unknown,
+  rules: readonly LegacyConfigRule[],
+  sourceRaw?: unknown,
+): LegacyConfigIssue[] {
+  if (!raw || typeof raw !== "object") {
+    return [];
+  }
+  // SAFETY: the guard accepts any non-null object, including legacy array inputs.
+  const root = raw as Record<string, unknown>;
+  const sourceRoot =
+    // SAFETY: the same object check preserves source-literal reads without excluding arrays.
+    sourceRaw && typeof sourceRaw === "object" ? (sourceRaw as Record<string, unknown>) : root;
+  const issues: LegacyConfigIssue[] = [];
+  for (const rule of rules) {
+    const cursor = readObjectPath(root, rule.path);
+    if (cursor !== undefined && (!rule.match || rule.match(cursor, root))) {
+      if (rule.requireSourceLiteral) {
+        const sourceCursor = readObjectPath(sourceRoot, rule.path);
+        if (sourceCursor === undefined) {
+          continue;
+        }
+        if (rule.match && !rule.match(sourceCursor, sourceRoot)) {
+          continue;
+        }
+      }
+      issues.push({
+        path: rule.path.join("."),
+        message: rule.message,
+        ...(rule.reviewOnly ? { reviewOnly: true } : {}),
+      });
+    }
+  }
+  return issues;
+}
+
+export const createLegacyConfigRule = (
+  path: string[],
+  message: string,
+  match?: LegacyConfigRule["match"],
+): LegacyConfigRule => ({
+  path,
+  message: `${message} Run "openclaw doctor --fix".`,
+  ...(match ? { match } : {}),
+});
+
+export type LegacyConfigMigrationContext = {
+  /** Parsed configuration exactly as authored in the root config file. */
+  authoredRaw: unknown;
+  /** Configuration after include and environment resolution. */
+  resolvedRaw: unknown;
+  env?: NodeJS.ProcessEnv;
+  homedir?: () => string;
+  /** Startup leaves implicit primaries unset when the authored version is newer. */
+  preserveImplicitPrimary?: boolean;
+};
+
+export type LegacyConfigMigrationSpec = {
   id: string;
-  describe: string;
-  apply: (raw: Record<string, unknown>, changes: string[]) => void;
-};
-
-export type LegacyConfigMigrationSpec = LegacyConfigMigration & {
   legacyRules?: LegacyConfigRule[];
-};
-
-import { isSafeExecutableValue } from "../infra/exec-safety.js";
-import { isRecord } from "../utils.js";
-import { isBlockedObjectKey } from "./prototype-keys.js";
-
-export const getRecord = (value: unknown): Record<string, unknown> | null =>
-  isRecord(value) ? value : null;
-
-export const ensureRecord = (
-  root: Record<string, unknown>,
-  key: string,
-): Record<string, unknown> => {
-  const existing = root[key];
-  if (isRecord(existing)) {
-    return existing;
-  }
-  const next: Record<string, unknown> = {};
-  root[key] = next;
-  return next;
-};
-
-export const mergeMissing = (target: Record<string, unknown>, source: Record<string, unknown>) => {
-  for (const [key, value] of Object.entries(source)) {
-    if (value === undefined || isBlockedObjectKey(key)) {
-      continue;
-    }
-    const existing = target[key];
-    if (existing === undefined) {
-      target[key] = value;
-      continue;
-    }
-    if (isRecord(existing) && isRecord(value)) {
-      mergeMissing(existing, value);
-    }
-  }
+  apply: (
+    raw: Record<string, unknown>,
+    changes: string[],
+    context?: LegacyConfigMigrationContext,
+  ) => void;
 };
 
 export const mapLegacyAudioTranscription = (value: unknown): Record<string, unknown> | null => {
@@ -66,14 +97,11 @@ export const mapLegacyAudioTranscription = (value: unknown): Record<string, unkn
     return null;
   }
   const rawExecutable = command[0].trim();
-  if (!rawExecutable) {
-    return null;
-  }
   if (!isSafeExecutableValue(rawExecutable)) {
     return null;
   }
 
-  const args = command.slice(1).map((part) => part.replace(/\{input\}/g, "{{MediaPath}}"));
+  const args = command.slice(1).map((part) => part.replace(/\{input\}/g, "{{AttachmentPath}}"));
   const timeoutSeconds =
     typeof transcriber?.timeoutSeconds === "number" ? transcriber?.timeoutSeconds : undefined;
 
@@ -86,7 +114,3 @@ export const mapLegacyAudioTranscription = (value: unknown): Record<string, unkn
   }
   return result;
 };
-
-export const defineLegacyConfigMigration = (
-  migration: LegacyConfigMigrationSpec,
-): LegacyConfigMigrationSpec => migration;

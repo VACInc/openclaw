@@ -1,63 +1,115 @@
+import { createHash } from "node:crypto";
+import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
-import { logVerbose, shouldLogVerbose } from "../globals.js";
+import { assertNoWindowsNetworkPath, safeFileURLToPath } from "@openclaw/fs-safe/advanced";
+import { maxBytesForKind, type MediaKind } from "@openclaw/media-core/constants";
+import { basenameFromAnyPath, extnameFromAnyPath } from "@openclaw/media-core/file-name";
+import {
+  detectMime,
+  extensionForMime,
+  kindFromMime,
+  mimeTypeFromFilePath,
+  normalizeMimeType,
+} from "@openclaw/media-core/mime";
+import { hasHttpUrlPrefix } from "@openclaw/net-policy/url-protocol";
+import { floorPositiveFiniteNumber } from "@openclaw/normalization-core/number-coercion";
+import { uniqueValues } from "@openclaw/normalization-core/string-normalization";
+import { resolveCanvasHttpPathToLocalPath } from "../canvas/documents.js";
+import { logVerbose } from "../globals.js";
 import { formatErrorMessage } from "../infra/errors.js";
-import { FsSafeError, readLocalFileSafely } from "../infra/fs-safe.js";
-import { assertNoWindowsNetworkPath, safeFileURLToPath } from "../infra/local-file-access.js";
+import { FsSafeError } from "../infra/fs-safe.js";
 import type { PinnedDispatcherPolicy, SsrFPolicy } from "../infra/net/ssrf.js";
-import { getActivePluginRegistry } from "../plugins/runtime.js";
+import { isPathInside } from "../infra/path-guards.js";
+import { resolvePreferredOpenClawTmpDir } from "../infra/tmp-openclaw-dir.js";
+import { captureOpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.js";
+import type { OpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.types.js";
 import { resolveUserPath } from "../utils.js";
-import { maxBytesForKind, type MediaKind } from "./constants.js";
+import { readOutboundMediaFile } from "./bounded-read-file.js";
 import { readRemoteMediaBuffer } from "./fetch.js";
-import { basenameFromAnyPath, extnameFromAnyPath } from "./file-name.js";
+import {
+  pruneGeneratedHtmlProvenance,
+  readGeneratedHtmlProvenance,
+  writeGeneratedHtmlProvenance,
+} from "./generated-html-provenance.js";
+import {
+  assertHostReadMediaAllowed,
+  HOST_READ_DECLARED_TEXT_ERROR,
+  type HostReadHtmlTrust,
+} from "./host-read-media-policy.js";
+import { readImageMetadataFromHeader } from "./image-header-metadata.js";
+import { ImageOptimizationLimitError } from "./image-optimization-error.js";
+import { MAX_IMAGE_INPUT_PIXELS } from "./image-processor-config.js";
+import { createImageProcessorWithPixelLimits } from "./image-processor.js";
+import type { OutboundMediaReadFile } from "./load-options.js";
 import {
   assertLocalMediaAllowed,
-  getDefaultLocalRoots,
+  getDefaultLocalRootsCore,
+  HostReadMediaTypeError,
   LocalMediaAccessError,
+  localMediaNotFoundError,
+  readLocalMediaFile,
   type LocalMediaAccessErrorCode,
 } from "./local-media-access.js";
 import { MediaReferenceError, resolveInboundMediaReference } from "./media-reference.js";
 import {
-  convertHeicToJpeg,
-  hasAlphaChannel,
-  isImageProcessorUnavailableError,
-  optimizeImageToPng,
-  resizeToJpeg,
+  createImageProcessor,
+  isAnimatedWebpBuffer,
+  readImageProbeFromHeader,
+  type ImageMetadata,
 } from "./media-services.js";
-import {
-  detectMime,
-  extensionForMime,
-  getFileExtension,
-  kindFromMime,
-  mimeTypeFromFilePath,
-  normalizeMimeType,
-} from "./mime.js";
+import { extractOriginalFilename, getMediaDir } from "./store.js";
+import { formatMediaSize, SaveMediaSourceError } from "./store.shared.js";
 
-export { getDefaultLocalRoots, LocalMediaAccessError };
+export { getDefaultLocalRootsCore, LocalMediaAccessError };
 export type { LocalMediaAccessErrorCode };
 
+/** Loaded media bytes plus resolved MIME kind and filename metadata for outbound/plugin callers. */
 export type WebMediaResult = {
   buffer: Buffer;
   contentType?: string;
   kind: MediaKind | undefined;
   fileName?: string;
+  /** Source bytes came from a generated-HTML trust boundary. */
+  trustedGeneratedHtmlSource?: boolean;
 };
 
 type WebMediaOptions = {
   maxBytes?: number;
   optimizeImages?: boolean;
+  imageCompression?: ImageCompressionPolicy;
   ssrfPolicy?: SsrFPolicy;
   proxyUrl?: string;
   fetchImpl?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   requestInit?: RequestInit;
+  readIdleTimeoutMs?: number;
   trustExplicitProxyDns?: boolean;
   workspaceDir?: string;
   /** Allowed root directories for local path reads. "any" is deprecated; prefer sandboxValidated + readFile. */
   localRoots?: readonly string[] | "any";
+  /** Channel inbound attachment root patterns checked with inbound path policy semantics. */
+  inboundRoots?: readonly string[];
   /** Caller already validated the local path (sandbox/other guards); requires readFile override. */
   sandboxValidated?: boolean;
-  readFile?: (filePath: string) => Promise<Buffer>;
+  readFile?: OutboundMediaReadFile;
   /** Host-local fs-policy read piggyback; rejects plaintext-like document sends. */
   hostReadCapability?: boolean;
+  /** Host-authored send intent; ordinary file access checks still apply. */
+  htmlPublication?: "explicit";
+};
+
+export type ImageQualityPreference = "auto" | "efficient" | "balanced" | "high";
+
+export type ImageCompressionModelPolicy = {
+  maxBytes?: number;
+  maxPixels?: number;
+  maxSidePx?: number;
+  preferredSidePx?: number;
+};
+
+export type ImageCompressionPolicy = {
+  quality?: ImageQualityPreference;
+  models?: ImageCompressionModelPolicy[];
+  imageCount?: number;
 };
 
 async function resolveMediaStoreUriToPath(mediaUrl: string): Promise<string | null> {
@@ -72,25 +124,6 @@ async function resolveMediaStoreUriToPath(mediaUrl: string): Promise<string | nu
     }
     throw err;
   }
-}
-
-async function resolveHostedPluginMediaUrl(mediaUrl: string): Promise<string | null> {
-  const registry = getActivePluginRegistry();
-  for (const entry of registry?.hostedMediaResolvers ?? []) {
-    try {
-      const resolved = await entry.resolver(mediaUrl);
-      if (typeof resolved === "string" && resolved.trim()) {
-        return resolved;
-      }
-    } catch (err) {
-      if (shouldLogVerbose()) {
-        logVerbose(
-          `Hosted media resolver failed (${entry.pluginId ?? "unknown"}): ${formatErrorMessage(err)}`,
-        );
-      }
-    }
-  }
-  return null;
 }
 
 function resolveWebMediaOptions(params: {
@@ -114,273 +147,392 @@ function resolveWebMediaOptions(params: {
   };
 }
 
-const HEIC_MIME_RE = /^image\/hei[cf]$/i;
-const HEIC_EXT_RE = /\.(heic|heif)$/i;
+// Pre-compression fetch headroom for callers with an explicit delivery cap:
+// enough to pull a large phone photo (~20MB+) and compress it under the cap,
+// without letting a tight channel cap buffer up to the 100MB document bound.
+const IMAGE_OPTIMIZE_HEADROOM_FACTOR = 4;
+
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
-const HOST_READ_ALLOWED_DOCUMENT_MIMES = new Set([
-  "application/msword",
-  "application/pdf",
-  "application/vnd.ms-excel",
-  "application/vnd.ms-powerpoint",
-  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  "application/gzip",
-  "application/x-7z-compressed",
-  "application/x-tar",
-  "application/zip",
-  "text/csv",
-  "text/markdown",
-]);
-// file-type returns undefined (no magic bytes) for plain-text formats like CSV and
-// Markdown, so host-read needs an explicit "this really decodes as text" fallback.
-const HOST_READ_TEXT_PLAIN_ALIASES = new Set(["text/csv", "text/markdown"]);
-const MB = 1024 * 1024;
-
-function getTextStats(text: string): { printableRatio: number } {
-  if (!text) {
-    return { printableRatio: 0 };
+function stripLegacyMediaDirectivePrefix(mediaUrl: string): string {
+  if (/^\s*media:\/\//i.test(mediaUrl)) {
+    return mediaUrl;
   }
-  let printable = 0;
-  let control = 0;
-  for (const char of text) {
-    const code = char.codePointAt(0) ?? 0;
-    if (code === 9 || code === 10 || code === 13 || code === 32) {
-      printable += 1;
-      continue;
-    }
-    if (code < 32 || (code >= 0x7f && code <= 0x9f)) {
-      control += 1;
-      continue;
-    }
-    printable += 1;
-  }
-  const total = printable + control;
-  if (total === 0) {
-    return { printableRatio: 0 };
-  }
-  return { printableRatio: printable / total };
+  return mediaUrl.replace(/^\s*MEDIA\s*:\s*/i, "");
 }
 
-function hasSingleByteTextShape(buffer: Buffer): boolean {
-  if (buffer.length === 0) {
-    return true;
-  }
-  let asciiText = 0;
-  let control = 0;
-  for (const byte of buffer) {
-    if (byte === 9 || byte === 10 || byte === 13 || (byte >= 0x20 && byte <= 0x7e)) {
-      asciiText += 1;
-      continue;
-    }
-    if (byte < 0x20 || byte === 0x7f) {
-      control += 1;
-    }
-  }
-  const total = buffer.length;
-  const highBytes = total - asciiText - control;
-  return control === 0 && asciiText / total >= 0.7 && highBytes / total <= 0.3;
+function resolveLocalMediaFileName(filePath: string): string | undefined {
+  const fileName = basenameFromAnyPath(filePath) || undefined;
+  return fileName && isPathInside(getMediaDir(), filePath)
+    ? extractOriginalFilename(fileName)
+    : fileName;
 }
 
-function decodeHostReadText(buffer: Buffer): string | undefined {
-  if (buffer.length === 0) {
-    return "";
-  }
-  // UTF-16 decoding is intentionally omitted: TextDecoder("utf-16le/be") never throws on
-  // arbitrary byte pairs, so every byte pair is a valid (if meaningless) Unicode scalar —
-  // an attacker can prepend a BOM and pass getTextStats with printableRatio≈1.0 on pure
-  // binary garbage. The Latin-1 path below already covers the most common non-UTF-8
-  // real-world case (Excel CSV exports with accented chars like é, ñ) while remaining
-  // safe because hasSingleByteTextShape gates on byte shape *before* any decode.
+async function getTrustedGeneratedHtmlMarker(
+  resolvedFilePath: string,
+  context: OpenClawStateWorkerContext,
+): Promise<{ sha256: string; size: number } | undefined> {
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(buffer);
-  } catch {
-    if (!hasSingleByteTextShape(buffer)) {
-      return undefined;
-    }
-    // WHATWG latin1 decodes common Excel-style single-byte exports via Windows-1252 mapping.
-    return new TextDecoder("latin1").decode(buffer);
+    const reply = await readGeneratedHtmlProvenance(context, {
+      type: "generatedHtmlProvenance.read",
+      input: resolvedFilePath,
+    });
+    return reply?.type === "generatedHtmlProvenance.read" ? reply.marker : undefined;
+  } catch (error) {
+    // State failures must narrow trust, never turn into a permissive fallback.
+    logVerbose(
+      `trusted-html marker lookup failed (${resolvedFilePath}): ${formatErrorMessage(error)}`,
+    );
+    return undefined;
   }
 }
 
-function isValidatedHostReadText(buffer?: Buffer): boolean {
-  if (!buffer) {
-    return false;
+async function resolveTrustedGeneratedHostReadHtml(
+  filePath: string | undefined,
+): Promise<HostReadHtmlTrust | undefined> {
+  if (!filePath) {
+    return undefined;
   }
-  if (buffer.length === 0) {
-    return true;
+  let context: OpenClawStateWorkerContext | undefined;
+  try {
+    context = captureOpenClawStateWorkerContext();
+  } catch (error) {
+    // Refused storage narrows outbound trust without changing the temp-root contract.
+    logVerbose(`trusted-html admission failed: ${formatErrorMessage(error)}`);
   }
-  const text = decodeHostReadText(buffer);
-  if (text === undefined) {
-    return false;
+  const outboundPath = path.join(getMediaDir(), "outbound");
+  const info = await lstat(filePath).catch(() => undefined);
+  if (!info?.isFile() || info.isSymbolicLink() || info.nlink !== 1) {
+    return undefined;
   }
-  const { printableRatio } = getTextStats(text);
-  return printableRatio > 0.95;
+  const [resolvedFilePath, tmpRoot, outboundRoot] = await Promise.all([
+    realpath(filePath).catch(() => undefined),
+    realpath(resolvePreferredOpenClawTmpDir()).catch(() => undefined),
+    realpath(outboundPath).catch(() => undefined),
+  ]);
+  if (!resolvedFilePath) {
+    return undefined;
+  }
+  // Outbound staging always requires provenance, even when a custom state dir
+  // places media/outbound underneath the otherwise trusted temp root.
+  if (outboundRoot && isPathInside(outboundRoot, resolvedFilePath)) {
+    const marker = context
+      ? await getTrustedGeneratedHtmlMarker(resolvedFilePath, context)
+      : undefined;
+    return marker
+      ? { source: "outbound", expectedSha256: marker.sha256, expectedSize: marker.size }
+      : undefined;
+  }
+  return tmpRoot && isPathInside(tmpRoot, resolvedFilePath) ? { source: "temp-root" } : undefined;
 }
 
-function formatMb(bytes: number, digits = 2): string {
-  return (bytes / MB).toFixed(digits);
+/** Records exact-byte provenance for a trusted generated HTML staged outbound. */
+export async function markTrustedGeneratedHtmlPath(
+  filePath: string,
+  contents: Buffer,
+): Promise<void> {
+  const context = captureOpenClawStateWorkerContext();
+  const outboundPath = path.join(getMediaDir(), "outbound");
+  const sha256 = createHash("sha256").update(contents).digest("hex");
+  const sizeBytes = contents.length;
+  const resolvedFilePath = await realpath(filePath);
+  const outboundRoot = await realpath(outboundPath).catch(() => undefined);
+  if (!outboundRoot || !isPathInside(outboundRoot, resolvedFilePath)) {
+    throw new Error(
+      `markTrustedGeneratedHtmlPath: refusing path outside outbound staging: ${resolvedFilePath}`,
+    );
+  }
+  await writeGeneratedHtmlProvenance(context, {
+    type: "generatedHtmlProvenance.upsert",
+    input: {
+      realpath: resolvedFilePath,
+      kind: "trusted-generated-html",
+      version: 1,
+      sha256,
+      size_bytes: sizeBytes,
+      created_at_ms: Date.now(),
+    },
+  });
+}
+
+/** Removes provenance whose staged regular file no longer exists. */
+export async function pruneStaleTrustedGeneratedHtmlMarkers(): Promise<void> {
+  await pruneGeneratedHtmlProvenance(captureOpenClawStateWorkerContext());
 }
 
 function formatCapLimit(label: string, cap: number, size: number): string {
-  return `${label} exceeds ${formatMb(cap, 0)}MB limit (got ${formatMb(size)}MB)`;
+  return `${label} exceeds ${formatMediaSize(cap)} limit (got ${formatMediaSize(size)})`;
 }
 
 function formatCapReduce(label: string, cap: number, size: number): string {
-  return `${label} could not be reduced below ${formatMb(cap, 0)}MB (got ${formatMb(size)}MB)`;
+  return `${label} could not be reduced below ${formatMediaSize(cap)} (got ${formatMediaSize(size)})`;
 }
 
-function isHeicSource(opts: { contentType?: string; fileName?: string }): boolean {
-  if (opts.contentType && HEIC_MIME_RE.test(opts.contentType.trim())) {
-    return true;
+// Queue custody keeps artifact paths; public image names describe the encoded bytes.
+function reconcileImageFileName(media: WebMediaResult): WebMediaResult {
+  if (media.kind !== "image" || !media.fileName) {
+    return media;
   }
-  if (opts.fileName && HEIC_EXT_RE.test(opts.fileName.trim())) {
-    return true;
-  }
-  return false;
-}
-
-function assertHostReadMediaAllowed(params: {
-  sniffedContentType?: string;
-  contentType?: string;
-  filePath?: string;
-  kind: MediaKind | undefined;
-  buffer?: Buffer;
-}): void {
-  const declaredMime = normalizeMimeType(mimeTypeFromFilePath(params.filePath));
-  const normalizedMime = normalizeMimeType(params.contentType);
-  // For extension-declared plain-text aliases such as .csv/.md, trust only the
-  // text validator path. Some opaque blobs can still produce bogus binary MIME
-  // hits (for example BOM-prefixed 0xFF data sniffing as audio/mpeg), and
-  // host-read should reject those instead of returning early on the sniff.
-  if (declaredMime && HOST_READ_TEXT_PLAIN_ALIASES.has(declaredMime)) {
-    if (!params.sniffedContentType && params.buffer && isValidatedHostReadText(params.buffer)) {
-      return;
-    }
-    throw new LocalMediaAccessError(
-      "path-not-allowed",
-      "hostReadCapability permits only validated plain-text CSV/Markdown documents for local reads",
-    );
-  }
-  const sniffedKind = kindFromMime(params.sniffedContentType);
-  if (sniffedKind === "image" || sniffedKind === "audio" || sniffedKind === "video") {
-    return;
-  }
-  const sniffedMime = normalizeMimeType(params.sniffedContentType);
-  if (
-    sniffedKind === "document" &&
-    sniffedMime &&
-    HOST_READ_ALLOWED_DOCUMENT_MIMES.has(sniffedMime)
-  ) {
-    return;
-  }
-  if (
-    sniffedMime === "application/x-cfb" &&
-    [".doc", ".ppt", ".xls"].includes(getFileExtension(params.filePath) ?? "")
-  ) {
-    return;
-  }
-  // CSV / Markdown exception: file-type v22 returns undefined (not "text/plain") for
-  // plain-text buffers that have no binary magic bytes. Allow these formats when:
-  // - sniffedMime is undefined (no binary signature detected by file-type)
-  // - The extension-derived MIME is text/csv or text/markdown (operator intent)
-  // - The buffer decodes as actual text instead of opaque binary bytes
-  if (
-    !sniffedMime &&
-    normalizedMime &&
-    HOST_READ_TEXT_PLAIN_ALIASES.has(normalizedMime) &&
-    params.buffer &&
-    isValidatedHostReadText(params.buffer)
-  ) {
-    return;
-  }
-  if (
-    params.kind === "document" &&
-    normalizedMime &&
-    HOST_READ_ALLOWED_DOCUMENT_MIMES.has(normalizedMime)
-  ) {
-    throw new LocalMediaAccessError(
-      "path-not-allowed",
-      `Host-local media sends require buffer-verified media/document types (got fallback ${normalizedMime}).`,
-    );
-  }
-  throw new LocalMediaAccessError(
-    "path-not-allowed",
-    `Host-local media sends only allow buffer-verified images, audio, video, PDF, Office documents, archives, CSV, and Markdown (got ${sniffedMime ?? normalizedMime ?? "unknown"}).`,
-  );
-}
-
-function toJpegFileName(fileName?: string): string | undefined {
+  const fileName = basenameFromAnyPath(media.fileName.trim());
   if (!fileName) {
-    return undefined;
+    return media;
   }
-  const trimmed = basenameFromAnyPath(fileName.trim());
-  if (!trimmed) {
-    return fileName;
+  const contentType = normalizeMimeType(media.contentType);
+  const extension = extensionForMime(contentType);
+  if (!extension || mimeTypeFromFilePath(fileName) === contentType) {
+    return { ...media, fileName };
   }
-  const parsed = path.parse(trimmed);
-  if (!parsed.ext || HEIC_EXT_RE.test(parsed.ext)) {
-    return path.format({ dir: parsed.dir, name: parsed.name || trimmed, ext: ".jpg" });
-  }
-  return path.format({ dir: parsed.dir, name: parsed.name, ext: ".jpg" });
+  const parsed = path.parse(fileName);
+  return {
+    ...media,
+    fileName: path.format({ name: parsed.name || fileName, ext: extension }),
+  };
 }
 
-type OptimizedImage = {
-  buffer: Buffer;
-  optimizedSize: number;
-  resizeSide: number;
-  format: "jpeg" | "png";
-  quality?: number;
-  compressionLevel?: number;
-};
+const DEFAULT_VISION_MAX_SIDE = 2048;
+const LOW_IMAGE_SIDE_FALLBACKS = [640, 512, 384, 256, 192, 128] as const;
 
-function logOptimizedImage(params: { originalSize: number; optimized: OptimizedImage }): void {
-  if (!shouldLogVerbose()) {
-    return;
+function effectiveImageQualityPreference(
+  policy?: ImageCompressionPolicy,
+): Exclude<ImageQualityPreference, "auto"> {
+  const preference = policy?.quality;
+  if (preference === "efficient" || preference === "balanced" || preference === "high") {
+    return preference;
   }
-  if (params.optimized.optimizedSize >= params.originalSize) {
-    return;
+  const imageCount = Math.max(1, Math.floor(policy?.imageCount ?? 1));
+  if (imageCount >= 6) {
+    return "efficient";
   }
-  if (params.optimized.format === "png") {
-    logVerbose(
-      `Optimized PNG (preserving alpha) from ${formatMb(params.originalSize)}MB to ${formatMb(params.optimized.optimizedSize)}MB (side<=${params.optimized.resizeSide}px)`,
-    );
-    return;
+  return "balanced";
+}
+
+function maxSideForModel(model: ImageCompressionModelPolicy | undefined): number {
+  const maxSide = floorPositiveFiniteNumber(model?.maxSidePx);
+  const maxPixels = floorPositiveFiniteNumber(model?.maxPixels);
+  const hardLimits = [maxSide, maxPixels ? Math.floor(Math.sqrt(maxPixels)) : undefined].filter(
+    (value): value is number => value !== undefined,
+  );
+  if (hardLimits.length > 0) {
+    return Math.min(...hardLimits);
   }
-  logVerbose(
-    `Optimized media from ${formatMb(params.originalSize)}MB to ${formatMb(params.optimized.optimizedSize)}MB (side<=${params.optimized.resizeSide}px, q=${params.optimized.quality})`,
+  return floorPositiveFiniteNumber(model?.preferredSidePx) ?? DEFAULT_VISION_MAX_SIDE;
+}
+
+function sideForPreference(
+  preference: Exclude<ImageQualityPreference, "auto">,
+  policy?: ImageCompressionPolicy,
+): number {
+  const models = policy?.models?.length ? policy.models : [undefined];
+  const maxSide = Math.min(...models.map((model) => maxSideForModel(model)));
+  const preferredSide = Math.min(
+    ...models.map(
+      (model) =>
+        floorPositiveFiniteNumber(model?.preferredSidePx) ??
+        Math.min(maxSideForModel(model), DEFAULT_VISION_MAX_SIDE),
+    ),
+  );
+  switch (preference) {
+    case "efficient":
+      return Math.min(preferredSide, maxSide, 1280);
+    case "high":
+      return maxSide;
+    default:
+      return Math.min(preferredSide, maxSide);
+  }
+}
+
+function imageMaxBytesForPolicy(policy?: ImageCompressionPolicy): number | undefined {
+  const maxBytes = policy?.models
+    ?.map((model) => floorPositiveFiniteNumber(model.maxBytes))
+    .filter((value): value is number => value !== undefined);
+  return maxBytes?.length ? Math.min(...maxBytes) : undefined;
+}
+
+function imageSatisfiesHardDimensionPolicy(
+  buffer: Buffer,
+  policy?: ImageCompressionPolicy,
+  metadata?: ImageMetadata,
+): boolean {
+  const models = policy?.models ?? [];
+  const hardMaxSide = Math.min(
+    ...models.map((model) => floorPositiveFiniteNumber(model.maxSidePx) ?? Infinity),
+  );
+  const hardMaxPixels = Math.min(
+    ...models.map((model) => floorPositiveFiniteNumber(model.maxPixels) ?? Infinity),
+  );
+  if (hardMaxSide === Infinity && hardMaxPixels === Infinity) {
+    return true;
+  }
+  const meta = metadata ?? readImageMetadataFromHeader(buffer);
+  return Boolean(
+    meta &&
+    Math.max(meta.width, meta.height) <= hardMaxSide &&
+    meta.width * meta.height <= hardMaxPixels,
   );
 }
 
-async function optimizeImageWithFallback(params: {
-  buffer: Buffer;
-  cap: number;
-  meta?: { contentType?: string; fileName?: string };
-}): Promise<OptimizedImage> {
-  const { buffer, cap, meta } = params;
-  const isPng = meta?.contentType === "image/png" || meta?.fileName?.toLowerCase().endsWith(".png");
-  const hasAlpha = isPng && (await hasAlphaChannel(buffer));
-
-  if (hasAlpha) {
-    const optimized = await optimizeImageToPng(buffer, cap);
-    if (optimized.buffer.length <= cap) {
-      return { ...optimized, format: "png" };
-    }
-    if (shouldLogVerbose()) {
-      logVerbose(
-        `PNG with alpha still exceeds ${formatMb(cap, 0)}MB after optimization; falling back to JPEG`,
-      );
-    }
+function assertImageSatisfiesHardDimensionPolicy(
+  buffer: Buffer,
+  policy?: ImageCompressionPolicy,
+): void {
+  if (imageSatisfiesHardDimensionPolicy(buffer, policy)) {
+    return;
   }
+  const meta = readImageMetadataFromHeader(buffer);
+  const detail = meta ? `: ${meta.width}x${meta.height}` : "";
+  throw new Error(`Image dimensions exceed model image limits${detail}`);
+}
 
-  const optimized = await optimizeImageToJpeg(buffer, cap, meta);
-  return { ...optimized, format: "jpeg" };
+function isPreservableImageMime(
+  contentType: string | undefined,
+): contentType is "image/png" | "image/jpeg" | "image/webp" {
+  return (
+    contentType === "image/png" || contentType === "image/jpeg" || contentType === "image/webp"
+  );
+}
+
+export function effectiveImageBytesCap(
+  baseCap: number | undefined,
+  policy?: ImageCompressionPolicy,
+): number | undefined {
+  const policyCap = imageMaxBytesForPolicy(policy);
+  if (baseCap === undefined) {
+    return policyCap;
+  }
+  return policyCap === undefined ? baseCap : Math.min(baseCap, policyCap);
+}
+
+function buildDescendingLadder(maxSide: number, values: readonly number[]): number[] {
+  const normalizedMax = Math.max(1, Math.floor(maxSide));
+  const ladder = uniqueValues(
+    [normalizedMax, ...values, ...LOW_IMAGE_SIDE_FALLBACKS]
+      .map((value) => Math.min(normalizedMax, value))
+      .filter((value) => value > 0),
+  ).toSorted((a, b) => b - a);
+  if (ladder.length > 1 || normalizedMax <= 1) {
+    return ladder;
+  }
+  const fallbackLadder = [
+    normalizedMax,
+    Math.floor(normalizedMax * 0.75),
+    Math.floor(normalizedMax * 0.5),
+    Math.floor(normalizedMax * 0.25),
+  ];
+  return uniqueValues(fallbackLadder.filter((value) => value > 0)).toSorted((a, b) => b - a);
+}
+
+const IMAGE_COMPRESSION_GRIDS = {
+  efficient: { sides: [1024, 800], qualities: [70, 60, 50, 40] },
+  high: {
+    sides: [3072, 2576, 2048, 1800, 1536, 1280, 1024, 800],
+    qualities: [92, 85, 78, 70, 62, 52, 42],
+  },
+  balanced: { sides: [2048, 1536, 1280, 1024, 800], qualities: [80, 70, 60, 50, 40] },
+} as const;
+
+function resolveImageCompressionGrid(policy?: ImageCompressionPolicy): {
+  sides: number[];
+  qualities: number[];
+} {
+  const preference = effectiveImageQualityPreference(policy);
+  const grid = IMAGE_COMPRESSION_GRIDS[preference];
+  return {
+    sides: buildDescendingLadder(sideForPreference(preference, policy), grid.sides),
+    qualities: [...grid.qualities],
+  };
+}
+
+/** Optimizes image bytes for web-media delivery while preserving accepted original formats when possible. */
+export async function optimizeImageBufferForWebMedia(params: {
+  buffer: Buffer;
+  contentType?: string;
+  fileName?: string;
+  maxBytes?: number;
+  imageCompression?: ImageCompressionPolicy;
+  maxInputPixels?: number;
+}): Promise<WebMediaResult> {
+  const baseCap = params.maxBytes ?? maxBytesForKind("image");
+  const cap = effectiveImageBytesCap(baseCap, params.imageCompression) ?? baseCap;
+  const isAnimatedWebp = isAnimatedWebpBuffer(params.buffer);
+  let originalContentType = isAnimatedWebp ? "image/webp" : (params.contentType ?? null);
+  if (originalContentType === "image/gif" || isAnimatedWebp) {
+    if (params.buffer.length > cap) {
+      const format = isAnimatedWebp ? "Animated WebP" : "GIF";
+      throw new ImageOptimizationLimitError(formatCapLimit(format, cap, params.buffer.length), cap);
+    }
+    assertImageSatisfiesHardDimensionPolicy(params.buffer, params.imageCompression);
+  } else {
+    originalContentType = (() => {
+      const { buffer, contentType, imageCompression: policy } = params;
+      if (buffer.length > cap) {
+        return null;
+      }
+      const declaredContentType = normalizeMimeType(contentType);
+      const probe = readImageProbeFromHeader(buffer);
+      const actualContentType = probe ? `image/${probe.format}` : undefined;
+      if (!probe || !isPreservableImageMime(actualContentType)) {
+        return null;
+      }
+      const declaredPreservableContentType = isPreservableImageMime(declaredContentType)
+        ? declaredContentType
+        : undefined;
+      if (declaredPreservableContentType && declaredPreservableContentType !== actualContentType) {
+        return null;
+      }
+      if (declaredContentType?.startsWith("image/") && !declaredPreservableContentType) {
+        return null;
+      }
+      const preferredSide = resolveImageCompressionGrid(policy).sides[0] ?? DEFAULT_VISION_MAX_SIDE;
+      if (
+        Math.max(probe.width, probe.height) > preferredSide ||
+        !imageSatisfiesHardDimensionPolicy(buffer, policy, probe)
+      ) {
+        return null;
+      }
+      return declaredPreservableContentType ?? actualContentType;
+    })();
+  }
+  if (originalContentType) {
+    return reconcileImageFileName({
+      buffer: params.buffer,
+      contentType: originalContentType,
+      kind: "image",
+      fileName: params.fileName,
+    });
+  }
+  const grid = resolveImageCompressionGrid(params.imageCompression);
+  // Generic callers keep the shared decode limit. An owner with a bounded downscale path may
+  // widen source admission explicitly, while every encoded result remains under the output cap.
+  const processor = createImageProcessorWithPixelLimits({
+    inputPixels: params.maxInputPixels ?? MAX_IMAGE_INPUT_PIXELS,
+    outputPixels: MAX_IMAGE_INPUT_PIXELS,
+  });
+  const optimized = await processor.encode(params.buffer, {
+    format: "auto",
+    maxBytes: cap,
+    opaque: { format: "jpeg" },
+    transparent: { format: "png" },
+    search: { maxSide: grid.sides, quality: grid.qualities },
+    transparency: "auto",
+  });
+  if (optimized.data.length > cap) {
+    throw new ImageOptimizationLimitError(
+      formatCapReduce("Media", cap, optimized.data.length),
+      cap,
+    );
+  }
+  return reconcileImageFileName({
+    buffer: optimized.data,
+    contentType: optimized.mimeType,
+    kind: "image",
+    fileName: params.fileName,
+  });
 }
 
 async function loadWebMediaInternal(
-  mediaUrl: string,
+  mediaUrlInput: string,
   options: WebMediaOptions = {},
 ): Promise<WebMediaResult> {
+  let mediaUrl = mediaUrlInput;
   const {
     maxBytes,
     optimizeImages = true,
@@ -388,128 +540,80 @@ async function loadWebMediaInternal(
     proxyUrl,
     fetchImpl,
     requestInit,
+    readIdleTimeoutMs,
     trustExplicitProxyDns,
     workspaceDir,
     localRoots,
+    inboundRoots,
     sandboxValidated = false,
     readFile: readFileOverride,
     hostReadCapability = false,
+    htmlPublication,
+    imageCompression,
   } = options;
-  // Strip MEDIA: prefix used by agent tools (e.g. TTS) to tag media paths.
-  // Be lenient: LLM output may add extra whitespace (e.g. "  MEDIA :  /tmp/x.png").
-  if (!/^\s*media:\/\//i.test(mediaUrl)) {
-    mediaUrl = mediaUrl.replace(/^\s*MEDIA\s*:\s*/i, "");
-  }
+  mediaUrl = stripLegacyMediaDirectivePrefix(mediaUrl);
   mediaUrl = (await resolveMediaStoreUriToPath(mediaUrl)) ?? mediaUrl;
-  // Use fileURLToPath for proper handling of file:// URLs (handles file://localhost/path, etc.)
-  if (mediaUrl.startsWith("file://")) {
+  if (/^file:/iu.test(mediaUrl)) {
     try {
       mediaUrl = safeFileURLToPath(mediaUrl);
     } catch (err) {
       throw new LocalMediaAccessError("invalid-file-url", (err as Error).message, { cause: err });
     }
   }
-  mediaUrl = (await resolveHostedPluginMediaUrl(mediaUrl)) ?? mediaUrl;
+  mediaUrl = resolveCanvasHttpPathToLocalPath(mediaUrl) ?? mediaUrl;
+  mediaUrl = stripLegacyMediaDirectivePrefix(mediaUrl);
 
-  const optimizeAndClampImage = async (
-    buffer: Buffer,
-    cap: number,
-    meta?: { contentType?: string; fileName?: string },
-  ) => {
-    const originalSize = buffer.length;
-    let optimized: OptimizedImage;
-    try {
-      optimized = await optimizeImageWithFallback({ buffer, cap, meta });
-    } catch (err) {
-      if (
-        isImageProcessorUnavailableError(err) &&
-        !isHeicSource(meta ?? {}) &&
-        buffer.length <= cap
-      ) {
-        if (shouldLogVerbose()) {
-          logVerbose(
-            `Image optimizer unavailable; sending original ${formatMb(buffer.length)}MB media without optimization`,
-          );
-        }
-        return {
-          buffer,
-          contentType: meta?.contentType,
-          kind: "image" as const,
-          fileName: meta?.fileName,
-        };
-      }
-      throw err;
-    }
-    logOptimizedImage({ originalSize, optimized });
-
-    if (optimized.buffer.length > cap) {
-      throw new Error(formatCapReduce("Media", cap, optimized.buffer.length));
-    }
-
-    const contentType = optimized.format === "png" ? "image/png" : "image/jpeg";
-    const fileName =
-      optimized.format === "jpeg" && meta && isHeicSource(meta)
-        ? toJpegFileName(meta.fileName)
-        : meta?.fileName;
-
-    return {
-      buffer: optimized.buffer,
-      contentType,
-      kind: "image" as const,
-      fileName,
-    };
-  };
-
-  const clampAndFinalize = async (params: {
-    buffer: Buffer;
-    contentType?: string;
-    kind: MediaKind | undefined;
-    fileName?: string;
-  }): Promise<WebMediaResult> => {
+  const clampAndFinalize = async (params: WebMediaResult): Promise<WebMediaResult> => {
     // If caller explicitly provides maxBytes, trust it (for channels that handle large files).
     // Otherwise fall back to per-kind defaults.
-    const cap = maxBytes !== undefined ? maxBytes : maxBytesForKind(params.kind ?? "document");
+    let cap = maxBytes !== undefined ? maxBytes : maxBytesForKind(params.kind ?? "document");
+    if (params.kind === "image" && optimizeImages) {
+      return await optimizeImageBufferForWebMedia({
+        buffer: params.buffer,
+        contentType: params.contentType,
+        fileName: params.fileName,
+        maxBytes: cap,
+        imageCompression,
+      });
+    }
     if (params.kind === "image") {
-      const isGif = params.contentType === "image/gif";
-      if (isGif || !optimizeImages) {
-        if (params.buffer.length > cap) {
-          throw new Error(formatCapLimit(isGif ? "GIF" : "Media", cap, params.buffer.length));
-        }
-        return {
-          buffer: params.buffer,
-          contentType: params.contentType,
-          kind: params.kind,
-          fileName: params.fileName,
-        };
-      }
-      return {
-        ...(await optimizeAndClampImage(params.buffer, cap, {
-          contentType: params.contentType,
-          fileName: params.fileName,
-        })),
-      };
+      cap = effectiveImageBytesCap(cap, imageCompression) ?? cap;
     }
     if (params.buffer.length > cap) {
-      throw new Error(formatCapLimit("Media", cap, params.buffer.length));
+      const label = params.kind === "image" && params.contentType === "image/gif" ? "GIF" : "Media";
+      throw new SaveMediaSourceError("too-large", formatCapLimit(label, cap, params.buffer.length));
+    }
+    if (params.kind === "image") {
+      assertImageSatisfiesHardDimensionPolicy(params.buffer, imageCompression);
     }
     return {
       buffer: params.buffer,
       contentType: params.contentType ?? undefined,
       kind: params.kind,
       fileName: params.fileName,
+      ...(params.kind !== "image" && params.trustedGeneratedHtmlSource
+        ? { trustedGeneratedHtmlSource: true }
+        : {}),
     };
   };
 
-  if (/^https?:\/\//i.test(mediaUrl)) {
-    // Enforce a download cap during fetch to avoid unbounded memory usage.
-    // For optimized images, allow fetching larger payloads before compression.
-    const defaultFetchCap = maxBytesForKind("document");
-    const fetchCap =
-      maxBytes === undefined
-        ? defaultFetchCap
-        : optimizeImages
-          ? Math.max(maxBytes, defaultFetchCap)
-          : maxBytes;
+  // Bound source reads before buffering. Optimized images may exceed their
+  // delivery cap because they are compressed before the final size check, so
+  // an explicit caller cap gets image-compression headroom — sized off the
+  // image cap, not the 100MB document cap, or a tight channel cap would still
+  // permit a 100MB buffer from a hostile URL. Accepted tradeoff: originals
+  // above the headroom fail even when they would have compressed under the
+  // cap; the error names the fetch bound so the user can shrink the source.
+  const defaultSourceReadCap = maxBytesForKind("document");
+  const imageOptimizeHeadroom = IMAGE_OPTIMIZE_HEADROOM_FACTOR * maxBytesForKind("image");
+  const sourceReadCap =
+    maxBytes === undefined
+      ? defaultSourceReadCap
+      : optimizeImages
+        ? Math.max(maxBytes, imageOptimizeHeadroom)
+        : maxBytes;
+
+  if (hasHttpUrlPrefix(mediaUrl)) {
     const dispatcherPolicy: PinnedDispatcherPolicy | undefined = proxyUrl
       ? {
           mode: "explicit-proxy",
@@ -521,7 +625,8 @@ async function loadWebMediaInternal(
       url: mediaUrl,
       fetchImpl,
       requestInit,
-      maxBytes: fetchCap,
+      readIdleTimeoutMs,
+      maxBytes: sourceReadCap,
       ssrfPolicy,
       dispatcherPolicy,
       trustExplicitProxyDns,
@@ -531,7 +636,6 @@ async function loadWebMediaInternal(
     return await clampAndFinalize({ buffer, contentType, kind, fileName });
   }
 
-  // Expand tilde paths to absolute paths (e.g., ~/Downloads/photo.jpg)
   if (mediaUrl.startsWith("~")) {
     mediaUrl = resolveUserPath(mediaUrl);
   }
@@ -554,28 +658,56 @@ async function loadWebMediaInternal(
   }
 
   // Guard local reads against allowed directory roots to prevent file exfiltration.
-  if (!(sandboxValidated || localRoots === "any")) {
-    await assertLocalMediaAllowed(mediaUrl, localRoots);
+  if (readFileOverride && !(sandboxValidated || localRoots === "any")) {
+    await assertLocalMediaAllowed(mediaUrl, localRoots, { inboundRoots });
   }
 
-  // Local path
+  const hostReadDeclaredMime =
+    hostReadCapability || htmlPublication === "explicit"
+      ? normalizeMimeType(mimeTypeFromFilePath(mediaUrl))
+      : undefined;
+  const explicitHtmlPublication =
+    hostReadDeclaredMime === "text/html" && htmlPublication === "explicit";
+  const htmlTrust =
+    hostReadDeclaredMime === "text/html" && !explicitHtmlPublication
+      ? await resolveTrustedGeneratedHostReadHtml(mediaUrl)
+      : undefined;
+  if (hostReadDeclaredMime === "text/html" && !htmlTrust && !explicitHtmlPublication) {
+    throw new HostReadMediaTypeError(HOST_READ_DECLARED_TEXT_ERROR);
+  }
+
   let data: Buffer;
   if (readFileOverride) {
-    data = await readFileOverride(mediaUrl);
+    data = await readOutboundMediaFile(readFileOverride, mediaUrl, { maxBytes: sourceReadCap });
   } else {
     try {
-      data = (await readLocalFileSafely({ filePath: mediaUrl })).buffer;
+      data = await readLocalMediaFile(mediaUrl, localRoots, {
+        ...(inboundRoots ? { inboundRoots } : {}),
+        maxBytes: sourceReadCap,
+      });
     } catch (err) {
       if (err instanceof FsSafeError) {
-        if (err.code === "not-found") {
-          throw new LocalMediaAccessError("not-found", `Local media file not found: ${mediaUrl}`, {
+        if (err.code === "too-large") {
+          throw new Error(`Media exceeds ${formatMediaSize(sourceReadCap)} limit`, {
             cause: err,
           });
+        }
+        if (err.code === "not-found") {
+          throw localMediaNotFoundError(mediaUrl, err);
         }
         if (err.code === "not-file") {
           throw new LocalMediaAccessError(
             "not-file",
             `Local media path is not a file: ${mediaUrl}`,
+            { cause: err },
+          );
+        }
+        if (err.code === "path-mismatch") {
+          // fs-safe reports pre-open identity drift as path-mismatch; keep the
+          // product-facing classification as an access denial, not a bad path.
+          throw new LocalMediaAccessError(
+            "path-not-allowed",
+            `Local media path is not under an allowed directory: ${mediaUrl}`,
             { cause: err },
           );
         }
@@ -588,19 +720,22 @@ async function loadWebMediaInternal(
       throw err;
     }
   }
-  const sniffedMime = await detectMime({ buffer: data });
+  const validateHostReadMedia = hostReadCapability || explicitHtmlPublication;
+  const sniffedMime = validateHostReadMedia ? await detectMime({ buffer: data }) : undefined;
   const mime = await detectMime({ buffer: data, filePath: mediaUrl });
   const kind = kindFromMime(mime);
-  if (hostReadCapability) {
+  if (validateHostReadMedia) {
     assertHostReadMediaAllowed({
       sniffedContentType: sniffedMime,
       contentType: mime,
       filePath: mediaUrl,
       kind,
       buffer: data,
+      trustedGeneratedHtmlPath: htmlTrust,
+      explicitHtmlPublication,
     });
   }
-  let fileName = basenameFromAnyPath(mediaUrl) || undefined;
+  let fileName = resolveLocalMediaFileName(mediaUrl);
   if (fileName && !extnameFromAnyPath(fileName) && mime) {
     const ext = extensionForMime(mime);
     if (ext) {
@@ -612,20 +747,25 @@ async function loadWebMediaInternal(
     contentType: mime,
     kind,
     fileName,
+    trustedGeneratedHtmlSource: Boolean(htmlTrust && hostReadDeclaredMime === "text/html"),
   });
 }
 
+/** Loads local, remote, hosted, or media-store media and optimizes images by default. */
 export async function loadWebMedia(
   mediaUrl: string,
   maxBytesOrOptions?: number | WebMediaOptions,
   options?: { ssrfPolicy?: SsrFPolicy; localRoots?: readonly string[] | "any" },
 ): Promise<WebMediaResult> {
-  return await loadWebMediaInternal(
-    mediaUrl,
-    resolveWebMediaOptions({ maxBytesOrOptions, options, optimizeImages: true }),
+  return reconcileImageFileName(
+    await loadWebMediaInternal(
+      mediaUrl,
+      resolveWebMediaOptions({ maxBytesOrOptions, options, optimizeImages: true }),
+    ),
   );
 }
 
+/** Loads local, remote, hosted, or media-store media without image optimization. */
 export async function loadWebMediaRaw(
   mediaUrl: string,
   maxBytesOrOptions?: number | WebMediaOptions,
@@ -637,83 +777,39 @@ export async function loadWebMediaRaw(
   );
 }
 
+/** Optimizes image bytes to JPEG under a target byte cap using the shared compression grid. */
 export async function optimizeImageToJpeg(
   buffer: Buffer,
   maxBytes: number,
-  opts: { contentType?: string; fileName?: string } = {},
+  opts: {
+    contentType?: string;
+    fileName?: string;
+    imageCompression?: ImageCompressionPolicy;
+  } = {},
 ): Promise<{
   buffer: Buffer;
   optimizedSize: number;
   resizeSide: number;
   quality: number;
 }> {
-  // Try a grid of sizes/qualities until under the limit.
-  let source = buffer;
-  if (isHeicSource(opts)) {
-    try {
-      source = await convertHeicToJpeg(buffer);
-    } catch (err) {
-      throw new Error(`HEIC image conversion failed: ${String(err)}`, { cause: err });
-    }
-  }
-  const sides = [2048, 1536, 1280, 1024, 800];
-  const qualities = [80, 70, 60, 50, 40];
-  let smallest: {
-    buffer: Buffer;
-    size: number;
-    resizeSide: number;
-    quality: number;
-  } | null = null;
-  let firstResizeError: unknown;
-  const errors: string[] = [];
-
-  for (const side of sides) {
-    for (const quality of qualities) {
-      try {
-        const out = await resizeToJpeg({
-          buffer: source,
-          maxSide: side,
-          quality,
-          withoutEnlargement: true,
-        });
-        const size = out.length;
-        if (!smallest || size < smallest.size) {
-          smallest = { buffer: out, size, resizeSide: side, quality };
-        }
-        if (size <= maxBytes) {
-          return {
-            buffer: out,
-            optimizedSize: size,
-            resizeSide: side,
-            quality,
-          };
-        }
-      } catch (err) {
-        firstResizeError ??= err;
-        const message = formatErrorMessage(err).trim();
-        if (message && !errors.includes(message)) {
-          errors.push(message);
-        }
-        // Continue trying other size/quality combinations
-      }
-    }
-  }
-
-  if (smallest) {
-    return {
-      buffer: smallest.buffer,
-      optimizedSize: smallest.size,
-      resizeSide: smallest.resizeSide,
-      quality: smallest.quality,
-    };
-  }
-
-  if (isImageProcessorUnavailableError(firstResizeError)) {
-    throw firstResizeError;
-  }
-
-  const detail = errors.length > 0 ? `: ${errors.slice(0, 3).join("; ")}` : "";
-  throw new Error(`Failed to optimize image${detail}`, { cause: firstResizeError });
+  const { sides, qualities } = resolveImageCompressionGrid(opts.imageCompression);
+  const optimized = await createImageProcessor().encode(buffer, {
+    format: "auto",
+    maxBytes,
+    opaque: { format: "jpeg" },
+    search: {
+      maxSide: sides,
+      quality: qualities,
+    },
+    transparency: "flatten",
+  });
+  return {
+    buffer: optimized.data,
+    optimizedSize: optimized.bytes,
+    resizeSide: optimized.chosen.maxSide ?? Math.max(optimized.width, optimized.height),
+    quality: optimized.chosen.quality ?? qualities.at(-1) ?? 85,
+  };
 }
 
-export { optimizeImageToPng };
+export { optimizeImageToPng } from "./media-services.js";
+/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

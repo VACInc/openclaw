@@ -1,14 +1,27 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
+import { makeUserMessage } from "../../test/helpers/user-message.js";
 import {
-  clearInternalHooks,
-  registerInternalHook,
-  type AgentBootstrapHookContext,
-} from "../hooks/internal-hooks.js";
+  upsertSessionEntryCore,
+  type SessionTranscriptRuntimeTarget,
+} from "../config/sessions/session-accessor.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import type { AgentBootstrapHookContext } from "../hooks/internal-hook-types.js";
+import { clearInternalHooks, registerInternalHook } from "../hooks/internal-hooks.js";
+import { closeOpenClawStateDatabaseForTest } from "../state/openclaw-state-db.js";
 import { makeTempWorkspace } from "../test-helpers/workspace.js";
+import { withEnvAsync } from "../test-utils/env.js";
 import {
-  _resetBootstrapWarningCacheForTest,
+  createOpenClawTestState,
+  type OpenClawTestState,
+} from "../test-utils/openclaw-test-state.js";
+import { useSessionStoreTempDirs } from "../test-utils/session-state-cleanup.js";
+import { resolveBootstrapContextForDiagnostics } from "./bootstrap-files-diagnostics.js";
+import {
   FULL_BOOTSTRAP_COMPLETED_CUSTOM_TYPE,
   hasCompletedBootstrapTurn,
   makeBootstrapWarn,
@@ -16,115 +29,247 @@ import {
   resolveBootstrapFilesForRun,
   resolveContextInjectionMode,
 } from "./bootstrap-files.js";
-import type { WorkspaceBootstrapFile } from "./workspace.js";
+import { buildBootstrapContextFiles } from "./embedded-agent-helpers/bootstrap.js";
+import { createRemoteShellSandboxFsBridge } from "./sandbox/remote-fs-bridge.js";
+import { createLocalRemoteShellScriptRunner } from "./sandbox/remote-fs-bridge.test-helpers.js";
+import { createSandboxTestContext } from "./sandbox/test-fixtures.js";
+import { SessionManager } from "./sessions/session-manager.js";
+import { registerAgentWorkspaceAccess } from "./workspace-access.js";
+import { resetLegacyWorkspaceStateCheckForTest } from "./workspace-legacy-state.test-support.js";
+import { mergeWorkspaceSetupState } from "./workspace-state-store.js";
+import {
+  DEFAULT_MEMORY_FILENAME,
+  DEFAULT_USER_FILENAME,
+  loadExtraBootstrapFilesWithDiagnostics,
+  type WorkspaceBootstrapFile,
+} from "./workspace.js";
 
-function registerExtraBootstrapFileHook() {
+const memoryRuntimeMocks = vi.hoisted(() => ({ classifyWorkspacePaths: vi.fn() }));
+
+vi.mock("../plugins/memory-runtime.js", () => ({
+  classifyActiveMemoryWorkspacePaths: (...args: unknown[]) =>
+    memoryRuntimeMocks.classifyWorkspacePaths(...args),
+}));
+
+let testState: OpenClawTestState | undefined;
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+
+function registerFilesHook(
+  files: (context: AgentBootstrapHookContext) => WorkspaceBootstrapFile[],
+) {
   registerInternalHook("agent:bootstrap", (event) => {
     const context = event.context as AgentBootstrapHookContext;
-    context.bootstrapFiles = [
-      ...context.bootstrapFiles,
-      {
-        name: "EXTRA.md",
-        path: path.join(context.workspaceDir, "EXTRA.md"),
-        content: "extra",
-        missing: false,
-      } as unknown as WorkspaceBootstrapFile,
-    ];
+    context.bootstrapFiles = [...context.bootstrapFiles, ...files(context)];
   });
 }
 
-function registerMalformedBootstrapFileHook() {
-  registerInternalHook("agent:bootstrap", (event) => {
+function bootstrapFile(name: WorkspaceBootstrapFile["name"], filePath: string, content: string) {
+  return { name, path: filePath, content, missing: false };
+}
+
+function registerNamedBootstrapFileHook(
+  relativePath = "MEMORY.md",
+  name: WorkspaceBootstrapFile["name"] = "MEMORY.md",
+  content = "hook memory",
+) {
+  registerFilesHook(({ workspaceDir }) => [
+    bootstrapFile(name, path.join(workspaceDir, relativePath), content),
+  ]);
+}
+
+function registerLoadedBootstrapFilesHook(
+  relativePaths: string[],
+  name?: WorkspaceBootstrapFile["name"],
+) {
+  registerInternalHook("agent:bootstrap", async (event) => {
     const context = event.context as AgentBootstrapHookContext;
-    context.bootstrapFiles = [
-      ...context.bootstrapFiles,
-      {
-        name: "EXTRA.md",
-        filePath: path.join(context.workspaceDir, "BROKEN.md"),
-        content: "broken",
-        missing: false,
-      } as unknown as WorkspaceBootstrapFile,
-      {
-        name: "EXTRA.md",
-        path: 123,
-        content: "broken",
-        missing: false,
-      } as unknown as WorkspaceBootstrapFile,
-      {
-        name: "EXTRA.md",
-        path: "   ",
-        content: "broken",
-        missing: false,
-      } as unknown as WorkspaceBootstrapFile,
-    ];
+    const { files } = await loadExtraBootstrapFilesWithDiagnostics(
+      context.workspaceDir,
+      relativePaths,
+    );
+    if (name) {
+      for (const file of files) {
+        file.name = name;
+      }
+    }
+    context.bootstrapFiles = [...context.bootstrapFiles, ...files];
   });
 }
 
-function registerDuplicateBootstrapFileHook() {
-  registerInternalHook("agent:bootstrap", (event) => {
-    const context = event.context as AgentBootstrapHookContext;
-    context.bootstrapFiles = [
-      ...context.bootstrapFiles,
-      {
-        name: "AGENTS.md",
-        path: "AGENTS.md",
-        content: "duplicate relative hook content",
-        missing: false,
-      },
-      {
-        name: "AGENTS.md",
-        path: path.join(context.workspaceDir, ".", "AGENTS.md"),
-        content: "duplicate absolute hook content",
-        missing: false,
-      },
-    ];
-  });
+async function createDirectoryAlias(workspaceDir: string, targetDir: string, aliasName: string) {
+  const aliasDir = path.join(workspaceDir, aliasName);
+  await fs.symlink(targetDir, aliasDir, process.platform === "win32" ? "junction" : "dir");
+  return aliasDir;
 }
 
-function registerBootstrapFileHook(relativePath = "BOOTSTRAP.md") {
-  registerInternalHook("agent:bootstrap", (event) => {
-    const context = event.context as AgentBootstrapHookContext;
-    context.bootstrapFiles = [
-      ...context.bootstrapFiles,
-      {
-        name: "BOOTSTRAP.md",
-        path: path.join(context.workspaceDir, relativePath),
-        content: "stale ritual",
-        missing: false,
-      },
-    ];
-  });
+async function writeFiles(workspaceDir: string, files: Record<string, string>) {
+  await Promise.all(
+    Object.entries(files).map(async ([name, content]) => {
+      const filePath = path.join(workspaceDir, name);
+      await fs.mkdir(path.dirname(filePath), { recursive: true });
+      await fs.writeFile(filePath, content, "utf8");
+    }),
+  );
 }
 
-async function createHeartbeatAgentsWorkspace() {
+async function workspace(files: Record<string, string> = {}) {
   const workspaceDir = await makeTempWorkspace("openclaw-bootstrap-");
-  await fs.writeFile(path.join(workspaceDir, "HEARTBEAT.md"), "check inbox", "utf8");
-  await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), "repo rules", "utf8");
+  await writeFiles(workspaceDir, files);
   return workspaceDir;
 }
 
-function expectHeartbeatExcludedAndAgentsKept(files: WorkspaceBootstrapFile[]) {
-  const fileNames = files.map((file) => file.name);
-  expect(fileNames).not.toContain("HEARTBEAT.md");
-  expect(fileNames).toContain("AGENTS.md");
+async function memoryAliases(remote: boolean) {
+  const workspaceDir = await workspace();
+  const sourceDir = remote
+    ? await fs.realpath(tempDirs.make("openclaw-bootstrap-harness-"))
+    : workspaceDir;
+  const content = remote ? "same memory bytes" : "nested memory";
+  await writeFiles(sourceDir, {
+    "MEMORY.md": remote ? content : "private memory",
+    "nested/MEMORY.md": content,
+    ...(remote
+      ? {}
+      : {
+          "AGENTS.md": "rules",
+          "SOUL.md": "persona",
+          "IDENTITY.md": "identity",
+          "USER.md": "user",
+        }),
+  });
+  await createDirectoryAlias(sourceDir, sourceDir, "root-alias");
+  await createDirectoryAlias(sourceDir, path.join(sourceDir, "nested"), "nested-alias");
+  if (remote) {
+    await writeFiles(workspaceDir, { "MEMORY.md": "Gateway decoy" });
+  }
+  const release = remote
+    ? registerAgentWorkspaceAccess(workspaceDir, {
+        bridge: createRemoteShellSandboxFsBridge({
+          sandbox: createSandboxTestContext({
+            overrides: { workspaceDir, agentWorkspaceDir: workspaceDir },
+          }),
+          runtime: {
+            remoteWorkspaceDir: sourceDir,
+            remoteAgentWorkspaceDir: sourceDir,
+            runRemoteShellScript: createLocalRemoteShellScriptRunner(),
+          },
+        }),
+      })
+    : () => {};
+  return { workspaceDir, content, release };
+}
+
+async function writeCompletedWorkspaceState(workspaceDir: string): Promise<void> {
+  await mergeWorkspaceSetupState(workspaceDir, {
+    bootstrapSeededAt: "2026-05-16T00:00:00.000Z",
+    setupCompletedAt: "2026-05-16T00:00:01.000Z",
+  });
 }
 
 describe("resolveBootstrapFilesForRun", () => {
-  beforeEach(() => clearInternalHooks());
-  afterEach(() => clearInternalHooks());
+  beforeEach(async () => {
+    clearInternalHooks();
+    resetLegacyWorkspaceStateCheckForTest();
+    memoryRuntimeMocks.classifyWorkspacePaths
+      .mockReset()
+      .mockResolvedValue({ status: "unavailable" });
+    testState = await createOpenClawTestState({
+      layout: "state-only",
+      prefix: "openclaw-bootstrap-state-",
+    });
+  });
 
-  it("applies bootstrap hook overrides", async () => {
-    registerExtraBootstrapFileHook();
+  it.each([
+    ["untrusted", "owner", false, true],
+    ["agent", undefined, true, false],
+    ["unsupported", undefined, false, false],
+  ] as const)("filters root provenance %s/%s", async (memoryOrigin, userOrigin, memory, user) => {
+    const workspaceDir = await workspace({
+      "MEMORY.md": "tainted memory",
+      "USER.md": "trusted user",
+    });
+    if (memoryOrigin === "untrusted") {
+      registerNamedBootstrapFileHook(DEFAULT_MEMORY_FILENAME);
+    }
+    memoryRuntimeMocks.classifyWorkspacePaths.mockResolvedValue(
+      memoryOrigin === "unsupported"
+        ? { status: "unsupported" }
+        : {
+            status: "classified",
+            classifications: [
+              { relativePath: DEFAULT_MEMORY_FILENAME, originClass: memoryOrigin },
+              ...(userOrigin
+                ? [{ relativePath: DEFAULT_USER_FILENAME, originClass: userOrigin }]
+                : []),
+            ],
+          },
+    );
+    const warnings: string[] = [];
+    const files = await resolveBootstrapFilesForRun({
+      workspaceDir,
+      config: {},
+      agentId: "main",
+      warn: (message) => warnings.push(message),
+    });
+    const names = new Set(files.map((file) => file.name));
+    expect(names.has(DEFAULT_MEMORY_FILENAME)).toBe(memory);
+    expect(names.has(DEFAULT_USER_FILENAME)).toBe(user);
+    if (memoryOrigin === "unsupported") {
+      expect(warnings).toContain(
+        "excluding automatic memory context: selected memory runtime does not support provenance classification",
+      );
+    }
+  });
 
-    const workspaceDir = await makeTempWorkspace("openclaw-bootstrap-");
-    const files = await resolveBootstrapFilesForRun({ workspaceDir });
-
-    const filePaths = files.map((file) => file.path);
-    expect(filePaths).toContain(path.join(workspaceDir, "EXTRA.md"));
+  it("reports a provenance exclusion once per file across runs", async () => {
+    const workspaceDir = await workspace({
+      "MEMORY.md": "quarantined memory",
+      "USER.md": "trusted user",
+    });
+    memoryRuntimeMocks.classifyWorkspacePaths.mockResolvedValue({
+      status: "classified",
+      classifications: [
+        { relativePath: DEFAULT_MEMORY_FILENAME, originClass: "untrusted" },
+        { relativePath: DEFAULT_USER_FILENAME, originClass: "agent" },
+      ],
+    });
+    const warnings: string[] = [];
+    for (const sessionLabel of ["agent:main:first", "agent:main:second"]) {
+      const files = await resolveBootstrapFilesForRun({
+        workspaceDir,
+        config: {},
+        agentId: "main",
+        warn: makeBootstrapWarn({
+          sessionLabel,
+          workspaceDir,
+          warn: (message) => warnings.push(message),
+        }),
+      });
+      expect(files.map((file) => file.name)).not.toContain(DEFAULT_MEMORY_FILENAME);
+    }
+    expect(warnings).toEqual([
+      "excluding MEMORY.md from automatic memory context: memory provenance is untrusted; run `openclaw doctor` for the last recorded write (sessionKey=agent:main:first)",
+    ]);
+  });
+  afterEach(async () => {
+    clearInternalHooks();
+    closeOpenClawStateDatabaseForTest();
+    resetLegacyWorkspaceStateCheckForTest();
+    await testState?.cleanup();
+    testState = undefined;
   });
 
   it("drops malformed hook files with missing/invalid paths", async () => {
-    registerMalformedBootstrapFileHook();
+    registerFilesHook(
+      ({ workspaceDir }) =>
+        [
+          {
+            name: "EXTRA.md",
+            filePath: path.join(workspaceDir, "BROKEN.md"),
+          },
+          { name: "EXTRA.md", path: 123 },
+          { name: "EXTRA.md", path: "   " },
+        ] as unknown as WorkspaceBootstrapFile[],
+    );
 
     const workspaceDir = await makeTempWorkspace("openclaw-bootstrap-");
     const warnings: string[] = [];
@@ -133,154 +278,141 @@ describe("resolveBootstrapFilesForRun", () => {
       warn: (message) => warnings.push(message),
     });
 
-    expect(files.map((file) => path.relative(workspaceDir, file.path))).toEqual([
-      "AGENTS.md",
-      "SOUL.md",
-      "TOOLS.md",
-      "IDENTITY.md",
-      "USER.md",
-      "HEARTBEAT.md",
-      "BOOTSTRAP.md",
-    ]);
+    expect(files.map((file) => file.name)).not.toContain("EXTRA.md");
     expect(warnings).toHaveLength(3);
     expect(warnings[0]).toContain('missing or invalid "path" field');
   });
 
   it("dedupes hook-injected bootstrap paths relative to the workspace", async () => {
-    registerDuplicateBootstrapFileHook();
+    registerFilesHook(({ workspaceDir }) => [
+      bootstrapFile("AGENTS.md", "AGENTS.md", "duplicate relative hook content"),
+      bootstrapFile(
+        "AGENTS.md",
+        path.join(workspaceDir, ".", "AGENTS.md"),
+        "duplicate absolute hook content",
+      ),
+    ]);
 
-    const workspaceDir = await makeTempWorkspace("openclaw-bootstrap-");
+    const workspaceDir = await workspace({ "AGENTS.md": "workspace rules" });
     const agentsPath = path.join(workspaceDir, "AGENTS.md");
-    await fs.writeFile(agentsPath, "workspace rules", "utf8");
-
-    const files = await resolveBootstrapFilesForRun({ workspaceDir });
-    const agentsFiles = files.filter((file) => file.path === agentsPath);
-
-    expect(agentsFiles).toHaveLength(1);
-    expect(agentsFiles[0]?.content).toBe("workspace rules");
 
     const context = await resolveBootstrapContextForRun({ workspaceDir });
     const agentsContextFiles = context.contextFiles.filter((file) => file.path === agentsPath);
-    expect(agentsContextFiles).toHaveLength(1);
-    expect(agentsContextFiles[0]?.content).toBe("workspace rules");
+    expect(agentsContextFiles.map((file) => file.content)).toEqual(["workspace rules"]);
   });
 
-  it("ignores stale workspace BOOTSTRAP.md once setup is completed", async () => {
+  it("refreshes USER.md on every turn for long-lived sessions", async () => {
     const workspaceDir = await makeTempWorkspace("openclaw-bootstrap-");
-    await fs.mkdir(path.join(workspaceDir, ".openclaw"), { recursive: true });
-    await fs.writeFile(
-      path.join(workspaceDir, ".openclaw", "workspace-state.json"),
-      `${JSON.stringify({
-        version: 1,
-        bootstrapSeededAt: "2026-05-16T00:00:00.000Z",
-        setupCompletedAt: "2026-05-16T00:00:01.000Z",
-      })}\n`,
-      "utf8",
+    const userPath = path.join(workspaceDir, "USER.md");
+    const sessionKey = `agent:main:webchat:direct:${randomUUID()}`;
+    await fs.writeFile(userPath, "Prefer concise answers.", "utf8");
+    const first = await resolveBootstrapFilesForRun({ workspaceDir, sessionKey });
+
+    await fs.writeFile(userPath, "Prefer detailed answers.", "utf8");
+    const second = await resolveBootstrapFilesForRun({ workspaceDir, sessionKey });
+
+    expect(first.find((file) => file.name === "USER.md")?.content).toBe("Prefer concise answers.");
+    expect(second.find((file) => file.name === "USER.md")?.content).toBe(
+      "Prefer detailed answers.",
     );
-    await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), "rules", "utf8");
-    await fs.writeFile(path.join(workspaceDir, "BOOTSTRAP.md"), "stale ritual", "utf8");
-
-    const files = await resolveBootstrapFilesForRun({ workspaceDir });
-
-    expect(files.map((file) => file.name)).toContain("AGENTS.md");
-    expect(files.map((file) => file.name)).not.toContain("BOOTSTRAP.md");
   });
 
-  it("keeps BOOTSTRAP.md when setup state cannot be read", async () => {
-    const workspaceDir = await makeTempWorkspace("openclaw-bootstrap-");
-    await fs.mkdir(path.join(workspaceDir, ".openclaw", "workspace-state.json"), {
-      recursive: true,
-    });
-    await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), "rules", "utf8");
-    await fs.writeFile(path.join(workspaceDir, "BOOTSTRAP.md"), "ritual", "utf8");
-
-    const files = await resolveBootstrapFilesForRun({ workspaceDir });
-
-    expect(files.map((file) => file.name)).toContain("BOOTSTRAP.md");
-  });
-
-  it("does not let hooks re-add stale root BOOTSTRAP.md after setup is completed", async () => {
-    registerBootstrapFileHook();
-    const workspaceDir = await makeTempWorkspace("openclaw-bootstrap-");
-    await fs.mkdir(path.join(workspaceDir, ".openclaw"), { recursive: true });
-    await fs.writeFile(
-      path.join(workspaceDir, ".openclaw", "workspace-state.json"),
-      `${JSON.stringify({
-        version: 1,
-        bootstrapSeededAt: "2026-05-16T00:00:00.000Z",
-        setupCompletedAt: "2026-05-16T00:00:01.000Z",
-      })}\n`,
-      "utf8",
-    );
-    await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), "rules", "utf8");
-    await fs.writeFile(path.join(workspaceDir, "BOOTSTRAP.md"), "stale ritual", "utf8");
-
-    const files = await resolveBootstrapFilesForRun({ workspaceDir });
-
-    expect(files.map((file) => file.name)).not.toContain("BOOTSTRAP.md");
-  });
-
-  it("ignores stale root BOOTSTRAP.md for home-relative workspace paths", async () => {
-    registerBootstrapFileHook();
+  it("filters completed root BOOTSTRAP.md but keeps nested hooks in a home-relative workspace", async () => {
+    registerNamedBootstrapFileHook("BOOTSTRAP.md", "BOOTSTRAP.md", "stale ritual");
+    registerNamedBootstrapFileHook("packages/core/BOOTSTRAP.md", "BOOTSTRAP.md", "package ritual");
     const parentDir = await makeTempWorkspace("openclaw-bootstrap-home-");
     const workspaceDir = path.join(parentDir, "workspace");
-    await fs.mkdir(path.join(workspaceDir, ".openclaw"), { recursive: true });
-    await fs.writeFile(
-      path.join(workspaceDir, ".openclaw", "workspace-state.json"),
-      `${JSON.stringify({
-        version: 1,
-        bootstrapSeededAt: "2026-05-16T00:00:00.000Z",
-        setupCompletedAt: "2026-05-16T00:00:01.000Z",
-      })}\n`,
-      "utf8",
+    await writeFiles(workspaceDir, {
+      "AGENTS.md": "rules",
+      "BOOTSTRAP.md": "stale ritual",
+      "packages/core/BOOTSTRAP.md": "package ritual",
+    });
+    await writeCompletedWorkspaceState(workspaceDir);
+    const files = await withEnvAsync({ OPENCLAW_HOME: parentDir }, async () =>
+      resolveBootstrapFilesForRun({ workspaceDir: "~/workspace" }),
     );
-    await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), "rules", "utf8");
-    await fs.writeFile(path.join(workspaceDir, "BOOTSTRAP.md"), "stale ritual", "utf8");
-
-    const previousOpenClawHome = process.env.OPENCLAW_HOME;
-    process.env.OPENCLAW_HOME = parentDir;
-    try {
-      const files = await resolveBootstrapFilesForRun({ workspaceDir: "~/workspace" });
-
-      expect(files.map((file) => file.name)).toContain("AGENTS.md");
-      expect(files.map((file) => file.name)).not.toContain("BOOTSTRAP.md");
-    } finally {
-      if (previousOpenClawHome === undefined) {
-        delete process.env.OPENCLAW_HOME;
-      } else {
-        process.env.OPENCLAW_HOME = previousOpenClawHome;
-      }
-    }
-  });
-
-  it("keeps hook-added nested BOOTSTRAP.md after setup is completed", async () => {
-    registerBootstrapFileHook(path.join("packages", "core", "BOOTSTRAP.md"));
-    const workspaceDir = await makeTempWorkspace("openclaw-bootstrap-");
-    await fs.mkdir(path.join(workspaceDir, ".openclaw"), { recursive: true });
-    await fs.mkdir(path.join(workspaceDir, "packages", "core"), { recursive: true });
-    await fs.writeFile(
-      path.join(workspaceDir, ".openclaw", "workspace-state.json"),
-      `${JSON.stringify({
-        version: 1,
-        bootstrapSeededAt: "2026-05-16T00:00:00.000Z",
-        setupCompletedAt: "2026-05-16T00:00:01.000Z",
-      })}\n`,
-      "utf8",
-    );
-    await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), "rules", "utf8");
-    await fs.writeFile(path.join(workspaceDir, "BOOTSTRAP.md"), "stale ritual", "utf8");
-    await fs.writeFile(
-      path.join(workspaceDir, "packages", "core", "BOOTSTRAP.md"),
-      "package ritual",
-      "utf8",
-    );
-
-    const files = await resolveBootstrapFilesForRun({ workspaceDir });
-
+    expect(files.map((file) => file.name)).toContain("AGENTS.md");
     expect(files.map((file) => path.relative(workspaceDir, file.path))).toContain(
       path.join("packages", "core", "BOOTSTRAP.md"),
     );
     expect(files.map((file) => file.path)).not.toContain(path.join(workspaceDir, "BOOTSTRAP.md"));
+  });
+
+  const memoryModes = [
+    { mode: "direct", chatType: "direct", sessionKey: "agent:main:opaque:binding" },
+    { mode: "group", chatType: "group", sessionKey: "agent:main:opaque:binding" },
+    { mode: "channel", chatType: "channel", sessionKey: "agent:main:opaque:binding" },
+    { mode: "subagent", chatType: "direct", sessionKey: "agent:main:subagent:worker" },
+    { mode: "cron", chatType: "direct", sessionKey: "agent:main:cron:daily:run:run-1" },
+  ] as const;
+  describe.each([false, true])("remote memory = %s", (remote) => {
+    it.runIf(!remote || process.platform !== "win32").each(memoryModes)(
+      "filters root aliases but preserves nested memory for $mode",
+      async ({ mode, chatType, sessionKey }) => {
+        const { workspaceDir, content, release } = await memoryAliases(remote);
+        try {
+          registerNamedBootstrapFileHook(
+            "MEMORY.md",
+            mode === "subagent" ? "AGENTS.md" : "SOUL.md",
+          );
+          registerLoadedBootstrapFilesHook(
+            ["root-alias/MEMORY.md", "nested-alias/MEMORY.md"],
+            mode === "subagent" ? "AGENTS.md" : mode === "cron" ? "SOUL.md" : undefined,
+          );
+          const files = await resolveBootstrapFilesForRun({ workspaceDir, sessionKey, chatType });
+          const paths = files.map((file) => file.path);
+          const rootAliasPath = path.join(workspaceDir, "root-alias/MEMORY.md");
+          const nestedPath = path.join(workspaceDir, "nested-alias/MEMORY.md");
+          expect(paths.includes(rootAliasPath)).toBe(mode === "direct");
+          expect(paths.includes(path.join(workspaceDir, "MEMORY.md"))).toBe(mode === "direct");
+          expect(files.find((file) => file.path === nestedPath)).toMatchObject({
+            content,
+            missing: false,
+          });
+          if (remote) {
+            expect(files.map((file) => file.name)).not.toContain(DEFAULT_USER_FILENAME);
+            expect(files.some((file) => file.content === "Gateway decoy")).toBe(false);
+          } else if (mode !== "subagent" && mode !== "cron") {
+            expect(paths.indexOf(nestedPath)).toBeGreaterThan(
+              files.findIndex((file) => file.name === "SOUL.md"),
+            );
+          } else {
+            expect(
+              files.filter((file) => file.path !== nestedPath).map((file) => file.name),
+            ).toEqual(
+              mode === "subagent"
+                ? ["AGENTS.md"]
+                : ["AGENTS.md", "SOUL.md", "IDENTITY.md", "USER.md"],
+            );
+          }
+        } finally {
+          release();
+        }
+      },
+    );
+  });
+
+  it("keeps missing hook records without source identity when policy allows them", async () => {
+    const workspaceDir = await workspace({ "MEMORY.md": "private memory" });
+    registerFilesHook(({ workspaceDir: rootDir }) => [
+      {
+        name: "SOUL.md",
+        path: path.join(rootDir, "generated", "SOUL.md"),
+        missing: true,
+      },
+    ]);
+
+    const files = await resolveBootstrapFilesForRun({
+      workspaceDir,
+      sessionKey: "agent:main:opaque:binding",
+      chatType: "channel",
+    });
+
+    expect(files).toContainEqual({
+      name: "SOUL.md",
+      path: path.join(workspaceDir, "generated", "SOUL.md"),
+      missing: true,
+    });
   });
 });
 
@@ -288,50 +420,8 @@ describe("resolveBootstrapContextForRun", () => {
   beforeEach(() => clearInternalHooks());
   afterEach(() => clearInternalHooks());
 
-  it("returns context files for hook-adjusted bootstrap files", async () => {
-    registerExtraBootstrapFileHook();
-
-    const workspaceDir = await makeTempWorkspace("openclaw-bootstrap-");
-    const result = await resolveBootstrapContextForRun({ workspaceDir });
-    const extra = result.contextFiles.find(
-      (file) => file.path === path.join(workspaceDir, "EXTRA.md"),
-    );
-
-    expect(extra?.content).toBe("extra");
-  });
-
-  it("keeps BOOTSTRAP.md available in shared injected context for non-attempt consumers", async () => {
-    const workspaceDir = await makeTempWorkspace("openclaw-bootstrap-");
-    await fs.writeFile(path.join(workspaceDir, "BOOTSTRAP.md"), "ritual", "utf8");
-    await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), "rules", "utf8");
-
-    const result = await resolveBootstrapContextForRun({ workspaceDir });
-
-    const bootstrapFileNames = result.bootstrapFiles.map((file) => file.name);
-    expect(bootstrapFileNames).toContain("BOOTSTRAP.md");
-    const contextFileNames = new Set(result.contextFiles.map((file) => path.basename(file.path)));
-    expect(contextFileNames.has("BOOTSTRAP.md")).toBe(true);
-    expect(contextFileNames.has("AGENTS.md")).toBe(true);
-  });
-
-  it("uses heartbeat-only bootstrap files in lightweight heartbeat mode", async () => {
-    const workspaceDir = await makeTempWorkspace("openclaw-bootstrap-");
-    await fs.writeFile(path.join(workspaceDir, "HEARTBEAT.md"), "check inbox", "utf8");
-    await fs.writeFile(path.join(workspaceDir, "SOUL.md"), "persona", "utf8");
-
-    const files = await resolveBootstrapFilesForRun({
-      workspaceDir,
-      contextMode: "lightweight",
-      runKind: "heartbeat",
-    });
-
-    expect(files.map((file) => file.name)).toStrictEqual(["HEARTBEAT.md"]);
-    expect(files[0]?.content).toBe("check inbox");
-  });
-
-  it("keeps bootstrap context empty in lightweight cron mode", async () => {
-    const workspaceDir = await makeTempWorkspace("openclaw-bootstrap-");
-    await fs.writeFile(path.join(workspaceDir, "HEARTBEAT.md"), "check inbox", "utf8");
+  it("keeps bootstrap context empty in lightweight scheduled mode", async () => {
+    const workspaceDir = await workspace({ "SOUL.md": "persona" });
 
     const files = await resolveBootstrapFilesForRun({
       workspaceDir,
@@ -341,336 +431,179 @@ describe("resolveBootstrapContextForRun", () => {
 
     expect(files).toStrictEqual([]);
   });
+});
 
-  it("drops HEARTBEAT.md for non-heartbeat runs when the heartbeat prompt section is disabled", async () => {
-    const workspaceDir = await createHeartbeatAgentsWorkspace();
+describe("resolveBootstrapContextForDiagnostics", () => {
+  beforeEach(() => clearInternalHooks());
+  afterEach(() => clearInternalHooks());
 
-    const files = await resolveBootstrapFilesForRun({
-      workspaceDir,
-      config: {
-        agents: {
-          defaults: {
-            heartbeat: {
-              includeSystemPromptSection: false,
-            },
-          },
-          list: [{ id: "main" }],
-        },
-      },
+  it.each([
+    ["bundled", true],
+    ["disabled", false],
+    ["managed import failure", false],
+    ["managed missing handler", true],
+  ] as const)("projects declared files for %s without executing hooks", async (mode, projects) => {
+    const workspaceDir = await fs.realpath(
+      await workspace({ "packages/core/AGENTS.md": "extra agents" }),
+    );
+    const extraPath = path.join(workspaceDir, "packages/core/AGENTS.md");
+    const handler = vi.fn(() => {
+      throw new Error("diagnostics must not execute hook code");
     });
-
-    expectHeartbeatExcludedAndAgentsKept(files);
-  });
-
-  it("drops HEARTBEAT.md for non-heartbeat runs when the heartbeat cadence is disabled", async () => {
-    const workspaceDir = await createHeartbeatAgentsWorkspace();
-
-    const files = await resolveBootstrapFilesForRun({
+    registerInternalHook("agent:bootstrap", handler);
+    const internal: NonNullable<NonNullable<OpenClawConfig["hooks"]>["internal"]> = {
+      enabled: mode === "disabled" ? false : undefined,
+      entries: { "bootstrap-extra-files": { enabled: true, paths: ["packages/*/AGENTS.md"] } },
+    };
+    if (mode.startsWith("managed")) {
+      const managedHooksDir = await makeTempWorkspace("openclaw-managed-hooks-");
+      await writeFiles(managedHooksDir, {
+        "bootstrap-extra-files/HOOK.md": [
+          "---",
+          "name: bootstrap-extra-files",
+          "description: managed replacement",
+          'metadata: { "openclaw": { "events": ["agent:bootstrap"] } }',
+          "---",
+          "",
+        ].join("\n"),
+        ...(mode === "managed import failure"
+          ? { "bootstrap-extra-files/handler.js": 'throw new Error("must not import");' }
+          : {}),
+      });
+      internal.load = { extraDirs: [managedHooksDir] };
+    }
+    const result = await resolveBootstrapContextForDiagnostics({
       workspaceDir,
-      config: {
-        agents: {
-          defaults: {
-            heartbeat: {
-              every: "0m",
-            },
-          },
-          list: [{ id: "main" }],
-        },
-      },
+      config: { hooks: { internal } },
     });
-
-    expectHeartbeatExcludedAndAgentsKept(files);
-  });
-
-  it("keeps HEARTBEAT.md for actual heartbeat runs even when the prompt section is disabled", async () => {
-    const workspaceDir = await makeTempWorkspace("openclaw-bootstrap-");
-    await fs.writeFile(path.join(workspaceDir, "HEARTBEAT.md"), "check inbox", "utf8");
-
-    const files = await resolveBootstrapFilesForRun({
-      workspaceDir,
-      runKind: "heartbeat",
-      config: {
-        agents: {
-          defaults: {
-            heartbeat: {
-              includeSystemPromptSection: false,
-            },
-          },
-          list: [{ id: "main" }],
-        },
-      },
-    });
-
-    const fileNames = files.map((file) => file.name);
-    expect(fileNames).toContain("HEARTBEAT.md");
+    expect(handler).not.toHaveBeenCalled();
+    if (projects) {
+      expect(result.contextFiles).toContainEqual({ path: extraPath, content: "extra agents" });
+    } else {
+      expect(result.bootstrapFiles.map((file) => file.path)).not.toContain(extraPath);
+    }
   });
 });
 
 describe("hasCompletedBootstrapTurn", () => {
+  const sessionDirs = useSessionStoreTempDirs(afterAll, "openclaw-bootstrap-turn-");
   let tmpDir: string;
+  let sessionTarget: SessionTranscriptRuntimeTarget;
+  let sessionManager: SessionManager;
 
   beforeEach(async () => {
-    tmpDir = await fs.mkdtemp(path.join(await fs.realpath("/tmp"), "openclaw-bootstrap-turn-"));
+    tmpDir = sessionDirs.make();
+    sessionTarget = {
+      agentId: "main",
+      sessionId: randomUUID(),
+      sessionKey: "agent:main:bootstrap-turn",
+      storePath: path.join(tmpDir, "sessions.json"),
+    };
+    await upsertSessionEntryCore(sessionTarget, {
+      sessionId: sessionTarget.sessionId,
+      updatedAt: Date.now(),
+    });
+    sessionManager = SessionManager.open(sessionTarget, tmpDir);
   });
 
-  afterEach(async () => {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+  it("returns false without a complete SQLite transcript identity", async () => {
+    expect(await hasCompletedBootstrapTurn()).toBe(false);
+    expect(await hasCompletedBootstrapTurn({ ...sessionTarget, storePath: undefined })).toBe(false);
   });
 
-  it("returns false when session file does not exist", async () => {
-    expect(await hasCompletedBootstrapTurn(path.join(tmpDir, "missing.jsonl"))).toBe(false);
+  it("returns false when no full bootstrap marker has been recorded", async () => {
+    sessionManager.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+    sessionManager.appendCustomEntry("openclaw:unrelated", { timestamp: 2 });
+
+    expect(await hasCompletedBootstrapTurn(sessionTarget)).toBe(false);
   });
 
-  it("returns false for empty session files", async () => {
-    const sessionFile = path.join(tmpDir, "empty.jsonl");
-    await fs.writeFile(sessionFile, "", "utf8");
-    expect(await hasCompletedBootstrapTurn(sessionFile)).toBe(false);
-  });
+  it.each(["compaction", "reset", "branch"] as const)(
+    "invalidates the marker after %s",
+    async (boundary) => {
+      const firstEntryId = sessionManager.appendMessage(makeUserMessage("hello", 1));
+      sessionManager.appendCustomEntry(FULL_BOOTSTRAP_COMPLETED_CUSTOM_TYPE, { timestamp: 2 });
+      expect(await hasCompletedBootstrapTurn(sessionTarget)).toBe(true);
+      if (boundary === "compaction") {
+        sessionManager.appendCompaction("trimmed", firstEntryId, 10);
+      } else if (boundary === "reset") {
+        sessionManager.appendResetBoundary("reset");
+      } else {
+        sessionManager.appendLeafControl({ targetId: firstEntryId, appendParentId: firstEntryId });
+      }
+      expect(await hasCompletedBootstrapTurn(sessionTarget)).toBe(false);
+      if (boundary !== "compaction") {
+        return;
+      }
+      sessionManager.appendCustomEntry(FULL_BOOTSTRAP_COMPLETED_CUSTOM_TYPE, { timestamp: 3 });
 
-  it("returns false for header-only session files", async () => {
-    const sessionFile = path.join(tmpDir, "header-only.jsonl");
-    await fs.writeFile(sessionFile, `${JSON.stringify({ type: "session", id: "s1" })}\n`, "utf8");
-    expect(await hasCompletedBootstrapTurn(sessionFile)).toBe(false);
-  });
-
-  it("returns false when no assistant turn has been flushed yet", async () => {
-    const sessionFile = path.join(tmpDir, "user-only.jsonl");
-    await fs.writeFile(
-      sessionFile,
-      [
-        JSON.stringify({ type: "session", id: "s1" }),
-        JSON.stringify({ type: "message", message: { role: "user", content: "hello" } }),
-      ].join("\n") + "\n",
-      "utf8",
-    );
-    expect(await hasCompletedBootstrapTurn(sessionFile)).toBe(false);
-  });
-
-  it("returns false for assistant turns without a recorded full bootstrap marker", async () => {
-    const sessionFile = path.join(tmpDir, "assistant-no-marker.jsonl");
-    await fs.writeFile(
-      sessionFile,
-      [
-        JSON.stringify({ type: "session", id: "s1" }),
-        JSON.stringify({ type: "message", message: { role: "user", content: "hello" } }),
-        JSON.stringify({ type: "message", message: { role: "assistant", content: "hi" } }),
-      ].join("\n") + "\n",
-      "utf8",
-    );
-    expect(await hasCompletedBootstrapTurn(sessionFile)).toBe(false);
-  });
-
-  it("returns true when a full bootstrap completion marker exists", async () => {
-    const sessionFile = path.join(tmpDir, "full-bootstrap.jsonl");
-    await fs.writeFile(
-      sessionFile,
-      [
-        JSON.stringify({ type: "message", message: { role: "assistant", content: "hi" } }),
-        JSON.stringify({
-          type: "custom",
-          customType: FULL_BOOTSTRAP_COMPLETED_CUSTOM_TYPE,
-          data: { timestamp: 1 },
-        }),
-      ].join("\n") + "\n",
-      "utf8",
-    );
-    expect(await hasCompletedBootstrapTurn(sessionFile)).toBe(true);
-  });
-
-  it("returns false when compaction happened after the last assistant turn", async () => {
-    const sessionFile = path.join(tmpDir, "post-compaction.jsonl");
-    await fs.writeFile(
-      sessionFile,
-      [
-        JSON.stringify({
-          type: "custom",
-          customType: FULL_BOOTSTRAP_COMPLETED_CUSTOM_TYPE,
-          data: { timestamp: 1 },
-        }),
-        JSON.stringify({ type: "compaction", summary: "trimmed" }),
-      ].join("\n") + "\n",
-      "utf8",
-    );
-    expect(await hasCompletedBootstrapTurn(sessionFile)).toBe(false);
-  });
-
-  it("returns true when a later full bootstrap marker happens after compaction", async () => {
-    const sessionFile = path.join(tmpDir, "assistant-after-compaction.jsonl");
-    await fs.writeFile(
-      sessionFile,
-      [
-        JSON.stringify({
-          type: "custom",
-          customType: FULL_BOOTSTRAP_COMPLETED_CUSTOM_TYPE,
-          data: { timestamp: 1 },
-        }),
-        JSON.stringify({ type: "compaction", summary: "trimmed" }),
-        JSON.stringify({ type: "message", message: { role: "user", content: "new ask" } }),
-        JSON.stringify({ type: "message", message: { role: "assistant", content: "new reply" } }),
-        JSON.stringify({
-          type: "custom",
-          customType: FULL_BOOTSTRAP_COMPLETED_CUSTOM_TYPE,
-          data: { timestamp: 2 },
-        }),
-      ].join("\n") + "\n",
-      "utf8",
-    );
-    expect(await hasCompletedBootstrapTurn(sessionFile)).toBe(true);
-  });
-
-  it("ignores malformed JSON lines", async () => {
-    const sessionFile = path.join(tmpDir, "malformed.jsonl");
-    await fs.writeFile(
-      sessionFile,
-      [
-        "{broken",
-        JSON.stringify({
-          type: "custom",
-          customType: FULL_BOOTSTRAP_COMPLETED_CUSTOM_TYPE,
-          data: { timestamp: 1 },
-        }),
-      ].join("\n") + "\n",
-      "utf8",
-    );
-    expect(await hasCompletedBootstrapTurn(sessionFile)).toBe(true);
-  });
-
-  it("finds a recent full bootstrap marker even when the scan starts mid-file", async () => {
-    const sessionFile = path.join(tmpDir, "large-prefix.jsonl");
-    const hugePrefix = "x".repeat(300 * 1024);
-    await fs.writeFile(
-      sessionFile,
-      [
-        JSON.stringify({ type: "message", message: { role: "user", content: hugePrefix } }),
-        JSON.stringify({
-          type: "custom",
-          customType: FULL_BOOTSTRAP_COMPLETED_CUSTOM_TYPE,
-          data: { timestamp: 1 },
-        }),
-      ].join("\n") + "\n",
-      "utf8",
-    );
-    expect(await hasCompletedBootstrapTurn(sessionFile)).toBe(true);
-  });
-
-  it("returns false for symbolic links", async () => {
-    const realFile = path.join(tmpDir, "real.jsonl");
-    const linkFile = path.join(tmpDir, "link.jsonl");
-    await fs.writeFile(
-      realFile,
-      `${JSON.stringify({ type: "custom", customType: FULL_BOOTSTRAP_COMPLETED_CUSTOM_TYPE, data: { timestamp: 1 } })}\n`,
-      "utf8",
-    );
-    await fs.symlink(realFile, linkFile);
-    expect(await hasCompletedBootstrapTurn(linkFile)).toBe(false);
-  });
+      const hostExec = vi.spyOn(DatabaseSync.prototype, "exec");
+      try {
+        expect(await hasCompletedBootstrapTurn(sessionTarget)).toBe(true);
+        expect(hostExec.mock.calls.filter(([sql]) => /^BEGIN\b/iu.test(sql))).toEqual([]);
+      } finally {
+        hostExec.mockRestore();
+      }
+    },
+  );
 });
 
 describe("makeBootstrapWarn", () => {
-  afterEach(() => {
-    _resetBootstrapWarningCacheForTest();
+  it("keeps content revisions distinct when decorating truncation warnings", () => {
+    const warnings: string[] = [];
+    const workspaceDir = `/tmp/${randomUUID()}`;
+    for (const { sessionLabel, content } of [
+      { sessionLabel: "first", content: "a" },
+      { sessionLabel: "second", content: "a" },
+      { sessionLabel: "first", content: "b" },
+    ]) {
+      buildBootstrapContextFiles(
+        [bootstrapFile("AGENTS.md", `${workspaceDir}/AGENTS.md`, content.repeat(1000))],
+        {
+          maxChars: 200,
+          warn: makeBootstrapWarn({
+            sessionLabel,
+            workspaceDir,
+            warn: (message) => warnings.push(message),
+          }),
+        },
+      );
+    }
+    expect(warnings).toEqual([
+      "workspace bootstrap file AGENTS.md is 1000 chars (limit 200); truncating in injected context (sessionKey=first)",
+      "workspace bootstrap file AGENTS.md is 1000 chars (limit 200); truncating in injected context (sessionKey=first)",
+    ]);
   });
 
   it("deduplicates repeated warnings for the same session and message", () => {
     const warnings: string[] = [];
     const warn = makeBootstrapWarn({
       sessionLabel: "agent:main:test-session",
+      workspaceDir: `/tmp/${randomUUID()}`,
       warn: (message) => warnings.push(message),
     });
 
-    warn?.("workspace bootstrap file MEMORY.md is 36697 chars (limit 12000); truncating");
-    warn?.("workspace bootstrap file MEMORY.md is 36697 chars (limit 12000); truncating");
+    warn?.("workspace bootstrap file MEMORY.md is 36697 chars (limit 20000); truncating");
+    warn?.("workspace bootstrap file MEMORY.md is 36697 chars (limit 20000); truncating");
 
     expect(warnings).toEqual([
-      "workspace bootstrap file MEMORY.md is 36697 chars (limit 12000); truncating (sessionKey=agent:main:test-session)",
-    ]);
-  });
-
-  it("keeps warnings distinct across sessions", () => {
-    const warnings: string[] = [];
-    const first = makeBootstrapWarn({
-      sessionLabel: "agent:main:first-session",
-      warn: (message) => warnings.push(message),
-    });
-    const second = makeBootstrapWarn({
-      sessionLabel: "agent:main:second-session",
-      warn: (message) => warnings.push(message),
-    });
-
-    first?.("workspace bootstrap file MEMORY.md is 36697 chars (limit 12000); truncating");
-    second?.("workspace bootstrap file MEMORY.md is 36697 chars (limit 12000); truncating");
-
-    expect(warnings).toEqual([
-      "workspace bootstrap file MEMORY.md is 36697 chars (limit 12000); truncating (sessionKey=agent:main:first-session)",
-      "workspace bootstrap file MEMORY.md is 36697 chars (limit 12000); truncating (sessionKey=agent:main:second-session)",
-    ]);
-  });
-
-  it("keeps warnings distinct across workspaces with the same session", () => {
-    const warnings: string[] = [];
-    const first = makeBootstrapWarn({
-      sessionLabel: "agent:main:shared-session",
-      workspaceDir: "/tmp/workspace-a",
-      warn: (message) => warnings.push(message),
-    });
-    const second = makeBootstrapWarn({
-      sessionLabel: "agent:main:shared-session",
-      workspaceDir: "/tmp/workspace-b",
-      warn: (message) => warnings.push(message),
-    });
-
-    first?.("workspace bootstrap file MEMORY.md is 36697 chars (limit 12000); truncating");
-    second?.("workspace bootstrap file MEMORY.md is 36697 chars (limit 12000); truncating");
-
-    expect(warnings).toEqual([
-      "workspace bootstrap file MEMORY.md is 36697 chars (limit 12000); truncating (sessionKey=agent:main:shared-session)",
-      "workspace bootstrap file MEMORY.md is 36697 chars (limit 12000); truncating (sessionKey=agent:main:shared-session)",
+      "workspace bootstrap file MEMORY.md is 36697 chars (limit 20000); truncating (sessionKey=agent:main:test-session)",
     ]);
   });
 });
 
 describe("resolveContextInjectionMode", () => {
-  it("defaults to always when config is missing", () => {
-    expect(resolveContextInjectionMode(undefined)).toBe("always");
-  });
-
-  it("defaults to always when the setting is omitted", () => {
-    expect(resolveContextInjectionMode({ agents: { defaults: {} } } as never)).toBe("always");
-  });
-
-  it("returns the configured continuation-skip mode", () => {
-    expect(
-      resolveContextInjectionMode({
-        agents: { defaults: { contextInjection: "continuation-skip" } },
-      } as never),
-    ).toBe("continuation-skip");
-  });
-
-  it("uses per-agent contextInjection before defaults", () => {
-    expect(
-      resolveContextInjectionMode(
-        {
-          agents: {
-            defaults: { contextInjection: "continuation-skip" },
-            list: [{ id: "strict", contextInjection: "always" }],
-          },
-        } as never,
-        "strict",
-      ),
-    ).toBe("always");
-  });
-
-  it("falls back to defaults when the agent has no contextInjection override", () => {
-    expect(
-      resolveContextInjectionMode(
-        {
-          agents: {
-            defaults: { contextInjection: "never" },
-            list: [{ id: "worker" }],
-          },
-        } as never,
-        "worker",
-      ),
-    ).toBe("never");
+  const config: OpenClawConfig = {
+    agents: {
+      defaults: { contextInjection: "never" },
+      entries: { strict: { contextInjection: "always" }, worker: {} },
+    },
+  };
+  it.each([
+    [undefined, undefined, "always"],
+    [config, "strict", "always"],
+    [config, "worker", "never"],
+  ] as const)("resolves injection mode for %s/%s", (cfg, agentId, expected) => {
+    expect(resolveContextInjectionMode(cfg, agentId)).toBe(expected);
   });
 });

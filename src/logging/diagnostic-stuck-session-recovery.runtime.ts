@@ -1,258 +1,127 @@
-import { resolveEmbeddedSessionLane } from "../agents/pi-embedded-runner/lanes.js";
-import {
-  abortAndDrainEmbeddedPiRun,
-  isEmbeddedPiRunActive,
-  isEmbeddedPiRunHandleActive,
-  resolveActiveEmbeddedRunSessionId,
-  resolveActiveEmbeddedRunHandleSessionId,
-} from "../agents/pi-embedded-runner/runs.js";
-import { getCommandLaneSnapshot, resetCommandLane } from "../process/command-queue.js";
+import { getActiveNativeAttempt } from "../agents/embedded-agent-runner/run-state.js";
+import { reconcileSessionControllerDiagnosticState } from "../sessions/session-controller.state.js";
+import { isIncognitoSessionKey } from "../shared/incognito-session-key.js";
 import { diagnosticLogger as diag } from "./diagnostic-runtime.js";
-import {
-  formatStoppedCronSessionDiagnosticFields,
-  resolveCronSessionDiagnosticContext,
-} from "./diagnostic-session-context.js";
 import {
   formatRecoveryOutcome,
   type StuckSessionRecoveryOutcome,
   type StuckSessionRecoveryRequest,
 } from "./diagnostic-session-recovery.js";
-import { isDiagnosticSessionStateCurrent } from "./diagnostic-session-state.js";
+import { isIncognitoDiagnosticSession } from "./diagnostic-session-state.js";
 
-const STUCK_SESSION_ABORT_SETTLE_MS = 15_000;
-const recoveriesInFlight = new Set<string>();
-
-export type StuckSessionRecoveryParams = StuckSessionRecoveryRequest;
-
-function recoveryKey(params: StuckSessionRecoveryParams): string | undefined {
-  return params.sessionKey?.trim() || params.sessionId?.trim() || undefined;
-}
-
-function formatRecoveryContext(
-  params: StuckSessionRecoveryParams,
-  extra?: { activeSessionId?: string; lane?: string; activeCount?: number; queuedCount?: number },
-): string {
-  const fields = [
-    `sessionId=${params.sessionId ?? extra?.activeSessionId ?? "unknown"}`,
-    `sessionKey=${params.sessionKey ?? "unknown"}`,
-    `age=${Math.round(params.ageMs / 1000)}s`,
-    `queueDepth=${params.queueDepth ?? 0}`,
-  ];
-  if (extra?.activeSessionId) {
-    fields.push(`activeSessionId=${extra.activeSessionId}`);
-  }
-  if (extra?.lane) {
-    fields.push(`lane=${extra.lane}`);
-  }
-  if (extra?.activeCount !== undefined) {
-    fields.push(`laneActive=${extra.activeCount}`);
-  }
-  if (extra?.queuedCount !== undefined) {
-    fields.push(`laneQueued=${extra.queuedCount}`);
-  }
-  return fields.join(" ");
-}
-
+/** Diagnostics may request a tick, but never decide admission, cancel by ID or clear custody. */
 export async function recoverStuckDiagnosticSession(
-  params: StuckSessionRecoveryParams,
+  params: StuckSessionRecoveryRequest,
 ): Promise<StuckSessionRecoveryOutcome> {
-  const key = recoveryKey(params);
-  if (!key || recoveriesInFlight.has(key)) {
-    return {
-      status: "skipped",
-      action: "observe_only",
-      reason: key ? "already_in_flight" : "missing_session_ref",
-      sessionId: params.sessionId,
-      sessionKey: params.sessionKey,
-    };
-  }
-
-  recoveriesInFlight.add(key);
-  try {
-    if (
-      !isDiagnosticSessionStateCurrent({
-        sessionId: params.sessionId,
-        sessionKey: params.sessionKey,
-        generation: params.stateGeneration,
-        state: params.expectedState ?? "processing",
-      })
-    ) {
-      return {
-        status: "skipped",
-        action: "observe_only",
-        reason: "stale_session_state",
-        sessionId: params.sessionId,
-        sessionKey: params.sessionKey,
-      };
+  // Keep privacy after the diagnostic alias retires while recovery loads or runs.
+  const incognito =
+    isIncognitoDiagnosticSession(params) || isIncognitoSessionKey(params.operation?.key);
+  const reportOutcome = (outcome: StuckSessionRecoveryOutcome) => {
+    if (!incognito) {
+      diag.warn("stuck session recovery outcome: " + formatRecoveryOutcome(outcome));
     }
-    const fallbackActiveSessionId =
-      params.sessionId && isEmbeddedPiRunHandleActive(params.sessionId)
-        ? params.sessionId
-        : undefined;
-    let activeSessionId = params.sessionKey
-      ? (resolveActiveEmbeddedRunHandleSessionId(params.sessionKey) ?? fallbackActiveSessionId)
-      : fallbackActiveSessionId;
-    const activeWorkSessionId = params.sessionKey
-      ? (resolveActiveEmbeddedRunSessionId(params.sessionKey) ?? params.sessionId)
-      : params.sessionId;
-    const laneKey = params.sessionKey?.trim() || params.sessionId?.trim();
-    const sessionLane = laneKey ? resolveEmbeddedSessionLane(laneKey) : null;
-    let aborted = false;
-    let drained = true;
-    let forceCleared = false;
-
-    if (activeSessionId) {
-      if (params.allowActiveAbort !== true) {
-        const outcome: StuckSessionRecoveryOutcome = {
-          status: "skipped",
-          action: "observe_only",
-          reason: "active_embedded_run",
-          sessionId: params.sessionId,
-          sessionKey: params.sessionKey,
-          activeSessionId,
-          activeWorkKind: "embedded_run",
-        };
-        diag.warn(
-          `stuck session recovery skipped: ${formatRecoveryContext(params, { activeSessionId })}`,
-        );
-        diag.warn(`stuck session recovery outcome: ${formatRecoveryOutcome(outcome)}`);
-        return outcome;
-      }
-      const result = await abortAndDrainEmbeddedPiRun({
-        sessionId: activeSessionId,
-        sessionKey: params.sessionKey,
-        settleMs: STUCK_SESSION_ABORT_SETTLE_MS,
-        forceClear: true,
-        reason: "stuck_recovery",
+    return outcome;
+  };
+  const operation = params.operation;
+  const base = { sessionId: params.sessionId, sessionKey: params.sessionKey };
+  if (!operation) {
+    const state =
+      params.sessionId && getActiveNativeAttempt(params.sessionId)
+        ? undefined
+        : reconcileSessionControllerDiagnosticState(params);
+    if (state) {
+      return reportOutcome({
+        ...base,
+        status: "noop",
+        action: "reconcile_state",
+        reason: state === "waiting" ? "pending_session_work" : "no_active_work",
       });
-      aborted = result.aborted;
-      drained = result.drained;
-      forceCleared = result.forceCleared;
     }
-
-    if (!activeSessionId && activeWorkSessionId && isEmbeddedPiRunActive(activeWorkSessionId)) {
-      if (params.allowActiveAbort === true) {
-        const result = await abortAndDrainEmbeddedPiRun({
-          sessionId: activeWorkSessionId,
-          sessionKey: params.sessionKey,
-          settleMs: STUCK_SESSION_ABORT_SETTLE_MS,
-          forceClear: true,
-          reason: "stuck_recovery",
-        });
-        aborted = result.aborted;
-        drained = result.drained;
-        forceCleared = result.forceCleared;
-        activeSessionId = activeWorkSessionId;
-      } else {
-        const outcome: StuckSessionRecoveryOutcome = {
-          status: "skipped",
-          action: "keep_lane",
-          reason: "active_reply_work",
-          sessionId: params.sessionId,
-          sessionKey: params.sessionKey,
-          activeSessionId: activeWorkSessionId,
-          activeWorkKind: "embedded_run",
-        };
-        diag.warn(`stuck session recovery outcome: ${formatRecoveryOutcome(outcome)}`);
-        return outcome;
+    return { ...base, status: "skipped", action: "observe_only", reason: "missing_session_ref" };
+  }
+  // Precise semantic cause the recovery acts on (e.g. blocked_tool_call). Commit it
+  // on the controller-owned operation BEFORE the watchdog tick so the controller's
+  // authoritative stall-stop path records it instead of only its mechanical
+  // effect.reason fallback. The controller keeps this value (it writes the fallback
+  // only when the field is still undefined), so the precise cause survives even when
+  // the watchdog returns "blocked" before the post-tick assignment would run.
+  const preciseCause = params.classification?.classification;
+  try {
+    if (preciseCause !== undefined) {
+      operation.recoveryClassification = preciseCause;
+    }
+    const decision = await operation.watchdog.tick();
+    if (decision.action === "observe" && decision.reason === "model_recovery") {
+      // No abort happened; do not leave the precise cause lingering on the operation.
+      if (preciseCause !== undefined) {
+        operation.recoveryClassification = undefined;
       }
+      return reportOutcome({
+        ...base,
+        status: "skipped",
+        action: "keep_lane",
+        reason: "model_attempt_recovery",
+      });
     }
-
-    if (!activeSessionId && sessionLane) {
-      const laneSnapshot = getCommandLaneSnapshot(sessionLane);
-      if (laneSnapshot.activeCount > 0) {
-        const outcome: StuckSessionRecoveryOutcome = {
-          status: "skipped",
-          action: "keep_lane",
-          reason: "active_lane_task",
-          sessionId: params.sessionId,
-          sessionKey: params.sessionKey,
-          lane: sessionLane,
-          activeCount: laneSnapshot.activeCount,
-          queuedCount: laneSnapshot.queuedCount,
-        };
-        diag.warn(`stuck session recovery outcome: ${formatRecoveryOutcome(outcome)}`);
-        return outcome;
-      }
-    }
-
-    const queuedCount = sessionLane ? getCommandLaneSnapshot(sessionLane).queuedCount : 0;
-    const released =
-      sessionLane && (!activeSessionId || !aborted || !drained) ? resetCommandLane(sessionLane) : 0;
-
-    const clearStaleQueuedSession = !aborted && released === 0 && (params.queueDepth ?? 0) > 0;
-
-    if (aborted || forceCleared || released > 0 || clearStaleQueuedSession) {
-      const action = aborted || forceCleared ? "abort_embedded_run" : "release_lane";
-      const stoppedFields = formatStoppedCronSessionDiagnosticFields(
-        resolveCronSessionDiagnosticContext({ sessionKey: params.sessionKey, activeSessionId }),
-      );
-      diag.warn(
-        `stuck session recovery: sessionId=${params.sessionId ?? activeSessionId ?? "unknown"} sessionKey=${
-          params.sessionKey ?? "unknown"
-        } age=${Math.round(params.ageMs / 1000)}s action=${action} aborted=${aborted} drained=${drained} released=${released}${
-          stoppedFields ? ` ${stoppedFields}` : ""
-        }`,
-      );
-      const outcome: StuckSessionRecoveryOutcome =
-        aborted || forceCleared
+    const state = operation.watchdog.snapshot();
+    // Semantic cause the recovery acted on (e.g. blocked_tool_call), falling back
+    // to the watchdog decision reason when no attention classification was supplied.
+    const recoveryReason = params.classification?.classification ?? decision.reason;
+    const outcome: StuckSessionRecoveryOutcome =
+      state.recovery?.status === "settled" && decision.action === "stop"
+        ? {
+            ...base,
+            status: "aborted",
+            action: "abort_embedded_run",
+            aborted: true,
+            drained: true,
+            forceCleared: false,
+            released: 0,
+            reason: recoveryReason,
+          }
+        : decision.action === "blocked" || state.recovery?.status === "blocked"
           ? {
-              status: "aborted",
-              action: "abort_embedded_run",
-              sessionId: params.sessionId,
-              sessionKey: params.sessionKey,
-              activeSessionId,
-              activeWorkKind: "embedded_run",
-              aborted,
-              drained,
-              forceCleared,
-              released,
-              lane: sessionLane ?? undefined,
-              ...(queuedCount > 0 ? { queuedCount } : {}),
+              ...base,
+              status: "failed",
+              action: "none",
+              reason: "exception",
+              error:
+                state.recovery?.error ??
+                "Watchdog cleanup blocked: exact owner retains write-capable work",
             }
           : {
-              status: "released",
-              action: "release_lane",
-              sessionId: params.sessionId,
-              sessionKey: params.sessionKey,
-              released,
-              lane: sessionLane ?? undefined,
+              ...base,
+              status: "skipped",
+              action: "observe_only",
+              reason:
+                state.recovery?.status === "settled" && decision.action === "expire_cleanup"
+                  ? "terminal_outcome_committed"
+                  : !state.current
+                    ? "stale_session_state"
+                    : "active_reply_work",
             };
-      diag.warn(`stuck session recovery outcome: ${formatRecoveryOutcome(outcome)}`);
-      return outcome;
+    // The skipped branch (no abort) must not surface the precise cause; clear it so a
+    // later finalization does not mistake an uninterrupted run for a stalled one.
+    if (outcome.status === "skipped" && preciseCause !== undefined) {
+      operation.recoveryClassification = undefined;
     }
-    const outcome: StuckSessionRecoveryOutcome = {
-      status: "noop",
-      action: "none",
-      reason: "no_active_work",
-      sessionId: params.sessionId,
-      sessionKey: params.sessionKey,
-      lane: sessionLane ?? undefined,
-    };
-    diag.warn(`stuck session recovery outcome: ${formatRecoveryOutcome(outcome)}`);
-    return outcome;
-  } catch (err) {
-    const outcome: StuckSessionRecoveryOutcome = {
+    if (outcome.status === "aborted" && recoveryReason) {
+      // Surface the semantic cause on the controller-owned operation so cron run
+      // finalization can include it in both the run history and the chat alert,
+      // instead of a cause-free literal. No separate diagnostic-owned store needed.
+      // The controller's authoritative stall-stop path (expireOwner -> abortForStall)
+      // already records a mechanical fallback before the abort commits; this overwrites
+      // it with the precise semantic cause supplied by diagnostics when available.
+      operation.recoveryClassification = recoveryReason;
+    }
+    return reportOutcome(outcome);
+  } catch (error) {
+    return reportOutcome({
+      ...base,
       status: "failed",
       action: "none",
       reason: "exception",
-      sessionId: params.sessionId,
-      sessionKey: params.sessionKey,
-      error: String(err),
-    };
-    diag.warn(
-      `stuck session recovery failed: sessionId=${params.sessionId ?? "unknown"} sessionKey=${
-        params.sessionKey ?? "unknown"
-      } err=${String(err)}`,
-    );
-    return outcome;
-  } finally {
-    recoveriesInFlight.delete(key);
+      error: String(error),
+    });
   }
 }
-
-export const __testing = {
-  resetRecoveriesInFlight(): void {
-    recoveriesInFlight.clear();
-  },
-};

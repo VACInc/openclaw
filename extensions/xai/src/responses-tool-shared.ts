@@ -1,162 +1,68 @@
-import type { XaiWebSearchResponse } from "./web-search-response.types.js";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object";
-}
-
-function extractUrlCitations(annotations: unknown): string[] {
-  if (!Array.isArray(annotations)) {
-    return [];
-  }
-  return annotations
-    .filter(
-      (annotation) =>
-        isRecord(annotation) &&
-        annotation.type === "url_citation" &&
-        typeof annotation.url === "string",
-    )
-    .map((annotation) => annotation.url as string);
-}
+import { readProviderJsonObjectResponse } from "openclaw/plugin-sdk/provider-http";
+import {
+  buildResponsesSearchRequest,
+  postTrustedWebToolsJson,
+  type ResponsesSearchResponse,
+} from "openclaw/plugin-sdk/provider-web-search";
+import { normalizeOptionalString as trimString } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { resolveXaiCatalogEntry } from "../model-definitions.js";
+import { isXaiGrokReleaseAtLeast } from "../model-id.js";
+import { applyXaiRuntimeModelCompat } from "../runtime-model-compat.js";
 
 const XAI_RESPONSES_BASE_URL = "https://api.x.ai/v1";
 export const XAI_RESPONSES_ENDPOINT = `${XAI_RESPONSES_BASE_URL}/responses`;
-
-function trimString(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
 
 export function resolveXaiResponsesEndpoint(baseUrl?: unknown): string {
   return `${(trimString(baseUrl) ?? XAI_RESPONSES_BASE_URL).replace(/\/+$/, "")}/responses`;
 }
 
-export function buildXaiResponsesToolBody(params: {
+export function resolveXaiToolDefaultReasoningEffort(
+  model: string,
+  preferred: "none" | "low",
+): "none" | "low" | undefined {
+  // Per-model tool defaults must survive changes to the setup default.
+  return model === "grok-4.3" || isXaiGrokReleaseAtLeast(model, [4, 6]) ? preferred : undefined;
+}
+
+function buildXaiResponsesToolBody(params: {
   model: string;
   inputText: string;
   tools: Array<Record<string, unknown>>;
   maxTurns?: number;
+  reasoningEffort?: "none" | "low" | "medium" | "high";
 }): Record<string, unknown> {
-  return {
-    model: params.model,
-    input: [{ role: "user", content: params.inputText }],
-    tools: params.tools,
-    ...(params.maxTurns ? { max_turns: params.maxTurns } : {}),
-  };
-}
-
-export function extractXaiWebSearchContent(data: XaiWebSearchResponse): {
-  text: string | undefined;
-  annotationCitations: string[];
-} {
-  for (const output of data.output ?? []) {
-    if (!isRecord(output)) {
-      continue;
-    }
-    if (output.type === "message") {
-      const content = Array.isArray(output.content) ? output.content : [];
-      for (const block of content) {
-        if (!isRecord(block)) {
-          continue;
-        }
-        if (block.type === "output_text" && typeof block.text === "string" && block.text) {
-          const urls = extractUrlCitations(block.annotations);
-          return { text: block.text, annotationCitations: [...new Set(urls)] };
-        }
-      }
-    }
-
-    if (output.type === "output_text" && typeof output.text === "string" && output.text) {
-      const urls = extractUrlCitations(output.annotations);
-      return { text: output.text, annotationCitations: [...new Set(urls)] };
-    }
+  const requested = params.reasoningEffort;
+  let reasoningEffort: string | undefined = requested;
+  const model = requested ? resolveXaiCatalogEntry(params.model) : undefined;
+  if (requested && model) {
+    const levels = applyXaiRuntimeModelCompat(model).thinkingLevelMap;
+    const level = requested === "none" ? "off" : requested;
+    // Direct tools must obey the same supported efforts as agent requests.
+    reasoningEffort = levels[level] ?? (level === "off" ? levels.minimal : undefined) ?? undefined;
   }
-
-  return {
-    text: typeof data.output_text === "string" ? data.output_text : undefined,
-    annotationCitations: [],
-  };
+  return buildResponsesSearchRequest({ ...params, reasoningEffort });
 }
 
-export function resolveXaiResponseTextAndCitations(data: XaiWebSearchResponse): {
-  content: string;
-  citations: string[];
-} {
-  const { text, annotationCitations } = extractXaiWebSearchContent(data);
-  return {
-    content: text ?? "No response",
-    citations:
-      Array.isArray(data.citations) && data.citations.length > 0
-        ? data.citations
-        : annotationCitations,
-  };
+export async function requestXaiResponsesTool<T>(
+  params: Parameters<typeof buildXaiResponsesToolBody>[0] & {
+    apiKey: string;
+    endpoint: string;
+    timeoutSeconds: number;
+    errorLabel: string;
+    signal?: AbortSignal;
+  },
+  parseResponse: (data: ResponsesSearchResponse) => T,
+): Promise<T> {
+  return await postTrustedWebToolsJson(
+    {
+      url: params.endpoint,
+      timeoutSeconds: params.timeoutSeconds,
+      apiKey: params.apiKey,
+      ...(params.signal ? { signal: params.signal } : {}),
+      body: buildXaiResponsesToolBody(params),
+      errorLabel: "xAI",
+    },
+    async (response) =>
+      parseResponse(await readProviderJsonObjectResponse(response, params.errorLabel)),
+  );
 }
-
-export function requireXaiResponseTextAndCitations(
-  data: XaiWebSearchResponse,
-  label: string,
-): {
-  content: string;
-  citations: string[];
-} {
-  const { text, annotationCitations } = extractXaiWebSearchContent(data);
-  if (!text) {
-    throw new Error(`${label}: malformed JSON response`);
-  }
-  return {
-    content: text,
-    citations:
-      Array.isArray(data.citations) && data.citations.length > 0
-        ? data.citations
-        : annotationCitations,
-  };
-}
-
-export function resolveXaiResponseTextCitationsAndInline(
-  data: XaiWebSearchResponse,
-  inlineCitationsEnabled: boolean,
-): {
-  content: string;
-  citations: string[];
-  inlineCitations?: XaiWebSearchResponse["inline_citations"];
-} {
-  const { content, citations } = resolveXaiResponseTextAndCitations(data);
-  return {
-    content,
-    citations,
-    inlineCitations:
-      inlineCitationsEnabled && Array.isArray(data.inline_citations)
-        ? data.inline_citations
-        : undefined,
-  };
-}
-
-export function requireXaiResponseTextCitationsAndInline(
-  data: XaiWebSearchResponse,
-  label: string,
-  inlineCitationsEnabled: boolean,
-): {
-  content: string;
-  citations: string[];
-  inlineCitations?: XaiWebSearchResponse["inline_citations"];
-} {
-  const { content, citations } = requireXaiResponseTextAndCitations(data, label);
-  return {
-    content,
-    citations,
-    inlineCitations:
-      inlineCitationsEnabled && Array.isArray(data.inline_citations)
-        ? data.inline_citations
-        : undefined,
-  };
-}
-
-export const __testing = {
-  buildXaiResponsesToolBody,
-  extractXaiWebSearchContent,
-  requireXaiResponseTextCitationsAndInline,
-  requireXaiResponseTextAndCitations,
-  resolveXaiResponseTextCitationsAndInline,
-  resolveXaiResponseTextAndCitations,
-  resolveXaiResponsesEndpoint,
-  XAI_RESPONSES_BASE_URL,
-  XAI_RESPONSES_ENDPOINT,
-} as const;

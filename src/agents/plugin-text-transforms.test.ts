@@ -1,17 +1,9 @@
-import type { StreamFn } from "@earendil-works/pi-agent-core";
-import {
-  createAssistantMessageEventStream,
-  type AssistantMessage,
-  type Context,
-  type Model,
-} from "@earendil-works/pi-ai";
-import { describe, expect, it } from "vitest";
-import {
-  applyPluginTextReplacements,
-  mergePluginTextTransforms,
-  transformStreamContextText,
-  wrapStreamFnTextTransforms,
-} from "./plugin-text-transforms.js";
+import { getRuntimeContextDataRanges, setRuntimeContextDataRanges } from "@openclaw/llm-core/types";
+import type { AssistantMessageEvent, Context, Model, ToolCall } from "openclaw/plugin-sdk/llm";
+import { expect, it } from "vitest";
+import { mergePluginTextTransforms, wrapStreamFnTextTransforms } from "./plugin-text-transforms.js";
+import { makeAgentAssistantMessage } from "./test-helpers/agent-message-fixtures.js";
+import { createQueuedAssistantStream } from "./test-helpers/assistant-event-stream.test-support.js";
 
 const model = {
   api: "openai-responses",
@@ -19,65 +11,62 @@ const model = {
   id: "test-model",
 } as Model<"openai-responses">;
 
-function makeAssistantMessage(text: string): AssistantMessage {
-  return {
-    role: "assistant",
-    content: [{ type: "text", text }],
-    stopReason: "stop",
-    api: "openai-responses",
+function makeAssistantMessage(content: string | ToolCall) {
+  return makeAgentAssistantMessage({
+    content: typeof content === "string" ? [{ type: "text", text: content }] : [content],
+    stopReason: typeof content === "string" ? "stop" : "toolUse",
     provider: "test",
-    model: "test-model",
-    usage: {
-      input: 1,
-      output: 1,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: 2,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-    },
-    timestamp: 0,
-  };
+  });
+}
+function toolCall(name: string, args: ToolCall["arguments"]): ToolCall {
+  return { type: "toolCall", id: name, name, arguments: args };
 }
 
-describe("plugin text transforms", () => {
-  it("merges registered transform groups in order", () => {
-    const merged = mergePluginTextTransforms(
-      { input: [{ from: /red basket/g, to: "blue basket" }] },
-      { output: [{ from: /blue basket/g, to: "red basket" }] },
-      { input: [{ from: /paper ticket/g, to: "digital ticket" }] },
-    );
+async function runTransform(
+  transforms: Omit<Parameters<typeof wrapStreamFnTextTransforms>[0], "streamFn">,
+  context: Context,
+  sourceEvents: AssistantMessageEvent[],
+) {
+  let input: Context | undefined;
+  const stream = await wrapStreamFnTextTransforms({
+    ...transforms,
+    streamFn: (_model, prepared) => {
+      input = prepared;
+      return createQueuedAssistantStream((push) => sourceEvents.forEach(push));
+    },
+  })(model, context);
+  const events = [];
+  for await (const event of stream) {
+    events.push(event);
+  }
+  return { input, events, result: await stream.result() };
+}
 
-    expect(merged).toStrictEqual({
-      input: [
-        { from: /red basket/g, to: "blue basket" },
-        { from: /paper ticket/g, to: "digital ticket" },
-      ],
-      output: [{ from: /blue basket/g, to: "red basket" }],
-    });
-    expect(applyPluginTextReplacements("red basket paper ticket", merged?.input)).toBe(
-      "blue basket digital ticket",
-    );
-  });
-
-  it("applies ordered string and regexp replacements", () => {
-    expect(
-      applyPluginTextReplacements("paper ticket on the left shelf", [
-        { from: /paper ticket/g, to: "digital ticket" },
-        { from: /left shelf/g, to: "right shelf" },
-        { from: "digital ticket", to: "counter receipt" },
-      ]),
-    ).toBe("counter receipt on the right shelf");
-  });
-
-  it("rewrites system prompt and message text content before transport", () => {
-    const context = transformStreamContextText(
+it.each([undefined, false])(
+  "transforms transport text with system prompt option %s",
+  async (transformSystemPrompt) => {
+    const { input, events, result } = await runTransform(
       {
-        systemPrompt: "Use orchid mailbox inside north tower",
+        ...mergePluginTextTransforms(
+          { input: [{ from: /red basket/g, to: "paper ticket" }] },
+          {
+            input: [{ from: "paper ticket", to: "blue basket" }],
+            output: [
+              { from: /blue basket/g, to: "red basket" },
+              { from: /right shelf/g, to: "left shelf" },
+            ],
+          },
+        ),
+        transformSystemPrompt,
+      },
+      {
+        systemPrompt: "Use red basket",
         messages: [
+          { role: "user", content: "Use red basket" },
           {
             role: "user",
             content: [
-              { type: "text", text: "Please use the red basket" },
+              { type: "text", text: "Use red basket" },
               { type: "image", url: "data:image/png;base64,abc" },
             ],
           },
@@ -85,79 +74,99 @@ describe("plugin text transforms", () => {
       } as Context,
       [
         {
-          from: /orchid mailbox/g,
-          to: "pine mailbox",
-        },
-        { from: /red basket/g, to: "blue basket" },
-      ],
-    ) as unknown as { systemPrompt: string; messages: Array<{ content: unknown[] }> };
-
-    expect(context.systemPrompt).toBe("Use pine mailbox inside north tower");
-    const textContent = context.messages[0]?.content[0] as
-      | { type?: string; text?: string }
-      | undefined;
-    expect(textContent?.type).toBe("text");
-    expect(textContent?.text).toBe("Please use the blue basket");
-    const imageContent = context.messages[0]?.content[1] as
-      | { type?: string; url?: string }
-      | undefined;
-    expect(imageContent?.type).toBe("image");
-    expect(imageContent?.url).toBe("data:image/png;base64,abc");
-  });
-
-  it("wraps stream functions with inbound and outbound replacements", async () => {
-    let capturedContext: Context | undefined;
-    const baseStreamFn: StreamFn = (_model, context) => {
-      capturedContext = context;
-      const stream = createAssistantMessageEventStream();
-      queueMicrotask(() => {
-        const partial = makeAssistantMessage("blue basket on the right shelf");
-        stream.push({
           type: "text_delta",
           contentIndex: 0,
           delta: "blue basket on the right shelf",
-          partial,
-        });
-        stream.push({
+          partial: makeAssistantMessage("blue basket on the right shelf"),
+        },
+        {
           type: "done",
           reason: "stop",
           message: makeAssistantMessage("final blue basket on the right shelf"),
-        });
-        stream.end();
-      });
-      return stream;
-    };
-
-    const wrapped = wrapStreamFnTextTransforms({
-      streamFn: baseStreamFn,
-      input: [{ from: /red basket/g, to: "blue basket" }],
-      output: [
-        { from: /blue basket/g, to: "red basket" },
-        { from: /right shelf/g, to: "left shelf" },
+        },
       ],
-      transformSystemPrompt: false,
-    });
-    const stream = await Promise.resolve(
-      wrapped(
-        model,
-        {
-          systemPrompt: "Keep red basket untouched here",
-          messages: [{ role: "user", content: "Use red basket" }],
-        } as Context,
-        undefined,
-      ),
     );
-    const events = [];
-    for await (const event of stream) {
-      events.push(event);
-    }
-    const result = await stream.result();
 
-    expect(capturedContext?.systemPrompt).toBe("Keep red basket untouched here");
-    expect(capturedContext?.messages).toEqual([{ role: "user", content: "Use blue basket" }]);
-    const firstEvent = events[0] as { type?: string; delta?: string } | undefined;
-    expect(firstEvent?.type).toBe("text_delta");
-    expect(firstEvent?.delta).toBe("red basket on the left shelf");
+    expect(input?.systemPrompt).toBe(
+      transformSystemPrompt === false ? "Use red basket" : "Use blue basket",
+    );
+    expect(input?.messages).toEqual([
+      { role: "user", content: "Use blue basket" },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Use blue basket" },
+          { type: "image", url: "data:image/png;base64,abc" },
+        ],
+      },
+    ]);
+    expect(events[0]).toMatchObject({ type: "text_delta", delta: "red basket on the left shelf" });
     expect(result.content).toEqual([{ type: "text", text: "final red basket on the left shelf" }]);
+  },
+);
+
+it("omits a mixed replacement without losing the next independently labelled quote", async () => {
+  const text = 'Keep: "first" and "second".';
+  const message = { role: "user" as const, timestamp: 0, content: text };
+  const ranges = ['"first"', '"second"'].map((quote) => ({
+    start: text.indexOf(quote),
+    end: text.indexOf(quote) + quote.length,
+  }));
+  setRuntimeContextDataRanges(message, ranges);
+  const { input } = await runTransform(
+    { input: [{ from: /: "first"/, to: ": rewritten" }] },
+    { messages: [message] },
+    [{ type: "done", reason: "stop", message: makeAssistantMessage("ok") }],
+  );
+  const row = input?.messages[0];
+  if (row?.role !== "user" || typeof row.content !== "string") {
+    throw new Error("expected the rewritten carrier");
+  }
+  const rewritten = row.content;
+  expect(rewritten).toBe('Keep: rewritten and "second".');
+  expect(
+    getRuntimeContextDataRanges(row)?.map(({ start, end }) => rewritten.slice(start, end)),
+  ).toEqual(['"second"']);
+  expect(getRuntimeContextDataRanges({ ...row, content: "A later rewrite" })).toBeUndefined();
+  expect(getRuntimeContextDataRanges(message)).toEqual(ranges);
+});
+
+it("applies output replacements to structured tool-call arguments", async () => {
+  const partialToolCall = toolCall("search", {
+    query: "[MASKED]",
+    nested: { note: "ask [MASKED] again" },
+    entries: ["[MASKED]", 7],
+  });
+  const finalToolCall = toolCall("send_msg", { text: "[MASKED]" });
+  const partial = makeAssistantMessage(partialToolCall);
+  const { events, result } = await runTransform(
+    { output: [{ from: /\[MASKED\]/g, to: "John" }] },
+    { messages: [] },
+    [
+      { type: "toolcall_delta", contentIndex: 0, delta: '{"query":"[MASKED]"}', partial },
+      { type: "toolcall_end", contentIndex: 0, toolCall: partialToolCall, partial },
+      { type: "done", reason: "toolUse", message: makeAssistantMessage(finalToolCall) },
+    ],
+  );
+  const deltaEvent = events.find((event) => event.type === "toolcall_delta");
+  const expectedTool = {
+    name: "search",
+    arguments: {
+      query: "John",
+      nested: { note: "ask John again" },
+      entries: ["John", 7],
+    },
+  };
+  // Raw JSON deltas stay untouched; structured arguments are transformed.
+  expect(deltaEvent?.delta).toBe('{"query":"[MASKED]"}');
+  expect(deltaEvent?.partial?.content[0]).toMatchObject(expectedTool);
+
+  const endEvent = events.find((event) => event.type === "toolcall_end");
+  expect(endEvent?.toolCall?.name).toBe(expectedTool.name);
+  expect(endEvent?.toolCall?.arguments).toEqual(expectedTool.arguments);
+
+  expect(result.content[0]).toMatchObject({
+    name: "send_msg",
+    arguments: { text: "John" },
   });
 });

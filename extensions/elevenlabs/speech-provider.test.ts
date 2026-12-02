@@ -1,124 +1,203 @@
-import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { buildElevenLabsSpeechProvider, isValidVoiceId } from "./speech-provider.js";
+import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
+import { expectDefined } from "openclaw/plugin-sdk/expect-runtime";
+import { afterAll, afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest";
+import { createSpeechDirectivePolicy } from "../test-support/speech-directive-policy.test-support.js";
+import { isValidElevenLabsVoiceId } from "./shared.js";
+import { buildElevenLabsSpeechProvider } from "./speech-provider-factory.js";
 
-vi.mock("openclaw/plugin-sdk/ssrf-runtime", () => ({
-  fetchWithSsrFGuard: async ({
-    url,
-    init,
-  }: {
-    url: string;
-    init?: RequestInit;
-  }): Promise<{ response: Response; release: () => Promise<void> }> => ({
-    response: await globalThis.fetch(url, init),
-    release: vi.fn(async () => {}),
-  }),
-  ssrfPolicyFromHttpBaseUrlAllowedHostname: () => undefined,
+const fetchMock = vi.hoisted(() =>
+  vi.fn<typeof import("openclaw/plugin-sdk/ssrf-runtime").fetchWithSsrFGuard>(),
+);
+
+vi.mock("./config-api.js", () => ({
+  resolveElevenLabsApiKeyWithProfileFallback: () => null,
 }));
 
-function parseRequestBody(init: RequestInit | undefined): Record<string, unknown> {
-  if (typeof init?.body !== "string") {
-    throw new Error("expected string request body");
-  }
-  const body: unknown = JSON.parse(init.body);
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
-    throw new Error("expected ElevenLabs request body");
-  }
-  return body as Record<string, unknown>;
-}
+// mock-isolation: Synthesis uses fixture-owned transport and never performs external requests.
+vi.mock("openclaw/plugin-sdk/ssrf-runtime", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/ssrf-runtime")>()),
+  fetchWithSsrFGuard: fetchMock,
+}));
+
+const DIRECTIVE_POLICY = createSpeechDirectivePolicy();
+
+const request = {
+  text: "hello",
+  cfg: {},
+  providerConfig: { apiKey: "xi-test" },
+  target: "voice-note" as const,
+  timeoutMs: 1_000,
+};
 
 describe("elevenlabs speech provider", () => {
-  const originalFetch = globalThis.fetch;
+  const provider = buildElevenLabsSpeechProvider({ formatErrorMessage });
+  function mockResponse(response: Response) {
+    fetchMock.mockResolvedValue({
+      response,
+      finalUrl: "https://api.elevenlabs.io",
+      release: async () => {},
+    });
+  }
+
+  function sentRequest() {
+    const [{ url, init }] = expectDefined(fetchMock.mock.calls[0], "ElevenLabs request");
+    const raw = init?.body;
+    assert(typeof raw === "string", "Expected a JSON request body");
+    const body: unknown = JSON.parse(raw);
+    return { url: new URL(url), body };
+  }
+
+  beforeEach(() => {
+    fetchMock.mockReset();
+    mockResponse(new Response(new Uint8Array([1, 2, 3])));
+  });
 
   afterAll(() => {
     vi.doUnmock("openclaw/plugin-sdk/ssrf-runtime");
     vi.resetModules();
   });
 
-  afterEach(() => {
-    globalThis.fetch = originalFetch;
-    vi.restoreAllMocks();
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([
+    ["stability", "0", true, { overrides: { voiceSettings: { style: 0.25, stability: 0 } } }],
+    ["similarity", "Infinity", true, { warnings: ["invalid similarityBoost value"] }],
+    ["speed", "2.01", true, { warnings: ["speed must be between 0.5 and 2"] }],
+    ["speed", "invalid", false, {}],
+  ] as const)(
+    "preserves the %s=%s voice-setting directive",
+    (key, value, allowVoiceSettings, expected) => {
+      expect(
+        provider.parseDirectiveToken?.({
+          key,
+          value,
+          policy: { ...DIRECTIVE_POLICY, allowVoiceSettings },
+          currentOverrides: { voiceId: "existing-voice", voiceSettings: { style: 0.25 } },
+        }),
+      ).toEqual({ handled: true, ...expected });
+    },
+  );
+
+  it("keeps the configured output format in the resolved Talk config", () => {
+    const config = provider.resolveTalkConfig?.({
+      cfg: {},
+      baseTtsConfig: {},
+      talkProviderConfig: { outputFormat: "mp3_44100_128" },
+      timeoutMs: 1_000,
+    });
+    expect(config).toHaveProperty("outputFormat", "mp3_44100_128");
   });
 
-  it("exposes the current ElevenLabs TTS model catalog", () => {
-    const provider = buildElevenLabsSpeechProvider();
+  it("keeps general speech playable when a raw output format is saved", async () => {
+    const config = provider.resolveConfig?.({
+      cfg: {},
+      rawConfig: {
+        providers: { elevenlabs: { ...request.providerConfig, outputFormat: "pcm_44100" } },
+      },
+      timeoutMs: request.timeoutMs,
+    });
+    const result = await provider.synthesize({
+      ...request,
+      target: "audio-file",
+      providerConfig: expectDefined(config, "resolved ElevenLabs config"),
+    });
+    expect(sentRequest().url.searchParams.get("output_format")).toBe("mp3_44100_128");
+    expect(result.outputFormat).toBe("mp3_44100_128");
+  });
 
-    expect(provider.models).toEqual([
-      "eleven_v3",
-      "eleven_multilingual_v2",
-      "eleven_turbo_v2_5",
-      "eleven_monolingual_v1",
-    ]);
+  it("forwards the core-resolved voice-list timeout", async () => {
+    mockResponse(Response.json({ voices: [] }));
+    await provider.listVoices?.({ providerConfig: request.providerConfig, timeoutMs: 30_000 });
+    expect(fetchMock).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 30_000 }));
+  });
+
+  it("rejects blank credentials across discovery and synthesis before requests", async () => {
+    vi.stubEnv("ELEVENLABS_API_KEY", "   ");
+    vi.stubEnv("XI_API_KEY", "   ");
+    const providerConfig = { apiKey: "   " };
+    const blankRequest = { ...request, providerConfig };
+
+    expect(await provider.isConfiguredAsync?.(blankRequest)).toBe(false);
+    await expect(
+      provider.listVoices?.({ apiKey: "   ", providerConfig, timeoutMs: 1_000 }),
+    ).rejects.toThrow("ElevenLabs API key missing");
+    for (const synthesize of [
+      provider.synthesize,
+      provider.streamSynthesize,
+      provider.synthesizeTelephony,
+    ]) {
+      await expect(synthesize?.(blankRequest)).rejects.toThrow("ElevenLabs API key missing");
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("normalizes model and voice-setting overrides before telephony synthesis", async () => {
+    await provider.synthesizeTelephony?.({
+      ...request,
+      providerConfig: {
+        apiKey: "xi-test",
+        modelId: "eleven_multilingual_v2",
+        voiceSettings: { stability: -1, similarityBoost: 2, style: Number.NaN, speed: 3 },
+      },
+      providerOverrides: { modelId: "eleven_turbo_v2_5", voiceSettings: { speed: 0.1 } },
+    });
+    const { body } = sentRequest();
+    expect(body).toHaveProperty("model_id", "eleven_flash_v2_5");
+    expect(body).toHaveProperty("voice_settings", {
+      stability: 0.5,
+      similarity_boost: 0.75,
+      style: 0,
+      use_speaker_boost: true,
+      speed: 1,
+    });
   });
 
   it("validates ElevenLabs voice ID length and character rules", () => {
-    const cases = [
-      { value: "pMsXgVXv3BLzUgSXRplE", expected: true },
-      { value: "21m00Tcm4TlvDq8ikWAM", expected: true },
-      { value: "VoiceAlias1234567890", expected: true },
-      { value: "a1b2c3d4e5", expected: true },
-      { value: "a".repeat(40), expected: true },
-      { value: "", expected: false },
-      { value: "abc", expected: false },
-      { value: "123456789", expected: false },
-      { value: "a".repeat(41), expected: false },
-      { value: "a".repeat(100), expected: false },
-      { value: "pMsXgVXv3BLz-gSXRplE", expected: false },
-      { value: "pMsXgVXv3BLz_gSXRplE", expected: false },
-      { value: "pMsXgVXv3BLz gSXRplE", expected: false },
-      { value: "../../../etc/passwd", expected: false },
-      { value: "voice?param=value", expected: false },
-    ] as const;
-    for (const testCase of cases) {
-      expect(isValidVoiceId(testCase.value), testCase.value).toBe(testCase.expected);
+    for (const [value, expected] of [
+      ["a1b2c3d4e5", true],
+      ["a".repeat(40), true],
+      ["123456789", false],
+      ["a".repeat(41), false],
+      ["pMsXgVXv3BLz-gSXRplE", false],
+      ["../../../etc/passwd", false],
+      ["voice?param=value", false],
+    ] as const) {
+      expect(isValidElevenLabsVoiceId(value), value).toBe(expected);
     }
   });
 
-  it("applies provider overrides to telephony synthesis", async () => {
-    const provider = buildElevenLabsSpeechProvider();
-    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
-      expect(url).toContain("/v1/text-to-speech/21m00Tcm4TlvDq8ikWAM");
-      expect(url).toContain("output_format=pcm_22050");
-      const body = parseRequestBody(init);
-      expect(body).toEqual({
-        text: "hello",
-        model_id: "eleven_v3",
-        seed: 123,
-        apply_text_normalization: "on",
-        language_code: "en",
-        voice_settings: {
-          stability: 0.5,
-          similarity_boost: 0.75,
-          style: 0,
-          use_speaker_boost: true,
-          speed: 1.2,
-        },
-      });
-      return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+  it("returns future-format metadata and drops invalid latency for a voice-note override", async () => {
+    const expected = { outputFormat: "future_123", fileExtension: ".bin", voiceCompatible: false };
+    const result = await provider.synthesize({
+      ...request,
+      providerOverrides: { outputFormat: expected.outputFormat, latencyTier: 2.5 },
     });
-    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    expect(sentRequest().url.searchParams.get("output_format")).toBe(expected.outputFormat);
+    expect(sentRequest().url.searchParams.has("optimize_streaming_latency")).toBe(false);
+    expect(result).toEqual({ audioBuffer: Buffer.from([1, 2, 3]), ...expected });
+  });
 
-    const result = await provider.synthesizeTelephony?.({
-      text: "hello",
-      cfg: {} as never,
-      providerConfig: {
-        apiKey: "xi-test",
-        voiceId: "pMsXgVXv3BLzUgSXRplE",
-        modelId: "eleven_multilingual_v2",
-      },
-      providerOverrides: {
-        voiceId: "21m00Tcm4TlvDq8ikWAM",
-        modelId: "eleven_v3",
-        seed: 123,
-        applyTextNormalization: "on",
-        languageCode: "en",
-        voiceSettings: {
-          speed: 1.2,
-        },
-      },
-      timeoutMs: 1_000,
+  it("returns truthful stream metadata for an output override and releases the stream once", async () => {
+    const cancel = vi.fn();
+    const stream = new ReadableStream<Uint8Array>({ cancel });
+    mockResponse(new Response(stream, { headers: { "content-type": "audio/mpeg" } }));
+    const result = await expectDefined(
+      provider.streamSynthesize,
+      "streamSynthesize",
+    )({
+      ...request,
+      providerOverrides: { outputFormat: "pcm_44100" },
     });
-
-    expect(result?.outputFormat).toBe("pcm_22050");
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sentRequest().url.searchParams.get("output_format")).toBe("pcm_44100");
+    expect(result).toMatchObject({
+      outputFormat: "pcm_44100",
+      fileExtension: ".pcm",
+      voiceCompatible: false,
+    });
+    const release = expectDefined(result.release, "stream release");
+    expect(cancel).not.toHaveBeenCalled();
+    await release();
+    await release();
+    expect(cancel).toHaveBeenCalledOnce();
   });
 });

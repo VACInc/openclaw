@@ -1,21 +1,26 @@
+// Covers exec command resolution and allowlist paths.
 import fs from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
-import { makePathEnv, makeTempDir } from "./exec-approvals-test-helpers.js";
+import { describe, expect, it, vi } from "vitest";
+import { withMockedPlatform } from "../test-utils/vitest-spies.js";
+import {
+  makeExecutable,
+  makePathEnv,
+  makeExecApprovalsTempDir,
+} from "./exec-approvals-test-helpers.js";
 import {
   evaluateExecAllowlist,
   resolvePlannedSegmentArgv,
-  normalizeSafeBins,
-  parseExecArgvToken,
-  resolveCommandResolution,
+  resolveSafeBins,
   resolveCommandResolutionFromArgv,
-  resolveAllowlistCandidatePath,
   resolveApprovalAuditTrustPath,
   resolveExecutionTargetCandidatePath,
   resolveExecutionTargetTrustPath,
   resolvePolicyTargetCandidatePath,
   resolvePolicyTargetTrustPath,
 } from "./exec-approvals.js";
+import { parseExecArgvToken } from "./exec-command-resolution.js";
+import * as execRealpathWorker from "./exec-realpath-worker.js";
 
 function buildNestedEnvShellCommand(params: {
   envExecutable: string;
@@ -25,14 +30,18 @@ function buildNestedEnvShellCommand(params: {
   return [...Array(params.depth).fill(params.envExecutable), "/bin/sh", "-c", params.payload];
 }
 
-function analyzeEnvWrapperAllowlist(params: { argv: string[]; envPath: string; cwd: string }) {
+async function analyzeEnvWrapperAllowlist(params: {
+  argv: string[];
+  envPath: string;
+  cwd: string;
+}) {
   const analysis = {
     ok: true as const,
     segments: [
       {
         raw: params.argv.join(" "),
         argv: params.argv,
-        resolution: resolveCommandResolutionFromArgv(
+        resolution: await resolveCommandResolutionFromArgv(
           params.argv,
           params.cwd,
           makePathEnv(params.envPath),
@@ -40,10 +49,10 @@ function analyzeEnvWrapperAllowlist(params: { argv: string[]; envPath: string; c
       },
     ],
   };
-  const allowlistEval = evaluateExecAllowlist({
+  const allowlistEval = await evaluateExecAllowlist({
     analysis,
     allowlist: [{ pattern: params.envPath }],
-    safeBins: normalizeSafeBins([]),
+    safeBins: resolveSafeBins([]),
     cwd: params.cwd,
   });
   return { analysis, allowlistEval };
@@ -54,7 +63,7 @@ function createPathExecutableFixture(params?: { executable?: string }): {
   exePath: string;
   binDir: string;
 } {
-  const dir = makeTempDir();
+  const dir = makeExecApprovalsTempDir();
   const binDir = path.join(dir, "bin");
   fs.mkdirSync(binDir, { recursive: true });
   const baseName = params?.executable ?? "rg";
@@ -67,7 +76,7 @@ function createPathExecutableFixture(params?: { executable?: string }): {
 
 function expectResolutionPathCase(params: {
   name: string;
-  resolution: ReturnType<typeof resolveCommandResolution>;
+  resolution: Awaited<ReturnType<typeof resolveCommandResolutionFromArgv>>;
   cwd?: string;
   expectedExecutionPath: string;
   expectedPolicyPath?: string;
@@ -91,7 +100,7 @@ function expectResolutionPathCase(params: {
 }
 
 type CommandResolutionFixture = {
-  command: string;
+  argv: string[];
   cwd?: string;
   envPath?: NodeJS.ProcessEnv;
   expectedExecutionPath: string;
@@ -99,13 +108,86 @@ type CommandResolutionFixture = {
 };
 
 describe("exec-command-resolution", () => {
+  it("resolves identical execution and policy targets once without main-thread filesystem probes", async () => {
+    const fixture = createPathExecutableFixture();
+    await resolveCommandResolutionFromArgv(
+      [fixture.exeName],
+      undefined,
+      makePathEnv(fixture.binDir),
+    );
+    using stat = vi.spyOn(fs, "statSync");
+    using access = vi.spyOn(fs, "accessSync");
+    using realpath = vi.spyOn(fs, "realpathSync");
+    using physicalRealpath = vi.spyOn(fs.promises, "realpath");
+    using ordinaryRealpath = vi.spyOn(fs, "realpath");
+    using nativeRealpath = vi.spyOn(execRealpathWorker, "resolveExecRealpathInWorker");
+    const resolution = await resolveCommandResolutionFromArgv(
+      [fixture.exeName],
+      undefined,
+      makePathEnv(fixture.binDir),
+      process.platform,
+      { useCache: false },
+    );
+    expect(resolution?.execution.resolvedPath).toBe(fixture.exePath);
+    expect(resolution?.policy).toEqual(resolution?.execution);
+    expect(await resolveExecutionTargetTrustPath(resolution)).toBe(
+      resolution?.execution.resolvedRealPath,
+    );
+    expect([stat.mock.calls.length, access.mock.calls.length, realpath.mock.calls.length]).toEqual([
+      0, 0, 0,
+    ]);
+    expect(
+      physicalRealpath.mock.calls.length +
+        ordinaryRealpath.mock.calls.length +
+        nativeRealpath.mock.calls.length,
+    ).toBe(1);
+  });
+
+  it.runIf(process.platform !== "win32")(
+    "authorizes the physical execute-only target of a symlink-parent PATH entry",
+    async () => {
+      const root = makeExecApprovalsTempDir();
+      const configured = path.join(root, "configured");
+      const actual = path.join(root, "MixedCase");
+      fs.mkdirSync(configured);
+      fs.mkdirSync(path.join(actual, "bin"), { recursive: true });
+      fs.symlinkSync(path.join(actual, "bin"), path.join(configured, "alias"));
+      const executable = makeExecutable(actual, "runner");
+      const decoy = makeExecutable(configured, "runner");
+      fs.chmodSync(executable, 0o111);
+      const env = makePathEnv(`${configured}/alias/..`);
+      const argv = ["runner", "--version"];
+      const resolution = await resolveCommandResolutionFromArgv(argv, root, env);
+      const physicalTarget = fs.realpathSync.native(executable);
+      const segment = { raw: argv.join(" "), argv, resolution };
+      const analysis = { ok: true as const, segments: [segment] };
+
+      expect(resolution?.execution.resolvedPath).toBe(`${configured}/alias/../runner`);
+      expect(await resolveExecutionTargetTrustPath(resolution)).toBe(physicalTarget);
+      expect(resolvePlannedSegmentArgv(segment)).toEqual([physicalTarget, "--version"]);
+      for (const [pattern, allowed] of [
+        [executable, true],
+        [decoy, false],
+      ] as const) {
+        const result = await evaluateExecAllowlist({
+          analysis,
+          allowlist: [{ pattern }],
+          safeBins: resolveSafeBins([]),
+          cwd: root,
+          env,
+        });
+        expect(result.allowlistSatisfied, pattern).toBe(allowed);
+      }
+    },
+  );
+
   it.each([
     {
       name: "PATH executable",
       setup: (): CommandResolutionFixture => {
         const fixture = createPathExecutableFixture();
         return {
-          command: "rg -n foo",
+          argv: ["rg", "-n", "foo"],
           cwd: undefined,
           envPath: makePathEnv(fixture.binDir),
           expectedExecutionPath: fixture.exePath,
@@ -116,7 +198,7 @@ describe("exec-command-resolution", () => {
     {
       name: "relative executable",
       setup: (): CommandResolutionFixture => {
-        const dir = makeTempDir();
+        const dir = makeExecApprovalsTempDir();
         const cwd = path.join(dir, "project");
         const scriptName = process.platform === "win32" ? "run.cmd" : "run.sh";
         const script = path.join(cwd, "scripts", scriptName);
@@ -124,7 +206,7 @@ describe("exec-command-resolution", () => {
         fs.writeFileSync(script, "");
         fs.chmodSync(script, 0o755);
         return {
-          command: `./scripts/${scriptName} --flag`,
+          argv: [`./scripts/${scriptName}`, "--flag"],
           cwd,
           envPath: undefined,
           expectedExecutionPath: script,
@@ -132,38 +214,38 @@ describe("exec-command-resolution", () => {
       },
     },
     {
-      name: "quoted executable",
+      name: "executable path containing spaces",
       setup: (): CommandResolutionFixture => {
-        const dir = makeTempDir();
+        const dir = makeExecApprovalsTempDir();
         const cwd = path.join(dir, "project");
-        const scriptName = process.platform === "win32" ? "tool.cmd" : "tool";
+        const scriptName = process.platform === "win32" ? "tool name.cmd" : "tool name";
         const script = path.join(cwd, "bin", scriptName);
         fs.mkdirSync(path.dirname(script), { recursive: true });
         fs.writeFileSync(script, "");
         fs.chmodSync(script, 0o755);
         return {
-          command: `"./bin/${scriptName}" --version`,
+          argv: [`./bin/${scriptName}`, "--version"],
           cwd,
           envPath: undefined,
           expectedExecutionPath: script,
         };
       },
     },
-  ])("resolves $name", ({ setup }) => {
+  ])("resolves $name", async ({ setup }) => {
     const params = setup();
     expectResolutionPathCase({
-      name: params.command,
-      resolution: resolveCommandResolution(params.command, params.cwd, params.envPath),
+      name: params.argv.join(" "),
+      resolution: await resolveCommandResolutionFromArgv(params.argv, params.cwd, params.envPath),
       cwd: params.cwd,
       expectedExecutionPath: params.expectedExecutionPath,
       expectedExecutableName: params.expectedExecutableName,
     });
   });
 
-  it("unwraps transparent env and nice wrappers to the effective executable", () => {
+  it("unwraps transparent env and nice wrappers to the effective executable", async () => {
     const fixture = createPathExecutableFixture();
 
-    const envResolution = resolveCommandResolutionFromArgv(
+    const envResolution = await resolveCommandResolutionFromArgv(
       ["/usr/bin/env", "rg", "-n", "needle"],
       undefined,
       makePathEnv(fixture.binDir),
@@ -171,7 +253,7 @@ describe("exec-command-resolution", () => {
     expect(envResolution?.execution.resolvedPath).toBe(fixture.exePath);
     expect(envResolution?.execution.executableName).toBe(fixture.exeName);
 
-    const niceResolution = resolveCommandResolutionFromArgv([
+    const niceResolution = await resolveCommandResolutionFromArgv([
       "/usr/bin/nice",
       "bash",
       "-lc",
@@ -180,7 +262,7 @@ describe("exec-command-resolution", () => {
     expect(niceResolution?.execution.rawExecutable).toBe("bash");
     expect(niceResolution?.execution.executableName.toLowerCase()).toContain("bash");
 
-    const timeResolution = resolveCommandResolutionFromArgv(
+    const timeResolution = await resolveCommandResolutionFromArgv(
       ["/usr/bin/time", "-p", "rg", "-n", "needle"],
       undefined,
       makePathEnv(fixture.binDir),
@@ -189,16 +271,42 @@ describe("exec-command-resolution", () => {
     expect(timeResolution?.execution.executableName).toBe(fixture.exeName);
   });
 
-  it("keeps shell multiplexer wrappers as a separate policy target", () => {
+  it("keeps file-writing dispatch wrappers on the policy boundary", async () => {
+    const timeResolution = await resolveCommandResolutionFromArgv([
+      "/usr/bin/time",
+      "-o",
+      "/tmp/time.log",
+      "-a",
+      "-f",
+      "payload",
+      "git",
+      "status",
+    ]);
+    expect(timeResolution?.policyBlocked).toBe(true);
+    expect(timeResolution?.blockedWrapper).toBe("time");
+    expect(timeResolution?.execution.rawExecutable).toBe("/usr/bin/time");
+
+    const scriptResolution = await resolveCommandResolutionFromArgv(
+      ["script", "/tmp/session.log", "git", "status"],
+      undefined,
+      undefined,
+      "darwin",
+    );
+    expect(scriptResolution?.policyBlocked).toBe(true);
+    expect(scriptResolution?.blockedWrapper).toBe("script");
+    expect(scriptResolution?.execution.rawExecutable).toBe("script");
+  });
+
+  it("keeps shell multiplexer wrappers as a separate policy target", async () => {
     if (process.platform === "win32") {
       return;
     }
-    const dir = makeTempDir();
+    const dir = makeExecApprovalsTempDir();
     const busybox = path.join(dir, "busybox");
     fs.writeFileSync(busybox, "");
     fs.chmodSync(busybox, 0o755);
 
-    const resolution = resolveCommandResolutionFromArgv([busybox, "sh", "-lc", "echo hi"]);
+    const resolution = await resolveCommandResolutionFromArgv([busybox, "sh", "-lc", "echo hi"]);
     expect(resolution?.execution.rawExecutable).toBe("sh");
     expect(resolution?.effectiveArgv).toEqual(["sh", "-lc", "echo hi"]);
     expect(resolution?.wrapperChain).toEqual(["busybox"]);
@@ -208,15 +316,18 @@ describe("exec-command-resolution", () => {
     expect(resolution?.execution.executableName.toLowerCase()).toContain("sh");
   });
 
-  it("exposes canonical trust paths separately from display candidate paths", () => {
+  it("exposes canonical trust paths separately from display candidate paths", async () => {
     const resolution = {
+      kind: "command" as const,
       execution: {
+        kind: "executable" as const,
         rawExecutable: "rg",
         resolvedPath: "/opt/homebrew/bin/rg",
         resolvedRealPath: "/opt/homebrew/Cellar/ripgrep/14.1.1/bin/rg",
         executableName: "rg",
       },
       policy: {
+        kind: "executable" as const,
         rawExecutable: "rg",
         resolvedPath: "/opt/homebrew/bin/rg",
         resolvedRealPath: "/opt/homebrew/Cellar/ripgrep/14.1.1/bin/rg",
@@ -225,32 +336,37 @@ describe("exec-command-resolution", () => {
     };
 
     expect(resolveExecutionTargetCandidatePath(resolution)).toBe("/opt/homebrew/bin/rg");
-    expect(resolveExecutionTargetTrustPath(resolution)).toBe(
+    expect(await resolveExecutionTargetTrustPath(resolution)).toBe(
       "/opt/homebrew/Cellar/ripgrep/14.1.1/bin/rg",
     );
     expect(resolvePolicyTargetCandidatePath(resolution)).toBe("/opt/homebrew/bin/rg");
-    expect(resolvePolicyTargetTrustPath(resolution)).toBe(
+    expect(await resolvePolicyTargetTrustPath(resolution)).toBe(
       "/opt/homebrew/Cellar/ripgrep/14.1.1/bin/rg",
     );
-    expect(resolveApprovalAuditTrustPath(resolution)).toBe(
+    expect(await resolveApprovalAuditTrustPath(resolution)).toBe(
       "/opt/homebrew/Cellar/ripgrep/14.1.1/bin/rg",
     );
   });
 
-  it("does not satisfy inner-shell allowlists when invoked through busybox wrappers", () => {
+  it("does not satisfy inner-shell allowlists when invoked through busybox wrappers", async () => {
     if (process.platform === "win32") {
       return;
     }
-    const dir = makeTempDir();
+    const dir = makeExecApprovalsTempDir();
     const busybox = path.join(dir, "busybox");
     fs.writeFileSync(busybox, "");
     fs.chmodSync(busybox, 0o755);
 
-    const shellResolution = resolveCommandResolutionFromArgv(["sh", "-lc", "echo hi"]);
+    const shellResolution = await resolveCommandResolutionFromArgv(["sh", "-lc", "echo hi"]);
     expect(shellResolution?.execution.resolvedPath).toMatch(/sh$/);
 
-    const wrappedResolution = resolveCommandResolutionFromArgv([busybox, "sh", "-lc", "echo hi"]);
-    const evalResult = evaluateExecAllowlist({
+    const wrappedResolution = await resolveCommandResolutionFromArgv([
+      busybox,
+      "sh",
+      "-lc",
+      "echo hi",
+    ]);
+    const evalResult = await evaluateExecAllowlist({
       analysis: {
         ok: true,
         segments: [
@@ -262,15 +378,15 @@ describe("exec-command-resolution", () => {
         ],
       },
       allowlist: [{ pattern: shellResolution?.execution.resolvedPath ?? "" }],
-      safeBins: normalizeSafeBins([]),
+      safeBins: resolveSafeBins([]),
       cwd: dir,
     });
 
     expect(evalResult.allowlistSatisfied).toBe(false);
   });
 
-  it("blocks semantic env wrappers, env -S, and deep transparent-wrapper chains", () => {
-    const blockedEnv = resolveCommandResolutionFromArgv([
+  it("blocks semantic env wrappers, env -S, and deep transparent-wrapper chains", async () => {
+    const blockedEnv = await resolveCommandResolutionFromArgv([
       "/usr/bin/env",
       "FOO=bar",
       "rg",
@@ -284,14 +400,14 @@ describe("exec-command-resolution", () => {
       return;
     }
 
-    const dir = makeTempDir();
+    const dir = makeExecApprovalsTempDir();
     const binDir = path.join(dir, "bin");
     fs.mkdirSync(binDir, { recursive: true });
     const envPath = path.join(binDir, "env");
     fs.writeFileSync(envPath, "#!/bin/sh\n");
     fs.chmodSync(envPath, 0o755);
 
-    const envS = analyzeEnvWrapperAllowlist({
+    const envS = await analyzeEnvWrapperAllowlist({
       argv: [envPath, "-S", 'sh -c "echo pwned"'],
       envPath,
       cwd: dir,
@@ -299,7 +415,7 @@ describe("exec-command-resolution", () => {
     expect(envS.analysis.segments[0]?.resolution?.policyBlocked).toBe(true);
     expect(envS.allowlistEval.allowlistSatisfied).toBe(false);
 
-    const deep = analyzeEnvWrapperAllowlist({
+    const deep = await analyzeEnvWrapperAllowlist({
       argv: buildNestedEnvShellCommand({
         envExecutable: envPath,
         depth: 5,
@@ -313,10 +429,63 @@ describe("exec-command-resolution", () => {
     expect(deep.allowlistEval.allowlistSatisfied).toBe(false);
   });
 
+  it
+    .runIf(process.platform !== "win32")
+    .each([
+      "bwrap",
+      "catchsegv",
+      "chroot",
+      "cpulimit",
+      "eatmydata",
+      "firejail",
+      "gosu",
+      "linux32",
+      "linux64",
+      "numactl",
+      "nsenter",
+      "pkexec",
+      "proot",
+      "proxychains",
+      "proxychains4",
+      "runuser",
+      "setarch",
+      "setpriv",
+      "su",
+      "systemd-run",
+      "torify",
+      "torsocks",
+      "unbuffer",
+      "unshare",
+      "watch",
+      "xvfb-run",
+    ])("blocks opaque dispatch wrapper allowlist matches: %s", async (wrapperName) => {
+    const dir = makeExecApprovalsTempDir();
+    const wrapperPath = makeExecutable(dir, wrapperName);
+    const pythonPath = makeExecutable(dir, "python3");
+    const env = makePathEnv(dir);
+    const argv = [wrapperPath, pythonPath, "-c", "print(1)"];
+    const resolution = await resolveCommandResolutionFromArgv(argv, dir, env);
+    const segment = { raw: argv.join(" "), argv, resolution };
+
+    expect(resolution?.policyBlocked).toBe(true);
+    expect(resolution?.blockedWrapper).toBe(wrapperName);
+    expect(resolvePlannedSegmentArgv(segment)).toBeNull();
+
+    const evaluation = await evaluateExecAllowlist({
+      analysis: { ok: true, segments: [segment] },
+      allowlist: [{ pattern: wrapperPath }],
+      safeBins: resolveSafeBins([]),
+      cwd: dir,
+      env,
+    });
+    expect(evaluation.allowlistSatisfied).toBe(false);
+  });
+
   it("resolves allowlist candidate paths from unresolved raw executables", () => {
     expect(
       resolveExecutionTargetCandidatePath(
         {
+          kind: "executable",
           rawExecutable: "~/bin/tool",
           executableName: "tool",
         },
@@ -327,6 +496,7 @@ describe("exec-command-resolution", () => {
     expect(
       resolveExecutionTargetCandidatePath(
         {
+          kind: "executable",
           rawExecutable: "./scripts/run.sh",
           executableName: "run.sh",
         },
@@ -337,6 +507,7 @@ describe("exec-command-resolution", () => {
     expect(
       resolveExecutionTargetCandidatePath(
         {
+          kind: "executable",
           rawExecutable: "rg",
           executableName: "rg",
         },
@@ -399,8 +570,8 @@ describe("exec-command-resolution", () => {
     },
   ] as const)(
     "keeps execution and policy targets coherent across wrapper classes: $name",
-    (testCase) => {
-      const dir = makeTempDir();
+    async (testCase) => {
+      const dir = makeExecApprovalsTempDir();
       const binDir = path.join(dir, "bin");
       fs.mkdirSync(binDir, { recursive: true });
       const envPath = path.join(binDir, "env");
@@ -413,7 +584,7 @@ describe("exec-command-resolution", () => {
       const fixture = { binDir, envPath, rgPath, busybox } as const;
       const argv = [...testCase.argvFactory(fixture)];
       const env = testCase.envFactory(fixture);
-      const resolution = resolveCommandResolutionFromArgv(argv, dir, env);
+      const resolution = await resolveCommandResolutionFromArgv(argv, dir, env);
       const segment = {
         raw: argv.join(" "),
         argv,
@@ -429,10 +600,10 @@ describe("exec-command-resolution", () => {
       expect(resolvePlannedSegmentArgv(segment), `${testCase.name} planned argv`).toEqual(
         testCase.expectedPlannedArgvFactory(fixture),
       );
-      const evaluation = evaluateExecAllowlist({
+      const evaluation = await evaluateExecAllowlist({
         analysis: { ok: true, segments: [segment] },
         allowlist: [{ pattern: testCase.allowlistPatternFactory(fixture) }],
-        safeBins: normalizeSafeBins([]),
+        safeBins: resolveSafeBins([]),
         cwd: dir,
         env,
       });
@@ -441,6 +612,25 @@ describe("exec-command-resolution", () => {
       );
     },
   );
+
+  it("keeps package-manager exec as the planned execution argv", async () => {
+    const dir = makeExecApprovalsTempDir();
+    const pnpmPath = makeExecutable(dir, "pnpm");
+    makeExecutable(dir, "eslint");
+    const env = makePathEnv(dir);
+    const argv = ["pnpm", "exec", "eslint", "."];
+    const resolution = await resolveCommandResolutionFromArgv(argv, dir, env);
+    const segment = {
+      raw: argv.join(" "),
+      argv,
+      resolution,
+    };
+
+    expect(resolution?.policyBlocked).toBe(false);
+    expect(resolution?.execution.resolvedPath).toBe(pnpmPath);
+    expect(resolution?.effectiveArgv).toEqual(argv);
+    expect(resolvePlannedSegmentArgv(segment)).toEqual([pnpmPath, "exec", "eslint", "."]);
+  });
 
   it("normalizes argv tokens for short clusters, long options, and special sentinels", () => {
     expect(parseExecArgvToken("")).toEqual({ kind: "empty", raw: "" });
@@ -464,27 +654,27 @@ describe("exec-command-resolution", () => {
   });
 
   it("does not synthesize cwd-joined allowlist candidates from drive-less windows roots", () => {
-    if (process.platform !== "win32") {
-      return;
-    }
-
-    expect(
-      resolveAllowlistCandidatePath(
-        {
-          rawExecutable: String.raw`:\Users\demo\AI\system\openclaw`,
-          executableName: "openclaw",
-        },
-        String.raw`C:\Users\demo\AI\system\openclaw`,
-      ),
-    ).toBeUndefined();
-    expect(
-      resolveAllowlistCandidatePath(
-        {
-          rawExecutable: String.raw`:/Users/demo/AI/system/openclaw`,
-          executableName: "openclaw",
-        },
-        String.raw`C:\Users\demo\AI\system\openclaw`,
-      ),
-    ).toBeUndefined();
+    withMockedPlatform("win32", () => {
+      expect(
+        resolveExecutionTargetCandidatePath(
+          {
+            kind: "executable",
+            rawExecutable: String.raw`:\Users\demo\AI\system\openclaw`,
+            executableName: "openclaw",
+          },
+          String.raw`C:\Users\demo\AI\system\openclaw`,
+        ),
+      ).toBeUndefined();
+      expect(
+        resolveExecutionTargetCandidatePath(
+          {
+            kind: "executable",
+            rawExecutable: String.raw`:/Users/demo/AI/system/openclaw`,
+            executableName: "openclaw",
+          },
+          String.raw`C:\Users\demo\AI\system\openclaw`,
+        ),
+      ).toBeUndefined();
+    });
   });
 });

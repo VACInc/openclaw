@@ -1,1286 +1,257 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+/// <reference lib="esnext.array" />
+import { expectDefined } from "@openclaw/normalization-core";
+import { createAssistantMessageEventStream } from "openclaw/plugin-sdk/llm";
+import type { AssistantMessage, AssistantMessageEvent, Model } from "openclaw/plugin-sdk/llm";
+import { withProviderAcceptanceObserver } from "openclaw/plugin-sdk/provider-transport-runtime";
+import type { fetchWithSsrFGuard } from "openclaw/plugin-sdk/ssrf-runtime";
+import { createRequireRecord, makeAgentAssistantMessage } from "openclaw/plugin-sdk/test-fixtures";
+import { afterEach, assert, describe, expect, it, vi } from "vitest";
+import { createModel } from "../model.test-support.js";
 
-const { fetchWithSsrFGuardMock } = vi.hoisted(() => ({
-  fetchWithSsrFGuardMock: vi.fn(),
+const { guardedFetch } = vi.hoisted(() => ({
+  guardedFetch: vi.fn(),
 }));
 
+// mock-isolation: Keep HTTP and DNS access inside the synthetic stream transport.
 vi.mock("openclaw/plugin-sdk/ssrf-runtime", () => ({
-  fetchWithSsrFGuard: fetchWithSsrFGuardMock,
+  fetchWithSsrFGuard: guardedFetch,
 }));
 
+import { cancelTrackedTextResponse } from "../../test-support/streaming-error-response.js";
+import { OLLAMA_INCOMPLETE_STREAM_ERROR } from "./stream-contract.js";
+import { convertToOllamaMessages } from "./stream-messages.js";
+import { parseNdjsonStream } from "./stream-ndjson.js";
 import {
   buildOllamaChatRequest,
   createConfiguredOllamaCompatStreamWrapper,
   createConfiguredOllamaStreamFn,
   createOllamaStreamFn,
-  convertToOllamaMessages,
   buildAssistantMessage,
-  parseNdjsonStream,
-  resolveOllamaBaseUrlForRun,
-} from "./stream.js";
+} from "./stream.runtime.js";
 
-type GuardedFetchCall = {
-  url: string;
-  init?: RequestInit;
-  policy?: unknown;
-  signal?: AbortSignal;
-  timeoutMs?: number;
-  auditContext?: string;
-};
+type GuardedFetchCall = Parameters<typeof fetchWithSsrFGuard>[0];
 
-function requireRecord(value: unknown, label: string): Record<string, unknown> {
-  if (!value || typeof value !== "object") {
-    throw new Error(`expected ${label}`);
-  }
-  return value as Record<string, unknown>;
-}
+const requireRecord = createRequireRecord("object", "expected-label");
 
-function requireHeaders(value: unknown): Record<string, string> {
-  return requireRecord(value, "request headers") as Record<string, string>;
-}
-
-function expectToolCallContent(
-  value: unknown,
-  expected: { name: string; arguments: Record<string, unknown> },
+function convertAssistantContent(
+  content: AssistantMessage["content"],
+  options?: Parameters<typeof convertToOllamaMessages>[2],
 ) {
-  const content = requireRecord(value, "tool call content");
-  expect(content.type).toBe("toolCall");
-  expect(content.name).toBe(expected.name);
-  expect(content.arguments).toEqual(expected.arguments);
+  return convertToOllamaMessages([makeAgentAssistantMessage({ content })], undefined, options);
 }
 
-function expectIteratorEvent(
-  value: unknown,
-  expected: { type?: string; delta?: string; content?: string; done: boolean },
-) {
-  const result = requireRecord(value, "iterator result");
-  expect(result.done).toBe(expected.done);
-  if (expected.type !== undefined) {
-    const event = requireRecord(result.value, "iterator result value");
-    expect(event.type).toBe(expected.type);
-    if (expected.delta !== undefined) {
-      expect(event.delta).toBe(expected.delta);
-    }
-    if (expected.content !== undefined) {
-      expect(event.content).toBe(expected.content);
-    }
-  } else {
-    expect(result.value).toBeUndefined();
-  }
+type AssistantResponse = Parameters<typeof buildAssistantMessage>[0];
+type AssistantResponseMessage = AssistantResponse["message"];
+
+function createAssistantResponse(
+  message: Omit<AssistantResponseMessage, "role">,
+  overrides: Partial<Omit<AssistantResponse, "message">> = {},
+): AssistantResponse {
+  return {
+    model: "qwen3:32b",
+    created_at: "2026-01-01T00:00:00Z",
+    message: { role: "assistant", ...message },
+    done: true,
+    ...overrides,
+  };
 }
+
+function ndjson(
+  message: Partial<AssistantResponseMessage> = {},
+  response: Partial<Omit<AssistantResponse, "message">> = {},
+): string {
+  return JSON.stringify(
+    createAssistantResponse({ content: "", ...message }, { done: false, ...response }),
+  );
+}
+
+const hiddenReasoning =
+  "I should think privately and not leak this planning text in the answer. I need to keep deciding what to say next.";
+const textEvents = "start text_start text_delta text_end done";
+const bashCall = { function: { name: "bash", arguments: { command: "ls" } } };
+const replySchema = { type: "object", properties: { reply: { type: "string" } } };
+const modelInfo = { api: "ollama", provider: "ollama", id: "qwen3:32b" };
 
 afterEach(() => {
-  fetchWithSsrFGuardMock.mockReset();
+  guardedFetch.mockReset();
+  vi.useRealTimers();
 });
 
-describe("buildOllamaChatRequest", () => {
-  it("omits tools when none are provided", () => {
-    expect(
-      buildOllamaChatRequest({
-        modelId: "qwen3.5:9b",
-        messages: [{ role: "user", content: "hello" }],
-        options: { num_ctx: 65536 },
-      }),
-    ).toEqual({
-      model: "qwen3.5:9b",
-      messages: [{ role: "user", content: "hello" }],
+describe("createConfiguredOllamaCompatStreamWrapper", () => {
+  it("defaults a bare request to streaming and removes the Ollama prefix", () => {
+    expect(buildOllamaChatRequest({ modelId: "ollama/qwen3", messages: [] })).toEqual({
+      model: "qwen3",
+      messages: [],
       stream: true,
+    });
+  });
+  it("preserves compat Kimi thinking and configured context", async () => {
+    const id = "kimi-k2.5:cloud";
+    const model: Model = {
+      ...createModel(id, id, { reasoning: true, contextWindow: 262144 }),
+      api: "openai-completions",
+      provider: "ollama",
+      baseUrl: "http://ollama-host:11434",
+      params: { num_ctx: 65536 },
+    };
+    let patched: unknown;
+    const wrapped = expectDefined(
+      createConfiguredOllamaCompatStreamWrapper({
+        provider: model.provider,
+        modelId: id,
+        model,
+        thinkingLevel: "high",
+        streamFn: (_model, _context, options) => {
+          options?.onPayload?.({ tool_choice: "auto" }, model);
+          return createAssistantMessageEventStream();
+        },
+      }),
+      "compat wrapper",
+    );
+    await wrapped(
+      model,
+      { messages: [] },
+      {
+        onPayload: (value) => {
+          patched = value;
+        },
+      },
+    );
+    const { thinking, options } = requireRecord(patched, "patched payload");
+    expect({ thinking, options }).toEqual({
+      thinking: { type: "enabled" },
       options: { num_ctx: 65536 },
     });
   });
 
-  it("strips the ollama/ prefix from chat model ids", () => {
-    const request = buildOllamaChatRequest({
-      modelId: "ollama/qwen3:14b-q8_0",
+  it.each([
+    ["ollama", "ollama/qwen3:32b"],
+    ["ollama-spark", "qwen3:32b"],
+  ])("sends the expected native model ID for %s", async (provider, wireModel) => {
+    const { body } = await successfulOllamaRequest({
+      model: { provider, id: provider + "/qwen3:32b" },
+    });
+    expect(body).toMatchObject({
+      model: wireModel,
+      stream: true,
       messages: [{ role: "user", content: "hello" }],
     });
-    expect(request.model).toBe("qwen3:14b-q8_0");
-  });
-
-  it("strips the active custom provider prefix from chat model ids", () => {
-    const request = buildOllamaChatRequest({
-      modelId: "ollama-spark/qwen3:32b",
-      providerId: "ollama-spark",
-      messages: [{ role: "user", content: "hello" }],
-    });
-    expect(request.model).toBe("qwen3:32b");
-  });
-
-  it("keeps unrelated slash-containing Ollama model ids intact", () => {
-    const request = buildOllamaChatRequest({
-      modelId: "library/qwen3:32b",
-      providerId: "ollama-spark",
-      messages: [{ role: "user", content: "hello" }],
-    });
-    expect(request.model).toBe("library/qwen3:32b");
-  });
-});
-
-describe("createConfiguredOllamaCompatStreamWrapper", () => {
-  it("adds Moonshot thinking config for Ollama cloud Kimi compat requests", async () => {
-    let patchedPayload: Record<string, unknown> | undefined;
-    const baseStreamFn = vi.fn((_model, _context, options) => {
-      options?.onPayload?.({ tool_choice: "auto" });
-      return (async function* () {})();
-    });
-    const model = {
-      api: "openai-completions",
-      provider: "ollama",
-      id: "kimi-k2.5:cloud",
-      contextWindow: 262144,
-      params: { num_ctx: 65536 },
-    };
-
-    const wrapped = createConfiguredOllamaCompatStreamWrapper({
-      provider: "ollama",
-      modelId: "kimi-k2.5:cloud",
-      model,
-      streamFn: baseStreamFn,
-      thinkingLevel: "high",
-      extraParams: {},
-    } as never);
-
-    await wrapped?.(
-      model as never,
-      { messages: [] } as never,
-      {
-        onPayload: (payload: unknown) => {
-          patchedPayload = payload as Record<string, unknown>;
-        },
-      } as never,
-    );
-
-    const payload = requireRecord(patchedPayload, "patched payload");
-    expect(payload.thinking).toEqual({ type: "enabled" });
-    expect(payload.options).toEqual({ num_ctx: 65536 });
-  });
-
-  it("falls back to contextWindow when configured num_ctx is invalid", async () => {
-    let patchedPayload: Record<string, unknown> | undefined;
-    const baseStreamFn = vi.fn((_model, _context, options) => {
-      options?.onPayload?.({});
-      return (async function* () {})();
-    });
-    const model = {
-      api: "openai-completions",
-      provider: "ollama",
-      id: "qwen3:32b",
-      contextWindow: 131072,
-      params: { num_ctx: 0 },
-    };
-
-    const wrapped = createConfiguredOllamaCompatStreamWrapper({
-      provider: "ollama",
-      modelId: "qwen3:32b",
-      model,
-      streamFn: baseStreamFn,
-    } as never);
-
-    await wrapped?.(
-      model as never,
-      { messages: [] } as never,
-      {
-        onPayload: (payload: unknown) => {
-          patchedPayload = payload as Record<string, unknown>;
-        },
-      } as never,
-    );
-
-    const payload = requireRecord(patchedPayload, "patched payload");
-    expect(payload.options).toEqual({ num_ctx: 131072 });
-  });
-
-  it("forwards think=false on native Ollama chat requests when thinking is off", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"ok"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
-      ],
-      async (fetchMock) => {
-        const baseStreamFn = createOllamaStreamFn("http://ollama-host:11434");
-        const model = {
-          api: "ollama",
-          provider: "ollama",
-          id: "qwen3:32b",
-          contextWindow: 131072,
-        };
-
-        const wrapped = createConfiguredOllamaCompatStreamWrapper({
-          provider: "ollama",
-          modelId: "qwen3:32b",
-          model,
-          streamFn: baseStreamFn,
-          thinkingLevel: "off",
-        } as never);
-        if (!wrapped) {
-          throw new Error("Expected wrapped Ollama stream function");
-        }
-
-        const stream = await Promise.resolve(
-          wrapped(
-            model as never,
-            {
-              messages: [{ role: "user", content: "hello" }],
-            } as never,
-            {} as never,
-          ),
-        );
-
-        await collectStreamEvents(stream);
-
-        const requestInit = getGuardedFetchCall(fetchMock).init ?? {};
-        if (typeof requestInit.body !== "string") {
-          throw new Error("Expected string request body");
-        }
-        const requestBody = JSON.parse(requestInit.body) as {
-          think?: boolean;
-          options?: { think?: boolean; num_ctx?: number };
-        };
-        expect(requestBody.think).toBe(false);
-        expect(requestBody.options?.think).toBeUndefined();
-        expect(requestBody.options?.num_ctx).toBeUndefined();
-      },
-    );
-  });
-
-  it("does not overwrite configured native Ollama params.thinking with implicit off", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"ok"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
-      ],
-      async (fetchMock) => {
-        const baseStreamFn = createOllamaStreamFn("http://ollama-host:11434");
-        const model = {
-          api: "ollama",
-          provider: "ollama",
-          id: "qwen3:32b",
-          contextWindow: 131072,
-          params: { thinking: "medium" },
-        };
-
-        const wrapped = createConfiguredOllamaCompatStreamWrapper({
-          provider: "ollama",
-          modelId: "qwen3:32b",
-          model,
-          streamFn: baseStreamFn,
-          thinkingLevel: "off",
-        } as never);
-        if (!wrapped) {
-          throw new Error("Expected wrapped Ollama stream function");
-        }
-
-        const stream = await Promise.resolve(
-          wrapped(
-            model as never,
-            {
-              messages: [{ role: "user", content: "hello" }],
-            } as never,
-            {} as never,
-          ),
-        );
-
-        await collectStreamEvents(stream);
-
-        const requestInit = getGuardedFetchCall(fetchMock).init ?? {};
-        if (typeof requestInit.body !== "string") {
-          throw new Error("Expected string request body");
-        }
-        const requestBody = JSON.parse(requestInit.body) as { think?: string };
-        expect(requestBody.think).toBe("medium");
-      },
-    );
-  });
-
-  it("does not forward truthy configured native Ollama thinking for non-reasoning models", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"ok"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
-      ],
-      async (fetchMock) => {
-        const baseStreamFn = createOllamaStreamFn("http://ollama-host:11434");
-        const model = {
-          api: "ollama",
-          provider: "ollama",
-          id: "llama3.2:latest",
-          contextWindow: 8192,
-          reasoning: false,
-          params: { thinking: "medium" },
-        };
-
-        const wrapped = createConfiguredOllamaCompatStreamWrapper({
-          provider: "ollama",
-          modelId: "llama3.2:latest",
-          model,
-          streamFn: baseStreamFn,
-          thinkingLevel: "off",
-        } as never);
-        if (!wrapped) {
-          throw new Error("Expected wrapped Ollama stream function");
-        }
-
-        const stream = await Promise.resolve(
-          wrapped(
-            model as never,
-            {
-              messages: [{ role: "user", content: "hello" }],
-            } as never,
-            {} as never,
-          ),
-        );
-
-        await collectStreamEvents(stream);
-
-        const requestInit = getGuardedFetchCall(fetchMock).init ?? {};
-        if (typeof requestInit.body !== "string") {
-          throw new Error("Expected string request body");
-        }
-        const requestBody = JSON.parse(requestInit.body) as {
-          think?: string;
-          options?: { think?: string };
-        };
-        expect(requestBody.think).toBeUndefined();
-        expect(requestBody.options?.think).toBeUndefined();
-      },
-    );
-  });
-
-  it("does not forward runtime native Ollama thinking for non-reasoning models", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"ok"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
-      ],
-      async (fetchMock) => {
-        const baseStreamFn = createOllamaStreamFn("http://ollama-host:11434");
-        const model = {
-          api: "ollama",
-          provider: "ollama",
-          id: "llama3.2:latest",
-          contextWindow: 8192,
-          reasoning: false,
-        };
-
-        const wrapped = createConfiguredOllamaCompatStreamWrapper({
-          provider: "ollama",
-          modelId: "llama3.2:latest",
-          model,
-          streamFn: baseStreamFn,
-          thinkingLevel: "low",
-        } as never);
-        if (!wrapped) {
-          throw new Error("Expected wrapped Ollama stream function");
-        }
-
-        const stream = await Promise.resolve(
-          wrapped(
-            model as never,
-            {
-              messages: [{ role: "user", content: "hello" }],
-            } as never,
-            {} as never,
-          ),
-        );
-
-        await collectStreamEvents(stream);
-
-        const requestInit = getGuardedFetchCall(fetchMock).init ?? {};
-        if (typeof requestInit.body !== "string") {
-          throw new Error("Expected string request body");
-        }
-        const requestBody = JSON.parse(requestInit.body) as {
-          think?: string;
-          options?: { think?: string };
-        };
-        expect(requestBody.think).toBeUndefined();
-        expect(requestBody.options?.think).toBeUndefined();
-      },
-    );
-  });
-
-  it("forwards the native think effort on native Ollama chat requests when thinking is enabled", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"ok"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
-      ],
-      async (fetchMock) => {
-        const baseStreamFn = createOllamaStreamFn("http://ollama-host:11434");
-        const model = {
-          api: "ollama",
-          provider: "ollama",
-          id: "qwen3:32b",
-          contextWindow: 131072,
-        };
-
-        const wrapped = createConfiguredOllamaCompatStreamWrapper({
-          provider: "ollama",
-          modelId: "qwen3:32b",
-          model,
-          streamFn: baseStreamFn,
-          thinkingLevel: "low",
-        } as never);
-        if (!wrapped) {
-          throw new Error("Expected wrapped Ollama stream function");
-        }
-
-        const stream = await Promise.resolve(
-          wrapped(
-            model as never,
-            {
-              messages: [{ role: "user", content: "hello" }],
-            } as never,
-            {} as never,
-          ),
-        );
-
-        await collectStreamEvents(stream);
-
-        const requestInit = getGuardedFetchCall(fetchMock).init ?? {};
-        if (typeof requestInit.body !== "string") {
-          throw new Error("Expected string request body");
-        }
-        const requestBody = JSON.parse(requestInit.body) as {
-          think?: boolean | string;
-          options?: { think?: boolean | string; num_ctx?: number };
-        };
-        expect(requestBody.think).toBe("low");
-        expect(requestBody.options?.think).toBeUndefined();
-        expect(requestBody.options?.num_ctx).toBeUndefined();
-      },
-    );
-  });
-
-  it("passes resolved provider request timeouts to native Ollama chat fetches", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"ok"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
-      ],
-      async (fetchMock) => {
-        const stream = await createOllamaTestStream({
-          baseUrl: "http://ollama-host:11434",
-          model: { requestTimeoutMs: 450_000 },
-        });
-
-        await collectStreamEvents(stream);
-
-        expect(getGuardedFetchCall(fetchMock).timeoutMs).toBe(450_000);
-      },
-    );
-  });
-
-  it("passes caller abort signals at guard level when a timeout is present", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"ok"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
-      ],
-      async (fetchMock) => {
-        const signal = new AbortController().signal;
-        const stream = await createOllamaTestStream({
-          baseUrl: "http://ollama-host:11434",
-          options: { signal, timeoutMs: 123_456 },
-        });
-
-        await collectStreamEvents(stream);
-
-        const request = getGuardedFetchCall(fetchMock);
-        expect(request.timeoutMs).toBe(123_456);
-        expect(request.signal).toBe(signal);
-        expect(request.init?.signal).toBeUndefined();
-      },
-    );
-  });
-
-  it("maps native Ollama max thinking to think=high on the wire", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"ok"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
-      ],
-      async (fetchMock) => {
-        const baseStreamFn = createOllamaStreamFn("http://ollama-host:11434");
-        const model = {
-          api: "ollama",
-          provider: "ollama",
-          id: "gpt-oss:20b",
-          contextWindow: 131072,
-        };
-
-        const wrapped = createConfiguredOllamaCompatStreamWrapper({
-          provider: "ollama",
-          modelId: "gpt-oss:20b",
-          model,
-          streamFn: baseStreamFn,
-          thinkingLevel: "max",
-        } as never);
-        if (!wrapped) {
-          throw new Error("Expected wrapped Ollama stream function");
-        }
-
-        const stream = await Promise.resolve(
-          wrapped(
-            model as never,
-            {
-              messages: [{ role: "user", content: "hello" }],
-            } as never,
-            {} as never,
-          ),
-        );
-
-        await collectStreamEvents(stream);
-
-        const requestInit = getGuardedFetchCall(fetchMock).init ?? {};
-        if (typeof requestInit.body !== "string") {
-          throw new Error("Expected string request body");
-        }
-        const requestBody = JSON.parse(requestInit.body) as {
-          think?: boolean | string;
-          options?: { think?: boolean | string; num_ctx?: number };
-        };
-        expect(requestBody.think).toBe("high");
-        expect(requestBody.options?.think).toBeUndefined();
-        expect(requestBody.options?.num_ctx).toBeUndefined();
-      },
-    );
-  });
-
-  it("sends custom-provider Ollama chat requests with the bare Ollama model id", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"ok"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
-      ],
-      async (fetchMock) => {
-        const streamFn = createOllamaStreamFn("http://ollama-host:11434");
-        const model = {
-          api: "ollama",
-          provider: "ollama-spark",
-          id: "ollama-spark/qwen3:32b",
-          contextWindow: 131072,
-        };
-
-        const stream = await Promise.resolve(
-          streamFn(
-            model as never,
-            {
-              messages: [{ role: "user", content: "hello" }],
-            } as never,
-            {} as never,
-          ),
-        );
-
-        await collectStreamEvents(stream);
-
-        const requestInit = getGuardedFetchCall(fetchMock).init ?? {};
-        if (typeof requestInit.body !== "string") {
-          throw new Error("Expected string request body");
-        }
-        const requestBody = JSON.parse(requestInit.body) as { model?: string };
-        expect(requestBody.model).toBe("qwen3:32b");
-      },
-    );
-  });
-
-  it("adds direct type hints to native Ollama tool schemas before sending them", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"ok"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
-      ],
-      async (fetchMock) => {
-        const streamFn = createOllamaStreamFn("http://ollama-host:11434");
-        const model = {
-          api: "ollama",
-          provider: "ollama",
-          id: "qwen3:32b",
-          contextWindow: 131072,
-        };
-
-        const stream = await Promise.resolve(
-          streamFn(
-            model as never,
-            {
-              messages: [{ role: "user", content: "hello" }],
-              tools: [
-                {
-                  name: "search",
-                  description: "search",
-                  parameters: {
-                    properties: {
-                      query: {
-                        anyOf: [{ type: "string" }, { type: "null" }],
-                      },
-                      tags: {
-                        items: { type: "string" },
-                      },
-                    },
-                    required: ["query"],
-                  },
-                },
-              ],
-            } as never,
-            {} as never,
-          ),
-        );
-
-        await collectStreamEvents(stream);
-
-        const requestInit = getGuardedFetchCall(fetchMock).init ?? {};
-        if (typeof requestInit.body !== "string") {
-          throw new Error("Expected string request body");
-        }
-        const requestBody = JSON.parse(requestInit.body) as {
-          tools?: Array<{
-            function?: {
-              parameters?: {
-                type?: string;
-                properties?: Record<string, { type?: string }>;
-              };
-            };
-          }>;
-        };
-        const parameters = requestBody.tools?.[0]?.function?.parameters;
-        expect(parameters?.type).toBe("object");
-        expect(parameters?.properties?.query?.type).toBe("string");
-        expect(parameters?.properties?.tags?.type).toBe("array");
-      },
-    );
+    expect(body.options).not.toHaveProperty("num_ctx");
   });
 });
 
 describe("convertToOllamaMessages", () => {
-  it("converts user text messages", () => {
-    const messages = [{ role: "user", content: "hello" }];
-    const result = convertToOllamaMessages(messages);
-    expect(result).toEqual([{ role: "user", content: "hello" }]);
-  });
-
-  it("converts user messages with content parts", () => {
-    const messages = [
-      {
-        role: "user",
-        content: [
-          { type: "text", text: "describe this" },
-          { type: "image", data: "base64data" },
-        ],
-      },
-    ];
-    const result = convertToOllamaMessages(messages);
-    expect(result).toEqual([{ role: "user", content: "describe this", images: ["base64data"] }]);
-  });
-
-  it("prepends system message when provided", () => {
-    const messages = [{ role: "user", content: "hello" }];
-    const result = convertToOllamaMessages(messages, "You are helpful.");
-    expect(result[0]).toEqual({ role: "system", content: "You are helpful." });
-    expect(result[1]).toEqual({ role: "user", content: "hello" });
-  });
-
-  it("converts assistant messages with toolCall content blocks", () => {
-    const messages = [
-      {
-        role: "assistant",
-        content: [
-          { type: "text", text: "Let me check." },
-          { type: "toolCall", id: "call_1", name: "bash", arguments: { command: "ls" } },
-        ],
-      },
-    ];
-    const result = convertToOllamaMessages(messages);
-    expect(result[0].role).toBe("assistant");
-    expect(result[0].content).toBe("Let me check.");
-    expect(result[0].tool_calls).toEqual([
-      { function: { name: "bash", arguments: { command: "ls" } } },
-    ]);
-  });
-
-  it("normalizes provider-prefixed tool-call names before Ollama replay", () => {
-    const messages = [
-      {
-        role: "assistant",
-        content: [
-          { type: "toolCall", id: "call_1", name: "functions.exec", arguments: { command: "pwd" } },
-          { type: "tool_use", id: "call_2", name: "tools/read", input: { path: "README.md" } },
-        ],
-      },
-    ];
-    const result = convertToOllamaMessages(messages);
-    expect(result[0].tool_calls).toEqual([
-      { function: { name: "exec", arguments: { command: "pwd" } } },
-      { function: { name: "read", arguments: { path: "README.md" } } },
-    ]);
-  });
-
-  it("preserves exact allowlisted tool-prefix names before Ollama replay", () => {
-    const messages = [
-      {
-        role: "assistant",
-        content: [
-          { type: "toolCall", id: "call_1", name: "tool_a", arguments: { value: 1 } },
-          { type: "tool_use", id: "call_2", name: "tools_invoke_test", input: { value: 2 } },
-          { type: "toolCall", id: "call_3", name: "function-run", arguments: { value: 3 } },
-        ],
-      },
-    ];
-    const result = convertToOllamaMessages(messages, undefined, {
-      availableToolNames: new Set(["tool_a", "tools_invoke_test", "function-run"]),
-    });
-    expect(result[0].tool_calls).toEqual([
-      { function: { name: "tool_a", arguments: { value: 1 } } },
-      { function: { name: "tools_invoke_test", arguments: { value: 2 } } },
-      { function: { name: "function-run", arguments: { value: 3 } } },
-    ]);
-  });
-
-  it("strips underscore and dash provider prefixes only when the suffix is allowlisted", () => {
-    const messages = [
-      {
-        role: "assistant",
-        content: [
+  it("normalizes allowlisted replay prefixes without changing real tool names", () => {
+    expect(
+      convertAssistantContent(
+        [
           { type: "toolCall", id: "call_1", name: "tools_exec", arguments: { command: "pwd" } },
-          { type: "tool_use", id: "call_2", name: "function-read", input: { path: "." } },
+          { type: "toolCall", id: "call_2", name: "function-read", arguments: { path: "." } },
           { type: "toolCall", id: "call_3", name: "tool_missing", arguments: {} },
-        ],
-      },
-    ];
-    const result = convertToOllamaMessages(messages, undefined, {
-      availableToolNames: new Set(["exec", "read"]),
-    });
-    expect(result[0].tool_calls).toEqual([
-      { function: { name: "exec", arguments: { command: "pwd" } } },
-      { function: { name: "read", arguments: { path: "." } } },
-      { function: { name: "tool_missing", arguments: {} } },
-    ]);
-  });
-
-  it("keeps non-prefixed Ollama replay tool names intact", () => {
-    const messages = [
-      {
-        role: "assistant",
-        content: [
-          { type: "toolCall", id: "call_1", name: "functionshell", arguments: {} },
-          { type: "toolCall", id: "call_2", name: "tooling", arguments: {} },
-          { type: "toolCall", id: "call_3", name: "tools", arguments: {} },
           { type: "toolCall", id: "call_4", name: "tool_a", arguments: {} },
         ],
-      },
-    ];
-    const result = convertToOllamaMessages(messages);
-    expect(result[0].tool_calls).toEqual([
-      { function: { name: "functionshell", arguments: {} } },
-      { function: { name: "tooling", arguments: {} } },
-      { function: { name: "tools", arguments: {} } },
-      { function: { name: "tool_a", arguments: {} } },
-    ]);
+        { availableToolNames: new Set(["exec", "read", "tool_a"]) },
+      )[0],
+    ).toEqual({
+      role: "assistant",
+      content: "",
+      tool_calls: [
+        { id: "call_1", function: { name: "exec", arguments: { command: "pwd" } } },
+        { id: "call_2", function: { name: "read", arguments: { path: "." } } },
+        { id: "call_3", function: { name: "tool_missing", arguments: {} } },
+        { id: "call_4", function: { name: "tool_a", arguments: {} } },
+      ],
+    });
   });
 
-  it("deserializes string arguments back to objects for Ollama (round-trip fix)", () => {
-    // When tool calls round-trip through OpenAI-format storage, arguments
-    // are serialized as a JSON string.  Ollama expects an object.
-    const messages = [
-      {
-        role: "assistant",
-        content: [
-          {
-            type: "toolCall",
-            id: "call_2",
-            name: "Read",
-            arguments: '{"file_path":"/tmp/test.txt"}',
-          },
-        ],
-      },
-    ];
-    const result = convertToOllamaMessages(messages);
-    expect(result[0].tool_calls).toEqual([
-      { function: { name: "Read", arguments: { file_path: "/tmp/test.txt" } } },
-    ]);
-  });
-
-  it("handles tool_use blocks with string input (Anthropic format round-trip)", () => {
-    const messages = [
-      {
-        role: "assistant",
-        content: [
-          { type: "tool_use", id: "toolu_1", name: "exec", input: '{"command":"echo hello"}' },
-        ],
-      },
-    ];
-    const result = convertToOllamaMessages(messages);
-    expect(result[0].tool_calls).toEqual([
-      { function: { name: "exec", arguments: { command: "echo hello" } } },
-    ]);
-  });
-
-  it("preserves unsafe integers as strings when replay args are deserialized", () => {
-    const messages = [
-      {
-        role: "assistant",
-        content: [
-          {
-            type: "toolCall",
-            id: "call_3",
-            name: "read",
-            arguments: '{"path":9223372036854775807,"nested":{"thread":1234567890123456789}}',
-          },
-        ],
-      },
-    ];
-    const result = convertToOllamaMessages(messages);
-    expect(result[0].tool_calls).toEqual([
-      {
-        function: {
-          name: "read",
-          arguments: {
-            path: "9223372036854775807",
-            nested: { thread: "1234567890123456789" },
-          },
-        },
-      },
-    ]);
-  });
-  it("converts tool result messages with 'tool' role", () => {
-    const messages = [{ role: "tool", content: "file1.txt\nfile2.txt" }];
-    const result = convertToOllamaMessages(messages);
-    expect(result).toEqual([{ role: "tool", content: "file1.txt\nfile2.txt" }]);
-  });
-
-  it("converts SDK 'toolResult' role to Ollama 'tool' role", () => {
-    const messages = [{ role: "toolResult", content: "command output here" }];
-    const result = convertToOllamaMessages(messages);
-    expect(result).toEqual([{ role: "tool", content: "command output here" }]);
-  });
-
-  it("includes tool_name from SDK toolResult messages", () => {
-    const messages = [{ role: "toolResult", content: "file contents here", toolName: "read" }];
-    const result = convertToOllamaMessages(messages);
-    expect(result).toEqual([{ role: "tool", content: "file contents here", tool_name: "read" }]);
-  });
-
-  it("omits tool_name when not provided in toolResult", () => {
-    const messages = [{ role: "toolResult", content: "output" }];
-    const result = convertToOllamaMessages(messages);
-    expect(result).toEqual([{ role: "tool", content: "output" }]);
-    expect(result[0]).not.toHaveProperty("tool_name");
-  });
-
-  it("handles empty messages array", () => {
-    const result = convertToOllamaMessages([]);
-    expect(result).toStrictEqual([]);
+  it("replays thinking alongside text without redacted blocks", () => {
+    expect(
+      convertAssistantContent([
+        { type: "thinking", thinking: "Check the directory.\n" },
+        { type: "thinking", thinking: "Then report its contents." },
+        { type: "thinking", thinking: "redacted reasoning", redacted: true },
+        { type: "text", text: "Let me check." },
+        { type: "toolCall", id: "call_1", name: "bash", arguments: { command: "ls" } },
+      ])[0],
+    ).toEqual({
+      role: "assistant",
+      content: "Let me check.",
+      thinking: "Check the directory.\nThen report its contents.",
+      tool_calls: [{ id: "call_1", ...bashCall }],
+    });
   });
 });
 
 describe("buildAssistantMessage", () => {
-  const modelInfo = { api: "ollama", provider: "ollama", id: "qwen3:32b" };
-
-  it("builds text-only response", () => {
-    const response = {
-      model: "qwen3:32b",
-      created_at: "2026-01-01T00:00:00Z",
-      message: { role: "assistant" as const, content: "Hello!" },
-      done: true,
-      prompt_eval_count: 10,
-      eval_count: 5,
-    };
-    const result = buildAssistantMessage(response, modelInfo);
-    expect(result.role).toBe("assistant");
-    expect(result.content).toEqual([{ type: "text", text: "Hello!" }]);
+  const emojiAnswer =
+    "This is a normal Kimi cloud answer with enough length to cross the prefix threshold and no hidden reasoning leak. ☀️sunshine should remain visible to the user.";
+  it("preserves visible content for Kimi emoji variation selectors", () => {
+    const result = buildAssistantMessage(createAssistantResponse({ content: emojiAnswer }), {
+      ...modelInfo,
+      id: "kimi-k2.6:cloud",
+    });
     expect(result.stopReason).toBe("stop");
-    expect(result.usage.input).toBe(10);
-    expect(result.usage.output).toBe(5);
-    expect(result.usage.totalTokens).toBe(15);
-  });
-
-  it("keeps thinking-only output when content is empty", () => {
-    const response = {
-      model: "qwen3:32b",
-      created_at: "2026-01-01T00:00:00Z",
-      message: {
-        role: "assistant" as const,
-        content: "",
-        thinking: "Thinking output",
-      },
-      done: true,
-    };
-    const result = buildAssistantMessage(response, modelInfo);
-    expect(result.stopReason).toBe("stop");
-    expect(result.content).toEqual([{ type: "thinking", thinking: "Thinking output" }]);
-  });
-
-  it("keeps reasoning-only output when content and thinking are empty", () => {
-    const response = {
-      model: "qwen3:32b",
-      created_at: "2026-01-01T00:00:00Z",
-      message: {
-        role: "assistant" as const,
-        content: "",
-        reasoning: "Reasoning output",
-      },
-      done: true,
-    };
-    const result = buildAssistantMessage(response, modelInfo);
-    expect(result.stopReason).toBe("stop");
-    expect(result.content).toEqual([{ type: "thinking", thinking: "Reasoning output" }]);
-  });
-
-  it("estimates usage when Ollama omits eval counters", () => {
-    const response = {
-      model: "qwen3:32b",
-      created_at: "2026-01-01T00:00:00Z",
-      message: { role: "assistant" as const, content: "Estimated output" },
-      done: true,
-    };
-    const result = buildAssistantMessage(response, modelInfo, { input: 11, output: 4 });
-    expect(result.usage.input).toBe(11);
-    expect(result.usage.output).toBe(4);
-    expect(result.usage.totalTokens).toBe(15);
-  });
-
-  it("preserves explicit zero usage counters from Ollama", () => {
-    const response = {
-      model: "qwen3:32b",
-      created_at: "2026-01-01T00:00:00Z",
-      message: { role: "assistant" as const, content: "" },
-      done: true,
-      prompt_eval_count: 0,
-      eval_count: 0,
-    };
-    const result = buildAssistantMessage(response, modelInfo, { input: 11, output: 4 });
-    expect(result.usage.input).toBe(0);
-    expect(result.usage.output).toBe(0);
-    expect(result.usage.totalTokens).toBe(0);
-  });
-
-  it("builds response with tool calls", () => {
-    const response = {
-      model: "qwen3:32b",
-      created_at: "2026-01-01T00:00:00Z",
-      message: {
-        role: "assistant" as const,
-        content: "",
-        tool_calls: [{ function: { name: "bash", arguments: { command: "ls -la" } } }],
-      },
-      done: true,
-      prompt_eval_count: 20,
-      eval_count: 10,
-    };
-    const result = buildAssistantMessage(response, modelInfo);
-    expect(result.stopReason).toBe("toolUse");
-    expect(result.content.length).toBe(1); // toolCall only (empty content is skipped)
-    expect(result.content[0].type).toBe("toolCall");
-    const toolCall = result.content[0] as {
-      type: "toolCall";
-      id: string;
-      name: string;
-      arguments: Record<string, unknown>;
-    };
-    expect(toolCall.name).toBe("bash");
-    expect(toolCall.arguments).toEqual({ command: "ls -la" });
-    expect(toolCall.id).toMatch(/^ollama_call_[0-9a-f-]{36}$/);
-  });
-
-  it("normalizes provider-prefixed tool-call names in Ollama responses", () => {
-    const response = {
-      model: "qwen3:32b",
-      created_at: "2026-01-01T00:00:00Z",
-      message: {
-        role: "assistant" as const,
-        content: "",
-        tool_calls: [
-          { function: { name: "functions.exec", arguments: { command: "pwd" } } },
-          { function: { name: "tools/read", arguments: { path: "README.md" } } },
-        ],
-      },
-      done: true,
-    };
-    const result = buildAssistantMessage(response, modelInfo);
-    expect(result.content).toHaveLength(2);
-    expectToolCallContent(result.content[0], { name: "exec", arguments: { command: "pwd" } });
-    expectToolCallContent(result.content[1], { name: "read", arguments: { path: "README.md" } });
-  });
-
-  it("preserves exact allowlisted tool-prefix names in Ollama responses", () => {
-    const response = {
-      model: "qwen3:32b",
-      created_at: "2026-01-01T00:00:00Z",
-      message: {
-        role: "assistant" as const,
-        content: "",
-        tool_calls: [
-          { function: { name: "tool_a", arguments: { value: 1 } } },
-          { function: { name: "tools_invoke_test", arguments: { value: 2 } } },
-          { function: { name: "function-run", arguments: { value: 3 } } },
-        ],
-      },
-      done: true,
-    };
-    const result = buildAssistantMessage(response, modelInfo, undefined, {
-      availableToolNames: new Set(["tool_a", "tools_invoke_test", "function-run"]),
-    });
-    expect(result.content).toHaveLength(3);
-    expectToolCallContent(result.content[0], { name: "tool_a", arguments: { value: 1 } });
-    expectToolCallContent(result.content[1], {
-      name: "tools_invoke_test",
-      arguments: { value: 2 },
-    });
-    expectToolCallContent(result.content[2], { name: "function-run", arguments: { value: 3 } });
-  });
-
-  it("keeps non-prefixed Ollama response tool names intact", () => {
-    const response = {
-      model: "qwen3:32b",
-      created_at: "2026-01-01T00:00:00Z",
-      message: {
-        role: "assistant" as const,
-        content: "",
-        tool_calls: [
-          { function: { name: "functionshell", arguments: {} } },
-          { function: { name: "tooling", arguments: {} } },
-          { function: { name: "tools", arguments: {} } },
-          { function: { name: "tool_a", arguments: {} } },
-        ],
-      },
-      done: true,
-    };
-    const result = buildAssistantMessage(response, modelInfo);
-    expect(result.content).toHaveLength(4);
-    expectToolCallContent(result.content[0], { name: "functionshell", arguments: {} });
-    expectToolCallContent(result.content[1], { name: "tooling", arguments: {} });
-    expectToolCallContent(result.content[2], { name: "tools", arguments: {} });
-    expectToolCallContent(result.content[3], { name: "tool_a", arguments: {} });
-  });
-
-  it("parses stringified tool call arguments from Ollama responses", () => {
-    const response = {
-      model: "qwen3:32b",
-      created_at: "2026-01-01T00:00:00Z",
-      message: {
-        role: "assistant" as const,
-        content: "",
-        tool_calls: [{ function: { name: "bash", arguments: '{"command":"ls","path":"/tmp"}' } }],
-      },
-      done: true,
-    };
-    const result = buildAssistantMessage(response, modelInfo);
-    expectToolCallContent(result.content[0], {
-      name: "bash",
-      arguments: { command: "ls", path: "/tmp" },
-    });
-  });
-
-  it("preserves unsafe integers in stringified tool call arguments", () => {
-    const response = {
-      model: "qwen3:32b",
-      created_at: "2026-01-01T00:00:00Z",
-      message: {
-        role: "assistant" as const,
-        content: "",
-        tool_calls: [
-          {
-            function: {
-              name: "send",
-              arguments: '{"target":9223372036854775807,"nested":{"thread":1234567890123456789}}',
-            },
-          },
-        ],
-      },
-      done: true,
-    };
-    const result = buildAssistantMessage(response, modelInfo);
-    expectToolCallContent(result.content[0], {
-      name: "send",
-      arguments: {
-        target: "9223372036854775807",
-        nested: { thread: "1234567890123456789" },
-      },
-    });
-  });
-
-  it("falls back to empty arguments for malformed stringified tool call arguments", () => {
-    const response = {
-      model: "qwen3:32b",
-      created_at: "2026-01-01T00:00:00Z",
-      message: {
-        role: "assistant" as const,
-        content: "",
-        tool_calls: [{ function: { name: "bash", arguments: '{"command":"ls"' } }],
-      },
-      done: true,
-    };
-    const result = buildAssistantMessage(response, modelInfo);
-    expectToolCallContent(result.content[0], { name: "bash", arguments: {} });
-  });
-
-  it("sets all costs to zero for local models", () => {
-    const response = {
-      model: "qwen3:32b",
-      created_at: "2026-01-01T00:00:00Z",
-      message: { role: "assistant" as const, content: "ok" },
-      done: true,
-    };
-    const result = buildAssistantMessage(response, modelInfo);
-    expect(result.usage.cost).toEqual({
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      total: 0,
-    });
+    expect(result.content).toEqual([{ type: "text", text: emojiAnswer }]);
   });
 });
 
-// Helper: build a ReadableStreamDefaultReader from NDJSON lines
-function mockNdjsonReader(lines: string[]): ReadableStreamDefaultReader<Uint8Array> {
+function createPendingCancelNdjsonStream(lines: string[]) {
   const encoder = new TextEncoder();
-  const payload = lines.join("\n") + "\n";
-  let consumed = false;
-  return {
-    read: async () => {
-      if (consumed) {
-        return { done: true as const, value: undefined };
-      }
-      consumed = true;
-      return { done: false as const, value: encoder.encode(payload) };
+  const { promise: cancelStarted, resolve: markCancelStarted } = Promise.withResolvers<void>();
+  const { promise: cancelPending, resolve: settleCancel } = Promise.withResolvers<void>();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(`${lines.join("\n")}\n`));
     },
-    releaseLock: () => {},
-    cancel: async () => {},
-    closed: Promise.resolve(undefined),
-  } as unknown as ReadableStreamDefaultReader<Uint8Array>;
-}
-
-async function expectDoneEventContent(lines: string[], expectedContent: unknown) {
-  await withMockNdjsonFetch(lines, async () => {
-    const stream = await createOllamaTestStream({ baseUrl: "http://ollama-host:11434" });
-    const events = await collectStreamEvents(stream);
-
-    const doneEvent = events.at(-1);
-    if (!doneEvent || doneEvent.type !== "done") {
-      throw new Error("Expected done event");
-    }
-
-    expect(doneEvent.message.content).toEqual(expectedContent);
+    cancel() {
+      markCancelStarted();
+      return cancelPending;
+    },
   });
+  return {
+    cancelPending,
+    cancelStarted,
+    reader: stream.getReader(),
+    settleCancel,
+    stream,
+  };
 }
 
 describe("parseNdjsonStream", () => {
-  it("parses text-only streaming chunks", async () => {
-    const reader = mockNdjsonReader([
-      '{"model":"m","created_at":"t","message":{"role":"assistant","content":"Hello"},"done":false}',
-      '{"model":"m","created_at":"t","message":{"role":"assistant","content":" world"},"done":false}',
-      '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":5,"eval_count":2}',
+  it("unlocks a real stream before pending cancellation settles on early break", async () => {
+    const source = createPendingCancelNdjsonStream([
+      ndjson({ content: "one" }),
+      ndjson({ content: "two" }, { done: true }),
     ]);
-    const chunks = [];
-    for await (const chunk of parseNdjsonStream(reader)) {
-      chunks.push(chunk);
-    }
-    expect(chunks).toHaveLength(3);
-    expect(chunks[0].message.content).toBe("Hello");
-    expect(chunks[1].message.content).toBe(" world");
-    expect(chunks[2].done).toBe(true);
-  });
-
-  it("parses tool_calls from intermediate chunk (not final)", async () => {
-    // Ollama sends tool_calls in done:false chunk, final done:true has no tool_calls
-    const reader = mockNdjsonReader([
-      '{"model":"m","created_at":"t","message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"bash","arguments":{"command":"ls"}}}]},"done":false}',
-      '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":10,"eval_count":5}',
-    ]);
-    const chunks = [];
-    for await (const chunk of parseNdjsonStream(reader)) {
-      chunks.push(chunk);
-    }
-    expect(chunks).toHaveLength(2);
-    expect(chunks[0].done).toBe(false);
-    expect(chunks[0].message.tool_calls).toHaveLength(1);
-    expect(chunks[0].message.tool_calls![0].function.name).toBe("bash");
-    expect(chunks[1].done).toBe(true);
-    expect(chunks[1].message.tool_calls).toBeUndefined();
-  });
-
-  it("accumulates tool_calls across multiple intermediate chunks", async () => {
-    const reader = mockNdjsonReader([
-      '{"model":"m","created_at":"t","message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"read","arguments":{"path":"/tmp/a"}}}]},"done":false}',
-      '{"model":"m","created_at":"t","message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"bash","arguments":{"command":"ls"}}}]},"done":false}',
-      '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true}',
-    ]);
-
-    // Simulate the accumulation logic from createOllamaStreamFn
-    const accumulatedToolCalls: Array<{
-      function: { name: string; arguments: unknown };
-    }> = [];
-    const chunks = [];
-    for await (const chunk of parseNdjsonStream(reader)) {
-      chunks.push(chunk);
-      if (chunk.message?.tool_calls) {
-        accumulatedToolCalls.push(...chunk.message.tool_calls);
+    const iteration = (async () => {
+      for await (const chunk of parseNdjsonStream(source.reader)) {
+        expect(chunk.message.content).toBe("one");
+        break;
       }
-    }
-    expect(accumulatedToolCalls).toHaveLength(2);
-    expect(accumulatedToolCalls[0].function.name).toBe("read");
-    expect(accumulatedToolCalls[1].function.name).toBe("bash");
-    // Final done:true chunk has no tool_calls
-    expect(chunks[2].message.tool_calls).toBeUndefined();
-  });
+    })();
 
-  it("preserves unsafe integer tool arguments as exact strings", async () => {
-    const reader = mockNdjsonReader([
-      '{"model":"m","created_at":"t","message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"send","arguments":{"target":1234567890123456789,"nested":{"thread":9223372036854775807}}}}]},"done":false}',
-    ]);
+    await source.cancelStarted;
+    await iteration;
+    expect(source.stream.locked).toBe(false);
 
-    const chunks = [];
-    for await (const chunk of parseNdjsonStream(reader)) {
-      chunks.push(chunk);
-    }
-
-    const args = chunks[0]?.message.tool_calls?.[0]?.function.arguments as
-      | { target?: unknown; nested?: { thread?: unknown } }
-      | undefined;
-    expect(args?.target).toBe("1234567890123456789");
-    expect(args?.nested?.thread).toBe("9223372036854775807");
-  });
-
-  it("keeps safe integer tool arguments as numbers", async () => {
-    const reader = mockNdjsonReader([
-      '{"model":"m","created_at":"t","message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"send","arguments":{"retries":3,"delayMs":2500}}}]},"done":false}',
-    ]);
-
-    const chunks = [];
-    for await (const chunk of parseNdjsonStream(reader)) {
-      chunks.push(chunk);
-    }
-
-    const args = chunks[0]?.message.tool_calls?.[0]?.function.arguments as
-      | { retries?: unknown; delayMs?: unknown }
-      | undefined;
-    expect(args?.retries).toBe(3);
-    expect(args?.delayMs).toBe(2500);
+    source.settleCancel();
+    await source.cancelPending;
   });
 });
 
-async function withMockNdjsonFetch(
-  lines: string[],
-  run: (fetchMock: typeof fetchWithSsrFGuardMock) => Promise<void>,
-): Promise<void> {
-  fetchWithSsrFGuardMock.mockImplementation(async () => {
-    const payload = lines.join("\n");
-    return {
-      response: new Response(`${payload}\n`, {
-        status: 200,
-        headers: { "Content-Type": "application/x-ndjson" },
-      }),
-      release: vi.fn(async () => undefined),
-    };
-  });
-  await run(fetchWithSsrFGuardMock);
+const ndjsonHeaders = { "Content-Type": "application/x-ndjson" };
+const successCounts = { done: true, prompt_eval_count: 1, eval_count: 1 };
+const successBody = [ndjson({ content: "ok" }), ndjson({}, successCounts)].join("\n") + "\n";
+
+function mockResponse(body: BodyInit | null, init?: ResponseInit, refreshTimeout?: () => void) {
+  const release = vi.fn(async () => undefined);
+  guardedFetch.mockResolvedValue({ response: new Response(body, init), release, refreshTimeout });
+  return release;
 }
 
-function createControlledNdjsonFetch(): {
-  fetchImpl: () => Promise<{ response: Response; release: () => Promise<void> }>;
-  pushLine: (line: string) => void;
-  close: () => void;
-} {
+const mockSuccess = () => mockResponse(successBody, { headers: ndjsonHeaders });
+
+function createControlledNdjsonFetch() {
   const encoder = new TextEncoder();
   let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
   const body = new ReadableStream<Uint8Array>({
@@ -1288,869 +259,835 @@ function createControlledNdjsonFetch(): {
       controller = streamController;
     },
   });
+  const refreshTimeout = vi.fn();
+  const release = mockResponse(body, { headers: ndjsonHeaders }, refreshTimeout);
   return {
-    fetchImpl: async () => ({
-      response: new Response(body, {
-        status: 200,
-        headers: { "Content-Type": "application/x-ndjson" },
-      }),
-      release: vi.fn(async () => undefined),
-    }),
-    pushLine(line: string) {
-      if (!controller) {
-        throw new Error("NDJSON controller not initialized");
-      }
-      controller.enqueue(encoder.encode(`${line}\n`));
-    },
-    close() {
-      if (!controller) {
-        throw new Error("NDJSON controller not initialized");
-      }
-      controller.close();
-    },
+    release,
+    refreshTimeout,
+    pushLine: (line: string) =>
+      expectDefined(controller, "NDJSON controller").enqueue(encoder.encode(`${line}\n`)),
+    close: () => expectDefined(controller, "NDJSON controller").close(),
   };
 }
 
-function getGuardedFetchCall(fetchMock: typeof fetchWithSsrFGuardMock): GuardedFetchCall {
-  return (fetchMock.mock.calls.at(0)?.[0] as GuardedFetchCall | undefined) ?? { url: "" };
+function requestCall(): GuardedFetchCall {
+  return (guardedFetch.mock.calls.at(0)?.[0] as GuardedFetchCall | undefined) ?? { url: "" };
 }
 
-async function createOllamaTestStream(params: {
-  baseUrl: string;
-  defaultHeaders?: Record<string, string>;
-  model?: Record<string, unknown>;
-  options?: {
-    apiKey?: string;
-    maxTokens?: number;
-    temperature?: number;
-    signal?: AbortSignal;
-    timeoutMs?: number;
-    headers?: Record<string, string>;
-  };
-}) {
-  const streamFn = createOllamaStreamFn(params.baseUrl, params.defaultHeaders);
+function requestBody(): Record<string, unknown> {
+  const body = requestCall().init?.body;
+  if (typeof body !== "string") {
+    throw new Error("Expected string request body");
+  }
+  return requireRecord(JSON.parse(body), "Ollama request body");
+}
+
+async function openStream(
+  params: {
+    baseUrl?: string;
+    configured?: Parameters<typeof createConfiguredOllamaStreamFn>[0];
+    defaultHeaders?: Record<string, string>;
+    model?: Record<string, unknown>;
+    context?: Record<string, unknown>;
+    options?: Parameters<ReturnType<typeof createOllamaStreamFn>>[2] &
+      Partial<
+        Record<"timeoutMs" | "topP" | "seed" | "frequencyPenalty" | "presencePenalty", number>
+      >;
+  } = {},
+) {
+  const streamFn = params.configured
+    ? createConfiguredOllamaStreamFn(params.configured)
+    : createOllamaStreamFn(params.baseUrl ?? "http://ollama-host:11434", params.defaultHeaders);
   return streamFn(
     {
       id: "qwen3:32b",
       api: "ollama",
       provider: "custom-ollama",
+      input: ["text"],
       contextWindow: 131072,
       ...params.model,
     } as unknown as Parameters<typeof streamFn>[0],
-    {
+    (params.context ?? {
       messages: [{ role: "user", content: "hello" }],
-    } as unknown as Parameters<typeof streamFn>[1],
+    }) as unknown as Parameters<typeof streamFn>[1],
     (params.options ?? {}) as unknown as Parameters<typeof streamFn>[2],
   );
 }
 
-async function collectStreamEvents<T>(stream: AsyncIterable<T>): Promise<T[]> {
-  const events: T[] = [];
-  for await (const event of stream) {
-    events.push(event);
-  }
-  return events;
+type OllamaLocalService = NonNullable<
+  Parameters<typeof createConfiguredOllamaStreamFn>[0]["localService"]
+>;
+
+async function openManaged(params: {
+  baseUrl?: string;
+  providerId?: string;
+  defaultHeaders?: Record<string, string>;
+  model?: Record<string, unknown>;
+  context?: Record<string, unknown>;
+  options?: Parameters<ReturnType<typeof createConfiguredOllamaStreamFn>>[2];
+  acquire: OllamaLocalService["acquire"];
+}) {
+  const baseUrl = params.baseUrl ?? "http://provider-host:11434";
+  const providerId = params.providerId ?? "custom-ollama";
+  return openStream({
+    ...params,
+    baseUrl,
+    model: { provider: providerId, ...params.model },
+    configured: {
+      model: { baseUrl, headers: params.defaultHeaders },
+      providerBaseUrl: baseUrl,
+      localService: { providerId, acquire: params.acquire },
+    },
+  });
 }
 
-async function nextEventWithin<T>(
-  iterator: AsyncIterator<T>,
-  timeoutMs = 100,
-): Promise<IteratorResult<T> | "timeout"> {
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    return await Promise.race([
-      iterator.next(),
-      new Promise<"timeout">((resolve) => {
-        timer = setTimeout(() => resolve("timeout"), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer) {
-      clearTimeout(timer);
+async function expectNext(
+  iterator: AsyncIterator<OllamaStreamEvent>,
+  value: Record<string, unknown>,
+) {
+  await expect(iterator.next()).resolves.toMatchObject({ done: false, value });
+}
+
+const collectEvents = async (params: Parameters<typeof openStream>[0] = {}) =>
+  Array.fromAsync(await openStream(params));
+const collectManaged = async (params: Parameters<typeof openManaged>[0]) =>
+  Array.fromAsync(await openManaged(params));
+
+function rejectWhenAborted(signal: AbortSignal): Promise<never> {
+  return new Promise((_, reject) => {
+    const rejectWithReason = () =>
+      reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
+    if (signal.aborted) {
+      rejectWithReason();
+      return;
     }
+    signal.addEventListener("abort", rejectWithReason, { once: true });
+  });
+}
+
+type OllamaStreamEvent = AssistantMessageEvent;
+
+function expectEventTypes(events: OllamaStreamEvent[], types: string) {
+  expect(events.map((event) => event.type)).toEqual(types.split(" "));
+}
+
+function expectTextAppends(events: OllamaStreamEvent[], text: string) {
+  const deltas = events.filter((event) => event.type === "text_delta");
+  expect(deltas.map((event) => event.delta).join("")).toBe(text);
+  for (const delta of deltas) {
+    expect(delta.contentIndex).toBe(0);
+    expect(delta).not.toHaveProperty("partial");
   }
+}
+
+async function collectMockedOllamaEvents(
+  lines: string[],
+  params: Parameters<typeof openStream>[0] = {},
+): Promise<OllamaStreamEvent[]> {
+  mockResponse(lines.join("\n") + "\n", { headers: ndjsonHeaders });
+  return collectEvents(params);
+}
+
+function collectKimiEvents(messages: Partial<AssistantResponseMessage>[]) {
+  return collectMockedOllamaEvents(
+    [
+      ...messages.map((message) => ndjson(message)),
+      ndjson({}, { done: true, prompt_eval_count: 20, eval_count: 40 }),
+    ],
+    { model: { id: "kimi-k2.6:cloud", provider: "ollama" } },
+  );
+}
+
+async function successfulOllamaRequest(params: Parameters<typeof openStream>[0]) {
+  mockSuccess();
+  const events = await collectEvents(params);
+  expect(events.at(-1)?.type).toBe("done");
+  return {
+    body: requestBody(),
+    request: requestCall(),
+  };
 }
 
 describe("createOllamaStreamFn streaming events", () => {
-  it("emits start, text_start, text_delta, text_end, done for text responses", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"Hello"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":" world"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":5,"eval_count":2}',
-      ],
-      async () => {
-        const stream = await createOllamaTestStream({ baseUrl: "http://ollama-host:11434" });
-        const events = await collectStreamEvents(stream);
-
-        const types = events.map((e) => e.type);
-        expect(types).toEqual([
-          "start",
-          "text_start",
-          "text_delta",
-          "text_delta",
-          "text_end",
-          "done",
-        ]);
-
-        // text_delta events carry incremental deltas
-        const deltas = events.filter((e) => e.type === "text_delta");
-        expect(deltas[0]?.contentIndex).toBe(0);
-        expect(deltas[0]?.delta).toBe("Hello");
-        expect(deltas[1]?.contentIndex).toBe(0);
-        expect(deltas[1]?.delta).toBe(" world");
-
-        // text_end carries the full accumulated content
-        const textEnd = events.find((e) => e.type === "text_end");
-        expect(textEnd?.contentIndex).toBe(0);
-        expect(textEnd?.content).toBe("Hello world");
-
-        // start/text_start carry empty partials (before any content accumulates)
-        const startEvent = events.find((e) => e.type === "start");
-        expect(startEvent?.partial.content).toStrictEqual([]);
-        const textStartEvent = events.find((e) => e.type === "text_start");
-        expect(textStartEvent?.partial.content).toStrictEqual([]);
-
-        // text_delta partials accumulate content progressively
-        expect(deltas[0].partial.content).toEqual([{ type: "text", text: "Hello" }]);
-        expect(deltas[1].partial.content).toEqual([{ type: "text", text: "Hello world" }]);
-
-        // done event contains the final message
-        const doneEvent = events.at(-1);
-        expect(doneEvent?.type).toBe("done");
-        if (doneEvent?.type === "done") {
-          expect(doneEvent.message.content).toEqual([{ type: "text", text: "Hello world" }]);
-        }
-      },
-    );
+  it("stops an already-aborted stream at the read boundary", async () => {
+    mockSuccess();
+    const signal = AbortSignal.abort();
+    expect(await collectEvents({ options: { signal } })).toMatchObject([
+      { type: "error", reason: "aborted" },
+    ]);
   });
 
-  it("emits only done for tool-call-only responses (no text content)", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"bash","arguments":{"command":"ls"}}}]},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":10,"eval_count":5}',
-      ],
-      async () => {
-        const stream = await createOllamaTestStream({ baseUrl: "http://ollama-host:11434" });
-        const events = await collectStreamEvents(stream);
-
-        // No text content means no start/text_start/text_delta/text_end events
-        const types = events.map((e) => e.type);
-        expect(types).toEqual(["done"]);
-        const doneEvent = events[0];
-        if (doneEvent.type === "done") {
-          expect(doneEvent.reason).toBe("toolUse");
-        }
-      },
-    );
-  });
-
-  it("estimates usage when the final Ollama chunk omits counters", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"Estimated answer"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true}',
-      ],
-      async () => {
-        const stream = await createOllamaTestStream({ baseUrl: "http://ollama-host:11434" });
-        const events = await collectStreamEvents(stream);
-
-        const doneEvent = events.at(-1);
-        expect(doneEvent?.type).toBe("done");
-        if (doneEvent?.type === "done") {
-          expect(doneEvent.message.usage.input).toBeGreaterThan(0);
-          expect(doneEvent.message.usage.output).toBeGreaterThan(0);
-          expect(doneEvent.message.usage.totalTokens).toBeGreaterThan(0);
-        }
-      },
-    );
-  });
-
-  it("counts image payloads in prompt usage estimates when Ollama omits counters", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"vision answer"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true}',
-      ],
-      async () => {
-        const streamFn = createOllamaStreamFn("http://ollama-host:11434");
-        const stream = await Promise.resolve(
-          streamFn(
-            {
-              id: "llava",
-              api: "ollama",
-              provider: "custom-ollama",
-              contextWindow: 131072,
-            } as never,
-            {
-              messages: [
-                {
-                  role: "user",
-                  content: [{ type: "image", data: "a".repeat(400) }],
-                },
-              ],
-            } as never,
-            {} as never,
-          ),
-        );
-        const events = await collectStreamEvents(stream);
-
-        const doneEvent = events.at(-1);
-        expect(doneEvent?.type).toBe("done");
-        if (doneEvent?.type === "done") {
-          expect(doneEvent.message.usage.input).toBeGreaterThan(50);
-        }
-      },
-    );
-  });
-
-  it("emits text streaming events before done for mixed text + tool responses", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"Let me check."},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"bash","arguments":{"command":"ls"}}}]},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":10,"eval_count":5}',
-      ],
-      async () => {
-        const stream = await createOllamaTestStream({ baseUrl: "http://ollama-host:11434" });
-        const events = await collectStreamEvents(stream);
-
-        const types = events.map((e) => e.type);
-        expect(types).toEqual(["start", "text_start", "text_delta", "text_end", "done"]);
-        const doneEvent = events.at(-1);
-        if (doneEvent?.type === "done") {
-          expect(doneEvent.reason).toBe("toolUse");
-        }
-      },
-    );
-  });
-
-  it("emits text_end as soon as Ollama switches from text to tool calls", async () => {
-    const controlledFetch = createControlledNdjsonFetch();
-    fetchWithSsrFGuardMock.mockImplementation(controlledFetch.fetchImpl);
-
-    try {
-      const stream = await createOllamaTestStream({ baseUrl: "http://ollama-host:11434" });
-      const iterator = stream[Symbol.asyncIterator]();
-
-      controlledFetch.pushLine(
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"Let me check."},"done":false}',
-      );
-
-      const startEvent = await nextEventWithin(iterator);
-      const textStartEvent = await nextEventWithin(iterator);
-      const textDeltaEvent = await nextEventWithin(iterator);
-
-      expect(startEvent).not.toBe("timeout");
-      expect(textStartEvent).not.toBe("timeout");
-      expect(textDeltaEvent).not.toBe("timeout");
-      expectIteratorEvent(startEvent, { type: "start", done: false });
-      expectIteratorEvent(textStartEvent, { type: "text_start", done: false });
-      expectIteratorEvent(textDeltaEvent, {
-        type: "text_delta",
-        delta: "Let me check.",
-        done: false,
+  it("reports the successful HTTP response before streaming events", async () => {
+    const timeline: string[] = [];
+    const acceptanceObserver = vi.fn();
+    const onResponse = vi.fn((response, callbackModel) => {
+      timeline.push("response");
+      expect(response).toEqual({
+        status: 200,
+        headers: {
+          "content-type": "application/x-ndjson",
+          "x-ollama-request-id": "req-1",
+        },
       });
+      expect(callbackModel.id).toBe("qwen3:32b");
+    });
+    mockResponse(ndjson({ content: "ok" }) + "\n" + ndjson({}, { done: true }), {
+      headers: { "Content-Type": "application/x-ndjson", "X-Ollama-Request-Id": "req-1" },
+    });
 
-      controlledFetch.pushLine(
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"bash","arguments":{"command":"ls"}}}]},"done":false}',
-      );
+    const stream = await openStream({
+      options: withProviderAcceptanceObserver({ onResponse }, acceptanceObserver),
+    });
+    for await (const event of stream) {
+      timeline.push(event.type);
+    }
 
-      const textEndEvent = await nextEventWithin(iterator);
-      expect(textEndEvent).not.toBe("timeout");
-      expectIteratorEvent(textEndEvent, {
-        type: "text_end",
-        content: "Let me check.",
-        done: false,
+    expect(acceptanceObserver).toHaveBeenCalledWith({
+      kind: "http_response",
+      status: 200,
+      headers: { "content-type": "application/x-ndjson", "x-ollama-request-id": "req-1" },
+    });
+    expect(onResponse).toHaveBeenCalledTimes(1);
+    expect(timeline).toEqual(["response", "start", "text_start", "text_delta", "text_end", "done"]);
+  });
+
+  it("does not wait for unread response cancellation when the response hook fails", async () => {
+    const source = createPendingCancelNdjsonStream([ndjson({ content: "ok" }, { done: true })]);
+    source.reader.releaseLock();
+    const release = mockResponse(source.stream);
+
+    const stream = await openStream({
+      options: {
+        onResponse: () => {
+          throw new Error("response hook failed");
+        },
+      },
+    });
+    const event = await stream[Symbol.asyncIterator]().next();
+    await source.cancelStarted;
+    source.settleCancel();
+    await source.cancelPending;
+
+    expect(event).toMatchObject({ done: false, value: { type: "error", reason: "error" } });
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["pending", "resolving"] as const)(
+    "aborts response handling while the hook is %s",
+    async (phase) => {
+      const hookStarted = Promise.withResolvers<void>();
+      const hookPending = Promise.withResolvers<void>();
+      const body = new ReadableStream<Uint8Array>();
+      const getReader = vi.spyOn(body, "getReader");
+      const cancel = vi.spyOn(body, "cancel");
+      const release = mockResponse(body);
+      const caller = new AbortController();
+      const eventsPromise = collectEvents({
+        options: {
+          onResponse: () => {
+            hookStarted.resolve();
+            return hookPending.promise;
+          },
+          signal: caller.signal,
+        },
       });
-      if (textEndEvent !== "timeout") {
-        const textEndValue = requireRecord(textEndEvent.value, "text_end value");
-        expect(textEndValue.contentIndex).toBe(0);
-        expect(requireRecord(textEndValue.partial, "text_end partial").content).toEqual([
-          { type: "text", text: "Let me check." },
-        ]);
-      }
-
-      controlledFetch.pushLine(
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":10,"eval_count":5}',
-      );
-      controlledFetch.close();
-
-      const doneEvent = await nextEventWithin(iterator);
-      expect(doneEvent).not.toBe("timeout");
-      if (doneEvent !== "timeout" && doneEvent.done === false) {
-        expectIteratorEvent(doneEvent, { type: "done", done: false });
-        expect(requireRecord(doneEvent.value, "done value").reason).toBe("toolUse");
-
-        const streamEnd = await nextEventWithin(iterator);
-        expect(streamEnd).not.toBe("timeout");
-        expectIteratorEvent(streamEnd, { done: true });
+      await hookStarted.promise;
+      if (phase === "resolving") {
+        await Promise.resolve();
+        void hookPending.promise.then(() => caller.abort());
+        hookPending.resolve();
       } else {
-        expectIteratorEvent(doneEvent, { done: true });
+        caller.abort();
       }
-    } finally {
-      fetchWithSsrFGuardMock.mockReset();
+      const events = await eventsPromise;
+      expect(events).toMatchObject([{ type: "error", reason: "aborted" }]);
+      expect(getReader).not.toHaveBeenCalled();
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(release).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    {
+      name: "data after the terminal record",
+      lines: [ndjson({ content: "done" }, { done: true }), ndjson({ content: "extra" })],
+      error: undefined,
+    },
+    {
+      name: "official streamed error with status metadata",
+      lines: ['{"error":"model failed","status":503}'],
+      error: {
+        errorMessage: "503: model failed",
+        errorCode: "503",
+        errorBody: '{"error":"model failed","status":503}',
+      },
+    },
+  ])("rejects $name", async ({ lines, error }) => {
+    const events = await collectMockedOllamaEvents(lines);
+    const types = events.map((event) => event.type);
+    expect(types.at(-1)).toBe("error");
+    expect(types).not.toContain("text_end");
+    expect(types).not.toContain("done");
+    if (error) {
+      expect(types).toEqual(["error"]);
+      expect(events[0]).toMatchObject({ type: "error", error });
     }
   });
 
-  it("emits error without text_end when stream fails mid-response", async () => {
-    // Simulate a stream that sends one content chunk then ends without done:true.
-    // The stream function throws "Ollama API stream ended without a final response".
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"partial"},"done":false}',
-      ],
-      async () => {
-        const stream = await createOllamaTestStream({ baseUrl: "http://ollama-host:11434" });
-        const events = await collectStreamEvents(stream);
+  it("never exposes an intermediate native call invalidated by a later length terminal", async () => {
+    const events = await collectMockedOllamaEvents([
+      ndjson({ tool_calls: [bashCall] }),
+      ndjson({}, { done: true, done_reason: "length" }),
+    ]);
 
-        const types = events.map((e) => e.type);
-        // Should have streaming events for the partial content, then error (no text_end).
-        expect(types).toEqual(["start", "text_start", "text_delta", "error"]);
-        const errorEvent = events.at(-1);
-        expect(errorEvent?.type).toBe("error");
-      },
-    );
+    expectEventTypes(events, "done");
+    expect(events[0]).toMatchObject({
+      type: "done",
+      reason: "length",
+      message: { content: [], stopReason: "length" },
+    });
   });
 
+  it("ends split Unicode text as soon as Ollama switches to tool calls", async () => {
+    const chunks = ["Let me check. \ud83e", "\udd8a e", "\u0301"];
+    const source = createControlledNdjsonFetch();
+    const stream = await openStream({});
+    const iterator = stream[Symbol.asyncIterator]();
+    const text = chunks.join("");
+    source.pushLine(ndjson({ content: chunks[0] }));
+    await expectNext(iterator, { type: "start", partial: { content: [] } });
+    await expectNext(iterator, { type: "text_start", contentIndex: 0, partial: { content: [] } });
+    await expectNext(iterator, { type: "text_delta", contentIndex: 0, delta: chunks[0] });
+    for (const content of chunks.slice(1)) {
+      source.pushLine(ndjson({ content }));
+      await expectNext(iterator, { type: "text_delta", contentIndex: 0, delta: content });
+    }
+    source.pushLine(ndjson({ tool_calls: [bashCall] }));
+    await expectNext(iterator, {
+      type: "text_end",
+      contentIndex: 0,
+      content: text,
+      partial: { content: [{ type: "text", text }] },
+    });
+    source.pushLine(ndjson({}, { done: true }));
+    source.close();
+    const remaining = await Array.fromAsync(stream);
+    expect(remaining).toMatchObject([
+      { type: "toolcall_start", contentIndex: 1 },
+      { type: "toolcall_delta", contentIndex: 1, delta: '{"command":"ls"}' },
+      { type: "toolcall_end", contentIndex: 1 },
+      {
+        type: "done",
+        reason: "toolUse",
+        message: {
+          content: [
+            { type: "text", text },
+            { type: "toolCall", name: "bash", arguments: { command: "ls" } },
+          ],
+        },
+      },
+    ]);
+    await expect(iterator.next()).resolves.toEqual({ done: true, value: undefined });
+    expect(source.release).toHaveBeenCalledOnce();
+  });
   it("emits an error instead of accepting garbled Kimi visible text", async () => {
     const garbled =
       '$$"##"%#"##"####""$""""##""$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$' +
       '#"$"$"""$""""#$"""$"""%"%###"""#%""""&"#"""$"""#"#""""%#""""&"#"""$"""$"""#%"""';
-    await withMockNdjsonFetch(
-      [
-        JSON.stringify({
-          model: "kimi-k2.5:cloud",
-          created_at: "t",
-          message: { role: "assistant", content: garbled },
-          done: false,
-        }),
-        '{"model":"kimi-k2.5:cloud","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":20,"eval_count":40}',
-      ],
-      async () => {
-        const stream = await createOllamaTestStream({
-          baseUrl: "http://ollama-host:11434",
-          model: { id: "kimi-k2.5:cloud", provider: "ollama" },
-        });
-        const events = await collectStreamEvents(stream);
-
-        const types = events.map((e) => e.type);
-        expect(types).toEqual(["start", "text_start", "text_delta", "error"]);
-        const errorEvent = events.at(-1);
-        expect(errorEvent?.type).toBe("error");
-        if (errorEvent?.type === "error") {
-          expect(errorEvent.error.errorMessage).toContain("garbled visible text");
-        }
-      },
-    );
+    const events = await collectKimiEvents([{ content: garbled }]);
+    expect(events).toMatchObject([
+      { type: "error", error: { errorMessage: expect.stringContaining("garbled visible text") } },
+    ]);
   });
 
-  it("does not reject punctuation-heavy text from unrelated Ollama models", async () => {
-    const punctuationHeavy =
-      '$$"##"%#"##"####""$""""##""$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$' +
-      '#"$"$"""$""""#$"""$"""%"%###"""#%""""&"#"""$"""#"#""""%#""""&"#"""$"""$"""#%"""';
-    await withMockNdjsonFetch(
-      [
-        JSON.stringify({
-          model: "qwen3:32b",
-          created_at: "t",
-          message: { role: "assistant", content: punctuationHeavy },
-          done: false,
-        }),
-        '{"model":"qwen3:32b","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":20,"eval_count":40}',
-      ],
-      async () => {
-        const stream = await createOllamaTestStream({ baseUrl: "http://ollama-host:11434" });
-        const events = await collectStreamEvents(stream);
-
-        expect(events.map((e) => e.type)).toEqual([
-          "start",
-          "text_start",
-          "text_delta",
-          "text_end",
-          "done",
-        ]);
-      },
-    );
+  it("buffers Kimi inline reasoning until the streaming boundary is safe", async () => {
+    vi.useFakeTimers();
+    const source = createControlledNdjsonFetch();
+    const stream = await openStream({
+      model: { id: "kimi-k2.6:cloud", provider: "ollama" },
+    });
+    const iterator = stream[Symbol.asyncIterator]();
+    source.pushLine(ndjson({ content: hiddenReasoning }));
+    const started = vi.fn();
+    const pendingStart = iterator.next().then((event) => {
+      started();
+      return event;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(started).not.toHaveBeenCalled();
+    source.pushLine(ndjson({ content: " ️ OK." }));
+    await expect(pendingStart).resolves.toMatchObject({ done: false, value: { type: "start" } });
+    await expectNext(iterator, { type: "text_start", partial: { content: [] } });
+    const delta = await iterator.next();
+    expect(delta).toMatchObject({ done: false, value: { type: "text_delta", delta: "OK." } });
+    expect(JSON.stringify(delta)).not.toContain(hiddenReasoning);
+    source.pushLine(ndjson({}, { done: true }));
+    source.close();
+    const remaining = await Array.fromAsync(stream);
+    expect(remaining).toMatchObject([
+      { type: "text_end", content: "OK." },
+      { type: "done", message: { content: [{ type: "text", text: "OK." }] } },
+    ]);
+    expect(JSON.stringify(remaining)).not.toContain(hiddenReasoning);
+    await expect(iterator.next()).resolves.toEqual({ done: true, value: undefined });
   });
-
-  it("emits a single text_delta for single-chunk responses", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"one shot"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
-      ],
-      async () => {
-        const stream = await createOllamaTestStream({ baseUrl: "http://ollama-host:11434" });
-        const events = await collectStreamEvents(stream);
-
-        const types = events.map((e) => e.type);
-        expect(types).toEqual(["start", "text_start", "text_delta", "text_end", "done"]);
-
-        const delta = events.find((e) => e.type === "text_delta");
-        expect(delta?.delta).toBe("one shot");
-      },
+  const bypassPrefix = "This Kimi cloud output has streamed past the sanitizer window. ".repeat(10);
+  const visibleAnswer =
+    "This visible answer is intentionally long enough to look like a reasoning prefix if it is sanitized a second time. ️ keep this marker visible.";
+  it.each([
+    {
+      name: "bypassed sanitizer window",
+      messages: [{ content: bypassPrefix }, { content: " ️ OK." }],
+      text: `${bypassPrefix} ️ OK.`,
+      appendOnly: true,
+    },
+    {
+      name: "already sanitized output",
+      messages: [{ content: `${hiddenReasoning} ️` }, { content: visibleAnswer }],
+      text: visibleAnswer,
+      appendOnly: false,
+    },
+    {
+      name: "empty tool-call chunk",
+      messages: [{ content: hiddenReasoning }, { tool_calls: [] }, { content: " ️ Visible answer" }],
+      text: "Visible answer",
+      appendOnly: false,
+    },
+  ])("keeps Kimi visible text after $name", async ({ name, messages, text, appendOnly }) => {
+    const events = await collectKimiEvents(messages);
+    if (appendOnly) {
+      expectTextAppends(events, text);
+    }
+    expect(events.find((event) => event.type === "text_end")?.content).toBe(text);
+    expect(events.at(-1)).toMatchObject({
+      type: "done",
+      message: { content: [{ type: "text", text }] },
+    });
+    if (name === "empty tool-call chunk") {
+      expectEventTypes(events, textEvents);
+      expect(events[2]).toMatchObject({ type: "text_delta", delta: "Visible answer" });
+      expect(JSON.stringify(events)).not.toContain(hiddenReasoning);
+    }
+  });
+  it.each([
+    ["reasoning-only", `${hiddenReasoning} ️ `, ""],
+    ["buffered visible text", "Visible answer", "Visible answer"],
+  ])("flushes Kimi %s before native tool calls", async (_name, content, visible) => {
+    const events = await collectKimiEvents([{ content }, { tool_calls: [bashCall] }]);
+    expectEventTypes(
+      events,
+      `start ${visible ? "text_start text_delta text_end " : ""}toolcall_start toolcall_delta toolcall_end done`,
     );
+    expect(JSON.stringify(events)).not.toContain(hiddenReasoning);
+    if (visible) {
+      expect(events[2]).toMatchObject({ type: "text_delta", delta: "Visible answer" });
+      expect(events[4]).toMatchObject({ type: "toolcall_start", contentIndex: 1 });
+      expect(events[6]).toMatchObject({ type: "toolcall_end", contentIndex: 1 });
+    }
+    const done = events.at(-1);
+    assert(done?.type === "done", "Expected done event");
+    expect(done.message.content).toEqual([
+      ...(visible ? [{ type: "text", text: "Visible answer" }] : []),
+      { type: "toolCall", id: expect.any(String), name: "bash", arguments: { command: "ls" } },
+    ]);
   });
 });
 
 describe("createOllamaStreamFn", () => {
-  it("normalizes /v1 baseUrl and maps maxTokens + signal", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"ok"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
+  it("preserves user and tool images for a vision model", async () => {
+    const imageContent = (text: string, data: string) => [
+      { type: "text", text },
+      { type: "image", mimeType: "image/png", data },
+    ];
+    const context = {
+      messages: [
+        { role: "user", content: imageContent("user caption", "dXNlci1pbWFnZQ==") },
+        {
+          role: "toolResult",
+          toolCallId: "call_inspect",
+          toolName: "view_image",
+          content: imageContent("tool caption", "dG9vbC1pbWFnZQ=="),
+        },
       ],
-      async (fetchMock) => {
-        const signal = new AbortController().signal;
-        const stream = await createOllamaTestStream({
-          baseUrl: "http://ollama-host:11434/v1/",
-          options: { maxTokens: 123, signal },
-        });
-
-        const events = await collectStreamEvents(stream);
-        expect(events.at(-1)?.type).toBe("done");
-
-        expect(fetchMock).toHaveBeenCalledTimes(1);
-        const request = getGuardedFetchCall(fetchMock);
-        expect(request.url).toBe("http://ollama-host:11434/api/chat");
-        expect(request.auditContext).toBe("ollama-stream.chat");
-        expect(request.signal).toBe(signal);
-        const requestInit = request.init ?? {};
-        expect(requestInit.signal).toBeUndefined();
-        if (typeof requestInit.body !== "string") {
-          throw new Error("Expected string request body");
-        }
-
-        const requestBody = JSON.parse(requestInit.body) as {
-          options?: { num_ctx?: number; num_predict?: number };
-        };
-        if (!requestBody.options) {
-          throw new Error("Expected Ollama request options");
-        }
-        expect(requestBody.options?.num_ctx).toBeUndefined();
-        expect(requestBody.options.num_predict).toBe(123);
+    };
+    const original = structuredClone(context);
+    const { body } = await successfulOllamaRequest({
+      model: { input: ["text", "image"] },
+      context,
+    });
+    expect(body.messages).toMatchObject([
+      { content: "user caption", images: ["dXNlci1pbWFnZQ=="] },
+      {
+        content: expect.stringContaining("tool caption"),
+        images: ["dG9vbC1pbWFnZQ=="],
+        tool_call_id: "call_inspect",
       },
+    ]);
+    expect(JSON.stringify(body.messages)).not.toContain(
+      "image omitted: model does not support images",
     );
+    expect(context).toEqual(original);
   });
 
-  it("uses configured params.num_ctx for native Ollama chat options", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"ok"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
-      ],
-      async (fetchMock) => {
-        const stream = await createOllamaTestStream({
-          baseUrl: "http://ollama-host:11434",
-          model: {
-            params: {
-              num_ctx: 32768,
-              temperature: 0.2,
-              top_p: 0.9,
-              thinking: false,
-              streaming: false,
+  it.each([
+    {
+      name: "keeps provider-shaped text response formats off the native Ollama wire",
+      responseFormat: { type: "text" },
+    },
+    {
+      name: "maps raw JSON Schema",
+      responseFormat: replySchema,
+      expectedFormat: replySchema,
+    },
+  ])("$name", async ({ responseFormat, expectedFormat }) => {
+    const { body } = await successfulOllamaRequest({ options: { responseFormat } });
+    expect(body.format).toEqual(expectedFormat);
+  });
+
+  it("normalizes native tool schemas and keeps their serialization stable across discovery order", async () => {
+    const query = { anyOf: [{ type: "string" }, { type: "null" }] };
+    const tags = { items: { type: "string" } };
+    const tools = [
+      {
+        name: "search",
+        description: "search",
+        parameters: { properties: { query, tags }, required: ["query"] },
+      },
+      {
+        name: "read",
+        description: "read",
+        parameters: { type: "object", properties: { path: { type: "string" } } },
+      },
+    ];
+    const original = structuredClone(tools);
+    const serialized: string[] = [];
+    for (const orderedTools of [tools, tools.toReversed()]) {
+      guardedFetch.mockClear();
+      const { body } = await successfulOllamaRequest({
+        context: { messages: [{ role: "user", content: "hello" }], tools: orderedTools },
+        options: { responseFormat: replySchema },
+      });
+      expect(body.tools).toEqual([
+        { type: "function", function: tools[1] },
+        {
+          type: "function",
+          function: {
+            ...tools[0],
+            parameters: {
+              type: "object",
+              properties: { query: { ...query, type: "string" }, tags: { ...tags, type: "array" } },
+              required: ["query"],
             },
-            contextWindow: 131072,
           },
-          options: { temperature: 0.7, maxTokens: 55 },
-        });
-
-        const events = await collectStreamEvents(stream);
-        expect(events.at(-1)?.type).toBe("done");
-
-        const requestInit = getGuardedFetchCall(fetchMock).init ?? {};
-        if (typeof requestInit.body !== "string") {
-          throw new Error("Expected string request body");
-        }
-        const requestBody = JSON.parse(requestInit.body) as {
-          think?: boolean;
-          options: {
-            num_ctx?: number;
-            num_predict?: number;
-            temperature?: number;
-            top_p?: number;
-            streaming?: boolean;
-          };
-        };
-        expect(requestBody.options.num_ctx).toBe(32768);
-        expect(requestBody.options.num_predict).toBe(55);
-        expect(requestBody.options.temperature).toBe(0.7);
-        expect(requestBody.options.top_p).toBe(0.9);
-        expect(requestBody.options.streaming).toBeUndefined();
-        expect(requestBody.think).toBe(false);
-      },
-    );
+        },
+      ]);
+      expect(body).not.toHaveProperty("format");
+      serialized.push(JSON.stringify(body.tools));
+    }
+    expect(serialized[1]).toBe(serialized[0]);
+    expect(tools).toEqual(original);
   });
 
-  it("omits num_ctx when the model has no params.num_ctx and no catalog window", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"ok"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
-      ],
-      async (fetchMock) => {
-        const stream = await createOllamaTestStream({
-          baseUrl: "http://ollama-host:11434",
-          // Override the helper default contextWindow back to undefined so the
-          // request body should leave Ollama's Modelfile to decide num_ctx.
-          model: { contextWindow: undefined },
-        });
-
-        await collectStreamEvents(stream);
-
-        const requestInit = getGuardedFetchCall(fetchMock).init ?? {};
-        if (typeof requestInit.body !== "string") {
-          throw new Error("Expected string request body");
-        }
-        const requestBody = JSON.parse(requestInit.body) as {
-          options?: { num_ctx?: number };
-        };
-        expect(requestBody.options?.num_ctx).toBeUndefined();
-      },
-    );
-  });
-
-  it("does not fall back to catalog contextWindow as native Ollama num_ctx", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"ok"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
-      ],
-      async (fetchMock) => {
-        const stream = await createOllamaTestStream({
-          baseUrl: "http://ollama-host:11434",
-          model: { contextWindow: 32768 },
-        });
-
-        await collectStreamEvents(stream);
-
-        const requestInit = getGuardedFetchCall(fetchMock).init ?? {};
-        if (typeof requestInit.body !== "string") {
-          throw new Error("Expected string request body");
-        }
-        const requestBody = JSON.parse(requestInit.body) as {
-          options?: { num_ctx?: number };
-        };
-        expect(requestBody.options?.num_ctx).toBeUndefined();
-      },
-    );
-  });
-
-  it("does not fall back to catalog maxTokens as native Ollama num_ctx", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"ok"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
-      ],
-      async (fetchMock) => {
-        const stream = await createOllamaTestStream({
-          baseUrl: "http://ollama-host:11434",
-          // The helper default contextWindow is overridden back to undefined so
-          // the right side of `model.contextWindow ?? model.maxTokens` is the
-          // load-bearing branch.
-          model: { contextWindow: undefined, maxTokens: 65536 },
-        });
-
-        await collectStreamEvents(stream);
-
-        const requestInit = getGuardedFetchCall(fetchMock).init ?? {};
-        if (typeof requestInit.body !== "string") {
-          throw new Error("Expected string request body");
-        }
-        const requestBody = JSON.parse(requestInit.body) as {
-          options?: { num_ctx?: number };
-        };
-        expect(requestBody.options?.num_ctx).toBeUndefined();
-      },
-    );
-  });
-
-  it("maps configured native Ollama params.thinking=max to the stable top-level think value", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"ok"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
-      ],
-      async (fetchMock) => {
-        const stream = await createOllamaTestStream({
-          baseUrl: "http://ollama-host:11434",
-          model: { params: { thinking: "max" } },
-        });
-
-        const events = await collectStreamEvents(stream);
-        expect(events.at(-1)?.type).toBe("done");
-
-        const requestInit = getGuardedFetchCall(fetchMock).init ?? {};
-        if (typeof requestInit.body !== "string") {
-          throw new Error("Expected string request body");
-        }
-        const requestBody = JSON.parse(requestInit.body) as {
-          think?: string;
-          options?: { think?: string };
-        };
-        expect(requestBody.think).toBe("high");
-        expect(requestBody.options?.think).toBeUndefined();
-      },
-    );
-  });
+  const runtimeOptions = {
+    temperature: 0.7,
+    maxTokens: 55,
+    topP: 0,
+    seed: 0,
+    frequencyPenalty: 0,
+    presencePenalty: 0,
+    stop: ["REQUEST"],
+  };
+  it.each`
+    name                        | numCtx   | options                          | context  | temperature | topP   | seed | frequency | presence | stop
+    ${"configured options"}     | ${0}     | ${{ stop: [] }}                  | ${16384} | ${0.8}      | ${0.9} | ${7} | ${0.5}    | ${0.75}  | ${"MODEL"}
+    ${"runtime zero overrides"} | ${32768} | ${runtimeOptions}                | ${32768} | ${0.7}      | ${0}   | ${0} | ${0}      | ${0}     | ${"REQUEST"}
+    ${"greedy normalization"}   | ${32768} | ${{ temperature: 0, topP: 0.6 }} | ${32768} | ${0}        | ${1}   | ${7} | ${0.5}    | ${0.75}  | ${"MODEL"}
+  `(
+    "maps native request options: $name",
+    async ({ numCtx, options, context, temperature, topP, seed, frequency, presence, stop }) => {
+      const { body } = await successfulOllamaRequest({
+        model: {
+          contextWindow: 131072,
+          contextTokens: 16384,
+          params: {
+            num_ctx: numCtx,
+            temperature: 0.8,
+            top_p: 0.9,
+            seed: 7,
+            frequency_penalty: 0.5,
+            presence_penalty: 0.75,
+            stop: ["MODEL"],
+            thinking: false,
+            streaming: false,
+            truncate: true,
+            shift: true,
+          },
+        },
+        options,
+      });
+      expect(body.options).toMatchObject({
+        num_ctx: context,
+        temperature,
+        top_p: topP,
+        seed,
+        frequency_penalty: frequency,
+        presence_penalty: presence,
+        stop: [stop],
+      });
+      if ("maxTokens" in options) {
+        expect(requireRecord(body.options, "options").num_predict).toBe(55);
+      }
+      expect(body.options).not.toHaveProperty("streaming");
+      expect(body).toMatchObject({ think: false, truncate: true, shift: true });
+    },
+  );
 
   it("uses the default loopback policy when baseUrl is empty", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"ok"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
-      ],
-      async (fetchMock) => {
-        const stream = await createOllamaTestStream({ baseUrl: "" });
-
-        const events = await collectStreamEvents(stream);
-        expect(events.at(-1)?.type).toBe("done");
-
-        const request = getGuardedFetchCall(fetchMock);
-        expect(request.url).toBe("http://127.0.0.1:11434/api/chat");
-        const policy = requireRecord(request.policy, "ssrf policy");
-        expect(policy.hostnameAllowlist).toEqual(["127.0.0.1"]);
-        expect(policy.allowPrivateNetwork).toBe(true);
-      },
-    );
+    const { request } = await successfulOllamaRequest({ baseUrl: "" });
+    expect(request.url).toBe("http://127.0.0.1:11434/api/chat");
+    const policy = requireRecord(request.policy, "ssrf policy");
+    expect(policy.hostnameAllowlist).toEqual(["127.0.0.1"]);
+    expect(policy.allowPrivateNetwork).toBe(true);
   });
 
-  it("merges default headers and allows request headers to override them", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"ok"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
-      ],
-      async (fetchMock) => {
-        const stream = await createOllamaTestStream({
-          baseUrl: "http://ollama-host:11434",
-          defaultHeaders: {
-            "X-OLLAMA-KEY": "provider-secret",
-            "X-Trace": "default",
-          },
-          options: {
-            headers: {
-              "X-Trace": "request",
-              "X-Request-Only": "1",
-            },
-          },
-        });
-
-        const events = await collectStreamEvents(stream);
-        expect(events.at(-1)?.type).toBe("done");
-
-        const requestInit = getGuardedFetchCall(fetchMock).init ?? {};
-        const headers = requireHeaders(requestInit.headers);
-        expect(headers["Content-Type"]).toBe("application/json");
-        expect(headers["X-OLLAMA-KEY"]).toBe("provider-secret");
-        expect(headers["X-Trace"]).toBe("request");
-        expect(headers["X-Request-Only"]).toBe("1");
-      },
+  it("redacts a configured header prefix split by the 8 KiB error cap", async () => {
+    const configuredSecret = "stream-boundary-credential-secret";
+    const retainedPrefix = configuredSecret.slice(0, -5);
+    const safeMarker = "bounded stream diagnostic: ";
+    const tracked = cancelTrackedTextResponse(
+      `${safeMarker}${"x".repeat(8 * 1024 - safeMarker.length - retainedPrefix.length)}${configuredSecret} trailing text`,
+      { status: 503, statusText: "Service Unavailable" },
     );
-  });
-
-  it("preserves an explicit Authorization header when apiKey is a local marker", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"ok"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
-      ],
-      async (fetchMock) => {
-        const stream = await createOllamaTestStream({
-          baseUrl: "http://ollama-host:11434",
-          defaultHeaders: {
-            Authorization: "Bearer proxy-token",
-          },
-          options: {
-            apiKey: "ollama-local", // pragma: allowlist secret
-            headers: {
-              Authorization: "Bearer proxy-token",
-            },
-          },
-        });
-
-        await collectStreamEvents(stream);
-        const requestInit = getGuardedFetchCall(fetchMock).init ?? {};
-        expect(requireHeaders(requestInit.headers).Authorization).toBe("Bearer proxy-token");
-      },
-    );
-  });
-
-  it("allows a real apiKey to override an explicit Authorization header", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"ok"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
-      ],
-      async (fetchMock) => {
-        const streamFn = createOllamaStreamFn("http://ollama-host:11434", {
-          Authorization: "Bearer proxy-token",
-        });
-        const stream = await Promise.resolve(
-          streamFn(
-            {
-              id: "qwen3:32b",
-              api: "ollama",
-              provider: "custom-ollama",
-              contextWindow: 131072,
-            } as never,
-            {
-              messages: [{ role: "user", content: "hello" }],
-            } as never,
-            {
-              apiKey: "real-token", // pragma: allowlist secret
-            } as never,
-          ),
-        );
-
-        await collectStreamEvents(stream);
-        const requestInit = getGuardedFetchCall(fetchMock).init ?? {};
-        expect(requireHeaders(requestInit.headers).Authorization).toBe("Bearer real-token");
-      },
-    );
-  });
-
-  it("surfaces non-2xx HTTP response as status-prefixed error", async () => {
-    fetchWithSsrFGuardMock.mockResolvedValue({
-      response: new Response("Service Unavailable", {
-        status: 503,
-        statusText: "Service Unavailable",
-      }),
+    guardedFetch.mockResolvedValue({
+      response: tracked.response,
       release: vi.fn(async () => undefined),
     });
-    try {
-      const stream = await createOllamaTestStream({ baseUrl: "http://ollama-host:11434" });
-      const events = await collectStreamEvents(stream);
-
-      const errorEvent = events.find((e) => e.type === "error") as
-        | { type: "error"; error: { errorMessage?: string } }
-        | undefined;
-      if (!errorEvent) {
-        throw new Error("expected Ollama stream error event");
-      }
-      // The error message must start with the HTTP status code so that
-      // extractLeadingHttpStatus can parse it for failover/retry logic.
-      expect(errorEvent.error.errorMessage).toMatch(/^503\b/);
-    } finally {
-      fetchWithSsrFGuardMock.mockReset();
+    const timeline: string[] = [];
+    const onResponse = vi.fn(() => {
+      timeline.push("response");
+    });
+    const stream = await openStream({
+      defaultHeaders: { "X-Proxy-Auth": configuredSecret },
+      options: { onResponse },
+    });
+    const events: OllamaStreamEvent[] = [];
+    for await (const event of stream) {
+      timeline.push(event.type);
+      events.push(event);
     }
-  });
-
-  it("keeps thinking chunks when no final content is emitted", async () => {
-    await expectDoneEventContent(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"","thinking":"reasoned"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"","thinking":" output"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":2}',
-      ],
-      [{ type: "thinking", thinking: "reasoned output" }],
+    expect(timeline).toEqual(["response", "error"]);
+    expect(onResponse).toHaveBeenCalledWith(
+      expect.objectContaining({ status: 503 }),
+      expect.objectContaining({ id: "qwen3:32b" }),
     );
-  });
-
-  it("keeps streamed content after earlier thinking chunks", async () => {
-    await expectDoneEventContent(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"","thinking":"internal"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"final"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":" answer"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":2}',
-      ],
-      [
-        { type: "thinking", thinking: "internal" },
-        { type: "text", text: "final answer" },
-      ],
+    const errorEvent = expectDefined(
+      events.find((event) => event.type === "error"),
+      "Ollama error event",
     );
-  });
 
-  it("keeps reasoning chunks when no final content is emitted", async () => {
-    await expectDoneEventContent(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"","reasoning":"reasoned"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"","reasoning":" output"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":2}',
-      ],
-      [{ type: "thinking", thinking: "reasoned output" }],
-    );
-  });
-
-  it("keeps streamed content after earlier reasoning chunks", async () => {
-    await expectDoneEventContent(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"","reasoning":"internal"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"final"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":" answer"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":2}',
-      ],
-      [
-        { type: "thinking", thinking: "internal" },
-        { type: "text", text: "final answer" },
-      ],
-    );
-  });
-});
-
-describe("resolveOllamaBaseUrlForRun", () => {
-  it("prefers provider baseUrl over model baseUrl", () => {
-    expect(
-      resolveOllamaBaseUrlForRun({
-        modelBaseUrl: "http://model-host:11434",
-        providerBaseUrl: "http://provider-host:11434",
-      }),
-    ).toBe("http://provider-host:11434");
-  });
-
-  it("falls back to model baseUrl when provider baseUrl is missing", () => {
-    expect(
-      resolveOllamaBaseUrlForRun({
-        modelBaseUrl: "http://model-host:11434",
-      }),
-    ).toBe("http://model-host:11434");
-  });
-
-  it("falls back to native default when neither baseUrl is configured", () => {
-    expect(resolveOllamaBaseUrlForRun({})).toBe("http://127.0.0.1:11434");
+    const message = errorEvent.error.errorMessage ?? "";
+    expect(message).toMatch(/^503\b/);
+    expect(message).toContain(safeMarker);
+    expect(message).not.toContain(retainedPrefix);
+    expect(message).not.toContain(configuredSecret);
+    expect(message).not.toContain("trailing text");
+    expect(tracked.wasCanceled()).toBe(true);
   });
 });
 
 describe("createConfiguredOllamaStreamFn", () => {
-  it("uses provider-level baseUrl when model baseUrl is absent", async () => {
-    await withMockNdjsonFetch(
-      [
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":"ok"},"done":false}',
-        '{"model":"m","created_at":"t","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":1,"eval_count":1}',
-      ],
-      async (fetchMock) => {
-        const streamFn = createConfiguredOllamaStreamFn({
-          model: {
-            headers: { Authorization: "Bearer proxy-token" },
-          },
-          providerBaseUrl: "http://provider-host:11434/v1",
-        });
-        const stream = await Promise.resolve(
-          streamFn(
-            {
-              id: "qwen3:32b",
-              api: "ollama",
-              provider: "custom-ollama",
-              contextWindow: 131072,
-            } as never,
-            {
-              messages: [{ role: "user", content: "hello" }],
-            } as never,
-            {
-              apiKey: "ollama-local", // pragma: allowlist secret
-            } as never,
-          ),
-        );
-
-        await collectStreamEvents(stream);
-        const request = getGuardedFetchCall(fetchMock);
-        expect(request.url).toBe("http://provider-host:11434/api/chat");
-        const requestInit = request.init ?? {};
-        expect(requireHeaders(requestInit.headers).Authorization).toBe("Bearer proxy-token");
+  it("routes a remote model endpoint without acquiring the local service", async () => {
+    const acquire = vi.fn(async () => ({ release: vi.fn() }));
+    const { request } = await successfulOllamaRequest({
+      model: { provider: "ollama-gpu" },
+      configured: {
+        model: { baseUrl: "https://remote-ollama.example.test" },
+        providerBaseUrl: undefined,
+        localService: { providerId: "ollama-gpu", acquire },
       },
+      options: {},
+    });
+    expect(acquire).not.toHaveBeenCalled();
+    expect(request.url).toBe("https://remote-ollama.example.test/api/chat");
+  });
+
+  it("acquires the exact provider after payload preparation and releases it after fetch cleanup", async () => {
+    const signal = new AbortController().signal;
+    const payloadStarted = Promise.withResolvers<void>();
+    const finishPayload = Promise.withResolvers<void>();
+    const order: string[] = [];
+    const acquire = vi.fn(async () => {
+      order.push("acquire");
+      return {
+        release: () => {
+          order.push("lease release");
+        },
+      };
+    });
+    guardedFetch.mockImplementation(async () => {
+      order.push("fetch");
+      return {
+        response: new Response(successBody),
+        release: async () => {
+          order.push("guard release");
+        },
+      };
+    });
+    const events = collectManaged({
+      providerId: "ollama-gpu",
+      defaultHeaders: { "X-Provider": "provider", Authorization: "Bearer proxy-token" },
+      options: {
+        apiKey: "real-token", // pragma: allowlist secret
+        headers: { "X-Request": "request" },
+        signal,
+        onPayload: async (payload) => {
+          payloadStarted.resolve();
+          await finishPayload.promise;
+          order.push("payload ready");
+          return { ...requireRecord(payload, "payload"), model: "patched" };
+        },
+      },
+      acquire,
+    });
+    try {
+      await payloadStarted.promise;
+      expect(order).toEqual([]);
+    } finally {
+      finishPayload.resolve();
+      await events;
+    }
+    expect(acquire).toHaveBeenCalledWith(
+      {
+        providerId: "ollama-gpu",
+        baseUrl: "http://provider-host:11434",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer real-token",
+          "X-Provider": "provider",
+          "X-Request": "request",
+        },
+      },
+      signal,
     );
+    expect(requestBody().model).toBe("patched");
+    expect(order).toEqual(["payload ready", "acquire", "fetch", "guard release", "lease release"]);
+  });
+
+  it.each(["timeout", "caller abort"] as const)(
+    "stops pending acquisition on %s before fetch",
+    async (ending) => {
+      vi.useFakeTimers();
+      const caller = new AbortController();
+      let acquisitionSignal: AbortSignal | undefined;
+      const acquire = vi.fn((_request, signal) => {
+        const currentSignal = expectDefined(signal, "acquisition signal");
+        acquisitionSignal = currentSignal;
+        return rejectWhenAborted(currentSignal);
+      });
+      const eventsPromise = collectManaged({
+        model: { requestTimeoutMs: ending === "timeout" ? 25 : 5_000 },
+        options: ending === "timeout" ? undefined : { signal: caller.signal },
+        acquire,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(acquire).toHaveBeenCalledOnce();
+      if (ending === "timeout") {
+        await vi.advanceTimersByTimeAsync(25);
+        expect(acquisitionSignal?.reason).toMatchObject({
+          name: "TimeoutError",
+          message: "request timed out",
+        });
+        expect(await eventsPromise).toMatchObject([
+          { type: "error", reason: "error", error: { errorMessage: "request timed out" } },
+        ]);
+      } else {
+        const reason = new Error("caller stopped");
+        caller.abort(reason);
+        expect(acquisitionSignal?.reason).toBe(reason);
+        expect(await eventsPromise).toMatchObject([{ type: "error", reason: "aborted" }]);
+      }
+      expect(guardedFetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it("cleans the acquisition timer before a long progressing stream", async () => {
+    vi.useFakeTimers();
+    const source = createControlledNdjsonFetch();
+    let acquisitionSignal: AbortSignal | undefined;
+    const acquire = vi.fn(async (_request, signal) => {
+      acquisitionSignal = expectDefined(signal, "acquisition timeout signal");
+      return { release: vi.fn() };
+    });
+    const eventsPromise = collectManaged({ model: { requestTimeoutMs: 25 }, acquire });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(guardedFetch).toHaveBeenCalledOnce();
+    expect(requestCall()).toMatchObject({ timeoutMs: 25 });
+    expect(requestCall().signal).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(acquisitionSignal?.aborted).toBe(false);
+    source.pushLine(ndjson({ content: "partial" }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(source.refreshTimeout).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(acquisitionSignal?.aborted).toBe(false);
+    source.pushLine(ndjson({}, { done: true }));
+    source.close();
+    expect((await eventsPromise).at(-1)).toMatchObject({ type: "done" });
+    expect(source.refreshTimeout).toHaveBeenCalledTimes(2);
+  });
+  it("holds the local-service lease through incomplete NDJSON handling", async () => {
+    const source = createControlledNdjsonFetch();
+    const leaseRelease = vi.fn();
+    const acquire = vi.fn(async () => ({ release: leaseRelease }));
+    const stream = await openManaged({ acquire });
+    const iterator = stream[Symbol.asyncIterator]();
+    source.pushLine(ndjson({ content: "partial" }));
+    await expect(iterator.next()).resolves.toMatchObject({ value: { type: "start" } });
+    expect(leaseRelease).not.toHaveBeenCalled();
+    source.close();
+    const events = await Array.fromAsync(stream);
+    expect(events.at(-1)).toMatchObject({
+      type: "error",
+      reason: "error",
+      error: { errorMessage: OLLAMA_INCOMPLETE_STREAM_ERROR },
+    });
+    expect(source.release).toHaveBeenCalledOnce();
+    expect(leaseRelease).toHaveBeenCalledOnce();
+  });
+  it.each(["empty body", "fetch rejection"] as const)(
+    "releases the service exactly once after %s",
+    async (failure) => {
+      const leaseRelease = vi.fn();
+      const acquire = vi.fn(async () => ({ release: leaseRelease }));
+      const guardRelease = failure === "empty body" ? mockResponse(null) : undefined;
+      if (failure === "fetch rejection") {
+        guardedFetch.mockRejectedValue(
+          Object.assign(new Error("connect failed"), { code: "ECONNREFUSED" }),
+        );
+      }
+      const events = await collectManaged({ acquire });
+      expect(acquire).toHaveBeenCalledOnce();
+      expect(leaseRelease).toHaveBeenCalledOnce();
+      expect(events).toMatchObject([{ type: "error" }]);
+      if (guardRelease) {
+        expect(guardRelease).toHaveBeenCalledOnce();
+      } else {
+        expect(events).toHaveLength(1);
+        expect(events[0]).toMatchObject({
+          type: "error",
+          reason: "error",
+          error: { errorMessage: "connect failed", errorCode: "ECONNREFUSED" },
+        });
+      }
+    },
+  );
+
+  it("does not acquire or fetch after payload serialization failure", async () => {
+    const acquire = vi.fn(async () => ({ release: vi.fn() }));
+    const events = await collectManaged({ options: { onPayload: () => ({ value: 1n }) }, acquire });
+    expect(events).toMatchObject([{ type: "error", reason: "error" }]);
+    expect(acquire).not.toHaveBeenCalled();
+    expect(guardedFetch).not.toHaveBeenCalled();
   });
 });
+/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

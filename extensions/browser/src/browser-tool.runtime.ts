@@ -1,48 +1,16 @@
-export { getRuntimeConfig } from "./sdk-config.js";
-export {
-  callGatewayTool,
-  imageResultFromFile,
-  jsonResult,
-  listNodes,
-  readStringParam,
-  resolveNodeIdFromList,
-  selectDefaultNodeFromList,
-} from "./sdk-setup-tools.js";
-export type { AnyAgentTool, NodeListNode } from "./sdk-setup-tools.js";
-export { wrapExternalContent } from "./sdk-security-runtime.js";
-export {
-  normalizeOptionalString,
-  readStringValue,
-} from "openclaw/plugin-sdk/string-coerce-runtime";
-export { BrowserToolSchema } from "./browser-tool.schema.js";
-export {
-  browserAct,
-  browserArmDialog,
-  browserArmFileChooser,
-  browserConsoleMessages,
-  browserNavigate,
-  browserPdfSave,
-  browserScreenshotAction,
-} from "./browser/client-actions.js";
-export {
-  browserCloseTab,
-  browserDoctor,
-  browserFocusTab,
-  browserOpenTab,
-  browserProfiles,
-  browserSnapshot,
-  browserStart,
-  browserStatus,
-  browserStop,
-  browserTabs,
-} from "./browser/client.js";
-export { resolveBrowserConfig, resolveProfile } from "./browser/config.js";
-export { DEFAULT_AI_SNAPSHOT_MAX_CHARS } from "./browser/constants.js";
-export { DEFAULT_UPLOAD_DIR, resolveExistingPathsWithinRoot } from "./browser/paths.js";
-export { getBrowserProfileCapabilities } from "./browser/profile-capabilities.js";
-export { applyBrowserProxyPaths, persistBrowserProxyFiles } from "./browser/proxy-files.js";
-export {
-  touchSessionBrowserTab,
-  trackSessionBrowserTab,
-  untrackSessionBrowserTab,
-} from "./browser/session-tab-registry.js";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import { resolveOptionalIntegerOption } from "openclaw/plugin-sdk/number-runtime";
+import { readRuntimeConfig as getRuntimeConfig } from "openclaw/plugin-sdk/runtime-config-snapshot";
+
+export function resolveRuntimeImageSanitization(
+  getConfig: () => OpenClawConfig = getRuntimeConfig,
+): { maxDimensionPx: number } | undefined {
+  const maxDimensionPx = resolveOptionalIntegerOption(
+    getConfig().agents?.defaults?.imageMaxDimensionPx,
+    { min: 1 },
+  );
+  if (maxDimensionPx === undefined) {
+    return undefined;
+  }
+  return { maxDimensionPx };
+}

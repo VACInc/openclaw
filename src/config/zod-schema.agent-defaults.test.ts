@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { assert, describe, expect, it } from "vitest";
+import type { OpenClawConfig } from "./types.openclaw.js";
 import { validateConfigObject } from "./validation.js";
 import { AgentDefaultsSchema } from "./zod-schema.agent-defaults.js";
 import { AgentEntrySchema } from "./zod-schema.agent-runtime.js";
@@ -8,430 +9,137 @@ type SchemaParseResult = {
   error?: { issues: Array<{ path: Array<string | number | symbol> }> };
 };
 
-function expectSchemaSuccess(result: SchemaParseResult): void {
-  expect(result.success).toBe(true);
+function expectSchemaFailurePath(result: SchemaParseResult, prefix: string): void {
+  assert(!result.success && result.error, `Expected schema validation to fail at ${prefix}.`);
+  const paths = result.error.issues.map(({ path }) => path.join("."));
+  expect(paths.some((value) => value === prefix || value.startsWith(`${prefix}.`))).toBe(true);
 }
 
-function expectSchemaFailurePath(result: SchemaParseResult, expectedPathPrefix: string): void {
-  expect(result.success).toBe(false);
-  if (result.success || !result.error) {
-    throw new Error(`Expected schema validation to fail at ${expectedPathPrefix}.`);
-  }
-  const issuePaths = result.error.issues.map((issue) => issue.path.join("."));
-  expect(
-    issuePaths.some(
-      (path) => path === expectedPathPrefix || path.startsWith(`${expectedPathPrefix}.`),
-    ),
-  ).toBe(true);
-}
+const validateAgents = (agents: OpenClawConfig["agents"]) => validateConfigObject({ agents });
 
 describe("agent defaults schema", () => {
-  it("accepts subagent archiveAfterMinutes=0 to disable archiving", () => {
-    expectSchemaSuccess(
-      AgentDefaultsSchema.safeParse({
-        subagents: {
-          archiveAfterMinutes: 0,
-        },
-      }),
-    );
-  });
-
-  it("accepts subagent delegation mode on defaults and agent entries", () => {
-    expectSchemaSuccess(
-      AgentDefaultsSchema.safeParse({
-        subagents: {
-          delegationMode: "prefer",
-        },
-      }),
-    );
-    expectSchemaSuccess(
-      AgentEntrySchema.safeParse({
-        id: "coordinator",
-        subagents: {
-          delegationMode: "suggest",
-        },
-      }),
-    );
-    expectSchemaFailurePath(
-      AgentDefaultsSchema.safeParse({
-        subagents: {
-          delegationMode: "required",
-        },
-      }),
-      "subagents.delegationMode",
-    );
-  });
-
-  it("accepts videoGenerationModel", () => {
-    expectSchemaSuccess(
-      AgentDefaultsSchema.safeParse({
-        videoGenerationModel: {
-          primary: "qwen/wan2.6-t2v",
-          fallbacks: ["minimax/video-01"],
-        },
-      }),
-    );
-  });
-
-  it("accepts imageGenerationModel timeoutMs", () => {
-    const defaults = AgentDefaultsSchema.parse({
-      imageGenerationModel: {
-        primary: "openrouter/openai/gpt-5.4-image-2",
-        timeoutMs: 180_000,
-      },
-    })!;
-
-    expect(defaults.imageGenerationModel).toEqual({
-      primary: "openrouter/openai/gpt-5.4-image-2",
-      timeoutMs: 180_000,
-    });
-    expectSchemaFailurePath(
-      AgentDefaultsSchema.safeParse({
-        imageGenerationModel: {
-          primary: "openrouter/openai/gpt-5.4-image-2",
-          timeoutMs: 0,
-        },
-      }),
-      "imageGenerationModel.timeoutMs",
-    );
-  });
-
-  it("keeps subagent model config to model selection only", () => {
-    const defaults = AgentDefaultsSchema.parse({
-      subagents: {
-        model: {
-          primary: "openai/gpt-5.5",
-          fallbacks: ["anthropic/claude-sonnet-4-6"],
-        },
-      },
-    });
-    const agent = AgentEntrySchema.parse({
-      id: "worker",
-      subagents: {
-        model: {
-          primary: "openai/gpt-5.5",
-          fallbacks: ["anthropic/claude-sonnet-4-6"],
-        },
-      },
-    });
-
-    expect(defaults?.subagents?.model).toEqual({
-      primary: "openai/gpt-5.5",
-      fallbacks: ["anthropic/claude-sonnet-4-6"],
-    });
-    expect(agent.subagents?.model).toEqual({
-      primary: "openai/gpt-5.5",
-      fallbacks: ["anthropic/claude-sonnet-4-6"],
-    });
-    expectSchemaFailurePath(
-      AgentDefaultsSchema.safeParse({
-        subagents: { model: { primary: "openai/gpt-5.5", timeoutMs: 30_000 } },
-      }),
-      "subagents.model",
-    );
-    expectSchemaFailurePath(
-      AgentEntrySchema.safeParse({
-        id: "worker",
-        subagents: { model: { primary: "openai/gpt-5.5", timeoutMs: 30_000 } },
-      }),
-      "subagents.model",
-    );
-  });
-
-  it("accepts mediaGenerationAutoProviderFallback", () => {
-    expectSchemaSuccess(
-      AgentDefaultsSchema.safeParse({
-        mediaGenerationAutoProviderFallback: false,
-      }),
-    );
-  });
-
-  it("accepts experimental.localModelLean", () => {
-    const result = AgentDefaultsSchema.parse({
-      experimental: {
-        localModelLean: true,
-      },
-    })!;
-    expect(result.experimental?.localModelLean).toBe(true);
-  });
-
-  it("accepts contextInjection: always", () => {
-    const result = AgentDefaultsSchema.parse({ contextInjection: "always" })!;
-    expect(result.contextInjection).toBe("always");
-  });
-
-  it("accepts contextInjection: continuation-skip", () => {
-    const result = AgentDefaultsSchema.parse({ contextInjection: "continuation-skip" })!;
-    expect(result.contextInjection).toBe("continuation-skip");
-  });
-
-  it("accepts contextInjection: never", () => {
-    const result = AgentDefaultsSchema.parse({ contextInjection: "never" })!;
-    expect(result.contextInjection).toBe("never");
-  });
-
-  it("accepts per-agent bootstrap profile overrides", () => {
-    const agent = AgentEntrySchema.parse({
-      id: "worker",
-      contextInjection: "continuation-skip",
-      bootstrapMaxChars: 4096,
-      bootstrapTotalMaxChars: 16384,
-    });
-
-    expect(agent.contextInjection).toBe("continuation-skip");
-    expect(agent.bootstrapMaxChars).toBe(4096);
-    expect(agent.bootstrapTotalMaxChars).toBe(16384);
-  });
-
-  it("rejects invalid per-agent bootstrap profile overrides", () => {
-    expectSchemaFailurePath(
-      AgentEntrySchema.safeParse({ id: "worker", contextInjection: "unknown" }),
-      "contextInjection",
-    );
-    expectSchemaFailurePath(
-      AgentEntrySchema.safeParse({ id: "worker", bootstrapMaxChars: 0 }),
-      "bootstrapMaxChars",
-    );
-    expectSchemaFailurePath(
-      AgentEntrySchema.safeParse({ id: "worker", bootstrapTotalMaxChars: -1 }),
-      "bootstrapTotalMaxChars",
-    );
-  });
-
-  it("rejects invalid contextInjection values", () => {
-    expectSchemaFailurePath(
-      AgentDefaultsSchema.safeParse({ contextInjection: "unknown" }),
-      "contextInjection",
-    );
-  });
-
-  it("accepts supported optional bootstrap filenames", () => {
-    const result = AgentDefaultsSchema.parse({
-      skipOptionalBootstrapFiles: ["SOUL.md", "USER.md", "HEARTBEAT.md", "IDENTITY.md"],
-    })!;
-    expect(result.skipOptionalBootstrapFiles).toEqual([
-      "SOUL.md",
-      "USER.md",
-      "HEARTBEAT.md",
-      "IDENTITY.md",
-    ]);
-  });
-
-  it("rejects unsupported optional bootstrap filenames", () => {
-    expectSchemaFailurePath(
-      AgentDefaultsSchema.safeParse({ skipOptionalBootstrapFiles: ["AGENTS.md"] }),
-      "skipOptionalBootstrapFiles",
-    );
-    expectSchemaFailurePath(
-      AgentDefaultsSchema.safeParse({ skipOptionalBootstrapFiles: ["SOUL.MD"] }),
-      "skipOptionalBootstrapFiles",
-    );
-  });
-
-  it("accepts embeddedPi.executionContract", () => {
-    const result = AgentDefaultsSchema.parse({
-      embeddedPi: {
-        executionContract: "strict-agentic",
-      },
-    })!;
-    expect(result.embeddedPi?.executionContract).toBe("strict-agentic");
-  });
-
-  it("accepts runRetries configuration on defaults and agent entries", () => {
-    const result = AgentDefaultsSchema.parse({
-      runRetries: {
-        base: 24,
-        max: 160,
-      },
-    });
-    expect(result?.runRetries?.base).toBe(24);
-    expect(result?.runRetries?.max).toBe(160);
-
-    const agentResult = AgentEntrySchema.parse({
-      id: "test",
-      runRetries: {
-        min: 10,
-        max: 50,
-      },
-    });
-    expect(agentResult?.runRetries?.min).toBe(10);
-    expect(agentResult?.runRetries?.max).toBe(50);
-  });
-
-  it("rejects runRetries with max < min", () => {
-    expectSchemaFailurePath(
-      AgentDefaultsSchema.safeParse({ runRetries: { min: 100, max: 50 } }),
-      "runRetries.max",
-    );
-    expectSchemaFailurePath(
-      AgentEntrySchema.safeParse({ id: "test", runRetries: { min: 100, max: 50 } }),
-      "runRetries.max",
-    );
-  });
-
-  it("accepts compaction.truncateAfterCompaction", () => {
-    const result = AgentDefaultsSchema.parse({
-      compaction: {
-        truncateAfterCompaction: true,
-        maxActiveTranscriptBytes: "20mb",
-      },
-    })!;
-    expect(result.compaction?.truncateAfterCompaction).toBe(true);
-    expect(result.compaction?.maxActiveTranscriptBytes).toBe("20mb");
-  });
-
-  it("accepts compaction.midTurnPrecheck.enabled", () => {
-    const result = AgentDefaultsSchema.parse({
-      compaction: {
-        mode: "safeguard",
-        midTurnPrecheck: {
-          enabled: true,
-        },
-      },
-    })!;
-
-    expect(result.compaction?.midTurnPrecheck?.enabled).toBe(true);
-  });
-
-  it("accepts focused contextLimits on defaults and agent entries", () => {
-    const defaults = AgentDefaultsSchema.parse({
-      contextLimits: {
-        memoryGetMaxChars: 20_000,
-        memoryGetDefaultLines: 200,
-        toolResultMaxChars: 24_000,
-        postCompactionMaxChars: 4_000,
-      },
-    })!;
-    const agent = AgentEntrySchema.parse({
-      id: "ops",
-      skillsLimits: {
-        maxSkillsPromptChars: 30_000,
-      },
-      contextLimits: {
-        memoryGetMaxChars: 18_000,
-      },
-    });
-
-    expect(defaults.contextLimits?.memoryGetMaxChars).toBe(20_000);
-    expect(defaults.contextLimits?.memoryGetDefaultLines).toBe(200);
-    expect(defaults.contextLimits?.toolResultMaxChars).toBe(24_000);
-    expect(agent.skillsLimits?.maxSkillsPromptChars).toBe(30_000);
-    expect(agent.contextLimits?.memoryGetMaxChars).toBe(18_000);
-  });
-
-  it("accepts positive heartbeat timeoutSeconds on defaults and agent entries", () => {
-    const defaults = AgentDefaultsSchema.parse({
-      heartbeat: { timeoutSeconds: 45, skipWhenBusy: true },
-    })!;
-    const agent = AgentEntrySchema.parse({
-      id: "ops",
-      heartbeat: { timeoutSeconds: 45, skipWhenBusy: true },
-    });
-
-    expect(defaults.heartbeat?.timeoutSeconds).toBe(45);
-    expect(defaults.heartbeat?.skipWhenBusy).toBe(true);
-    expect(agent.heartbeat?.timeoutSeconds).toBe(45);
-    expect(agent.heartbeat?.skipWhenBusy).toBe(true);
-  });
-
-  it("accepts per-agent TTS overrides", () => {
-    const agent = AgentEntrySchema.parse({
-      id: "reader",
-      tts: {
-        provider: "openai",
-        auto: "always",
-        providers: {
-          openai: {
-            voice: "nova",
-            apiKey: "${OPENAI_API_KEY}",
-          },
-        },
-      },
-    });
-
-    expect(agent.tts?.provider).toBe("openai");
-    expect(agent.tts?.providers?.openai?.voice).toBe("nova");
-  });
-
-  it("rejects zero heartbeat timeoutSeconds", () => {
-    expectSchemaFailurePath(
-      AgentDefaultsSchema.safeParse({ heartbeat: { timeoutSeconds: 0 } }),
-      "heartbeat.timeoutSeconds",
-    );
-    expectSchemaFailurePath(
-      AgentEntrySchema.safeParse({ id: "ops", heartbeat: { timeoutSeconds: 0 } }),
-      "heartbeat.timeoutSeconds",
-    );
-  });
-
-  it("preserves per-agent contextTokens through config validation", () => {
-    const result = validateConfigObject({
-      agents: {
-        list: [
-          {
-            id: "ops",
-            contextTokens: 1_048_576,
-          },
-        ],
-      },
-    });
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) {
-      throw new Error("expected config validation to succeed");
+  it("accepts only a Boolean opt-in for the usage-ranked tool index without adding defaults", () => {
+    expect(AgentDefaultsSchema.parse({})?.experimental).toBeUndefined();
+    for (const usageRankedToolIndex of [true, false]) {
+      expect(AgentDefaultsSchema.parse({ experimental: { usageRankedToolIndex } })).toMatchObject({
+        experimental: { usageRankedToolIndex },
+      });
     }
-    const config = result.config as { agents?: { list?: Array<{ contextTokens?: number }> } };
-    expect(config.agents?.list?.[0]?.contextTokens).toBe(1_048_576);
+    for (const usageRankedToolIndex of ["true", { enabled: true }, null]) {
+      expectSchemaFailurePath(
+        AgentDefaultsSchema.safeParse({ experimental: { usageRankedToolIndex } }),
+        "experimental.usageRankedToolIndex",
+      );
+    }
   });
 
-  it("accepts per-agent tools.codeMode config", () => {
-    expectSchemaSuccess(
-      AgentEntrySchema.safeParse({
-        id: "ops",
-        tools: { codeMode: { enabled: true } },
-      }),
-    );
-    expectSchemaSuccess(
-      AgentEntrySchema.safeParse({
-        id: "ops",
-        tools: { codeMode: true },
-      }),
-    );
-    expectSchemaSuccess(
-      AgentEntrySchema.safeParse({
-        id: "ops",
-        tools: {
-          codeMode: {
-            enabled: true,
-            runtime: "quickjs-wasi",
-            timeoutMs: 5000,
-            languages: ["javascript"],
-          },
+  it("accepts bounded explicit picker runtimes only on exact model refs", () => {
+    const models = {
+      "openai/gpt-5.6-sol": { agentRuntime: { id: "openclaw" }, pickerRuntimes: ["codex"] },
+    };
+    expect(AgentDefaultsSchema.parse({ models })?.models).toEqual(models);
+    expect(AgentEntrySchema.parse({ id: "ops", models }).models).toEqual(models);
+    for (const pickerRuntimes of [["auto"], [""], ["unknown runtime"], Array(9).fill("codex")]) {
+      expectSchemaFailurePath(
+        AgentDefaultsSchema.safeParse({ models: { "openai/gpt-5.6-sol": { pickerRuntimes } } }),
+        "models.openai/gpt-5.6-sol.pickerRuntimes",
+      );
+    }
+    for (const key of ["openai/*", "model"]) {
+      expectSchemaFailurePath(
+        AgentEntrySchema.safeParse({ id: "ops", models: { [key]: { pickerRuntimes: ["codex"] } } }),
+        `models.${key}.pickerRuntimes`,
+      );
+    }
+  });
+
+  it("preserves separate run directories through config validation and list projection", () => {
+    const result = validateAgents({
+      defaults: { workspace: "/agent-workspace", cwd: "/default-repo" },
+      entries: { worker: { cwd: "/agent-repo" } },
+    });
+    assert(result.ok);
+    expect(result.config.agents).toMatchObject({
+      defaults: { workspace: "/agent-workspace", cwd: "/default-repo" },
+      entries: { worker: { cwd: "/agent-repo" } },
+    });
+    expect(Object.getOwnPropertyDescriptor(result.config.agents, "list")).toMatchObject({
+      enumerable: false,
+      value: [{ id: "worker", cwd: "/agent-repo" }],
+    });
+  });
+
+  it("accepts exact refs, nested wildcards, configured aliases, and compat selectors", () => {
+    const result = validateAgents({
+      entries: { main: {} },
+      defaults: {
+        models: {
+          "anthropic/claude-sonnet-4-6": { alias: "sonnet" },
+          "openrouter/openai/gpt-oss-120b:free": {},
         },
-      }),
-    );
-    expectSchemaFailurePath(
-      AgentEntrySchema.safeParse({
-        id: "ops",
-        tools: { codeMode: { unknownKey: 1 } },
-      }),
-      "tools.codeMode",
+        modelPolicy: {
+          allow: [
+            "openai/gpt-5.6-sol",
+            "provider/a/b/c/d/e/f",
+            "clawrouter/anthropic/*",
+            "provider/a/b/c/d/*",
+            "sonnet",
+            "openrouter:free",
+          ],
+        },
+      },
+    });
+    expect(result.ok).toBe(true);
+  });
+
+  it("reports keyed per-agent policy paths", () => {
+    const result = validateAgents({
+      ownership: "explicit",
+      entries: {
+        main: {},
+        runner: { modelPolicy: { allow: ["not-a-model-ref"] } },
+      },
+    });
+    assert(!result.ok);
+    expect(result.issues).toContainEqual(
+      expect.objectContaining({ path: "agents.entries.runner.modelPolicy.allow.0" }),
     );
   });
 
-  it("rejects non-positive contextTokens on agent entries and defaults", () => {
-    expectSchemaFailurePath(
-      AgentEntrySchema.safeParse({ id: "ops", contextTokens: 0 }),
-      "contextTokens",
-    );
-    expectSchemaFailurePath(
-      AgentEntrySchema.safeParse({ id: "ops", contextTokens: -1 }),
-      "contextTokens",
-    );
-    expectSchemaFailurePath(
-      AgentEntrySchema.safeParse({ id: "ops", contextTokens: 1.5 }),
-      "contextTokens",
-    );
-    expectSchemaFailurePath(AgentDefaultsSchema.safeParse({ contextTokens: 0 }), "contextTokens");
+  it("accepts bounded summary limits at both scopes without adding defaults", () => {
+    for (const [schema, entry] of [
+      [AgentDefaultsSchema, {}],
+      [AgentEntrySchema, { id: "ops" }],
+    ] as const) {
+      for (const maxSummaryChars of [1_000, 48_000, 200_000]) {
+        expect(schema.parse({ ...entry, compaction: { maxSummaryChars } })).toMatchObject({
+          compaction: { maxSummaryChars },
+        });
+      }
+      for (const maxSummaryChars of [0, 999, 200_001, 16_000.5]) {
+        expectSchemaFailurePath(
+          schema.safeParse({ ...entry, compaction: { maxSummaryChars } }),
+          "compaction.maxSummaryChars",
+        );
+      }
+    }
+    expect(AgentDefaultsSchema.parse({})?.compaction).toBeUndefined();
+    expect(AgentEntrySchema.parse({ id: "ops" }).compaction).toBeUndefined();
+  });
+
+  it("rejects unsafe byte-size strings in compaction defaults", () => {
+    const unsafe = String(Number.MAX_SAFE_INTEGER + 1);
+    for (const compaction of [
+      { maxActiveTranscriptBytes: unsafe },
+      { memoryFlush: { forceFlushTranscriptBytes: unsafe } },
+    ]) {
+      expect(AgentDefaultsSchema.safeParse({ compaction }).success).toBe(false);
+    }
+  });
+
+  it("rejects retired heartbeat config at both runtime agent scopes", () => {
+    const heartbeat = { every: "30m", target: "owner" };
+    expect(AgentDefaultsSchema.safeParse({ heartbeat }).success).toBe(false);
+    expect(AgentEntrySchema.safeParse({ id: "ops", heartbeat }).success).toBe(false);
   });
 });

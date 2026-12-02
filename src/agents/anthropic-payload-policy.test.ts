@@ -1,15 +1,34 @@
-import { describe, expect, it } from "vitest";
+import { SYSTEM_PROMPT_CACHE_BOUNDARY } from "@openclaw/ai/internal/shared";
+import "./ai-transport-runtime-host.js";
 import {
   applyAnthropicPayloadPolicyToParams,
   resolveAnthropicPayloadPolicy,
-} from "./anthropic-payload-policy.js";
-import { SYSTEM_PROMPT_CACHE_BOUNDARY } from "./system-prompt-cache-boundary.js";
+} from "@openclaw/ai/transports";
+/**
+ * Tests Anthropic payload policy mutation.
+ * Covers service tier, cache-control retention, prompt cache boundaries, and
+ * deprecated marker compatibility.
+ */
+import { describe, expect, it } from "vitest";
 
 type TestPayload = {
+  context_management?: unknown;
   messages: Array<{ role: string; content: unknown }>;
   service_tier?: string;
   system?: unknown;
+  tools?: unknown;
 };
+
+function cachePolicy(overrides: Parameters<typeof resolveAnthropicPayloadPolicy>[0] = {}) {
+  return resolveAnthropicPayloadPolicy({
+    provider: "anthropic",
+    api: "anthropic-messages",
+    baseUrl: "https://api.anthropic.com/v1",
+    cacheRetention: "short",
+    enableCacheControl: true,
+    ...overrides,
+  });
+}
 
 function textBlock(text: string, cache_control?: { type: "ephemeral"; ttl?: "1h" }) {
   return {
@@ -47,15 +66,90 @@ function expectShortEphemeralTextPayload(payload: TestPayload) {
 }
 
 describe("anthropic payload policy", () => {
-  it("applies native Anthropic service tier and cache markers without widening cache scope", () => {
+  it.each([
+    {
+      name: "uses 85 percent of the context window by default",
+      contextWindow: 200_000,
+      extraParams: { anthropicServerCompaction: true },
+      expectedThreshold: 170_000,
+    },
+    {
+      name: "uses an explicit threshold",
+      contextWindow: 200_000,
+      extraParams: {
+        anthropicServerCompaction: true,
+        anthropicCompactThreshold: 120_000,
+      },
+      expectedThreshold: 120_000,
+    },
+    {
+      name: "clamps an explicit threshold to the API minimum",
+      contextWindow: 200_000,
+      extraParams: {
+        anthropicServerCompaction: true,
+        anthropicCompactThreshold: 42_000,
+      },
+      expectedThreshold: 50_000,
+    },
+    {
+      name: "uses the API minimum for a small context window",
+      contextWindow: 32_000,
+      extraParams: { anthropicServerCompaction: true },
+      expectedThreshold: 50_000,
+    },
+  ])("$name", ({ contextWindow, extraParams, expectedThreshold }) => {
     const policy = resolveAnthropicPayloadPolicy({
       provider: "anthropic",
       api: "anthropic-messages",
       baseUrl: "https://api.anthropic.com/v1",
-      cacheRetention: "long",
-      enableCacheControl: true,
-      serviceTier: "standard_only",
+      contextWindow,
+      enableServerCompaction: true,
+      extraParams,
     });
+    const payload = simpleTextPayload();
+
+    applyAnthropicPayloadPolicyToParams(payload, policy, new Set());
+
+    expect(payload.context_management).toEqual({
+      edits: [
+        {
+          type: "compact_20260112",
+          trigger: { type: "input_tokens", value: expectedThreshold },
+          instructions: expect.stringContaining("Do not call any tools"),
+        },
+      ],
+    });
+  });
+
+  it("honors the compaction opt-out and preserves authored context management", () => {
+    const disabledPolicy = resolveAnthropicPayloadPolicy({
+      provider: "anthropic",
+      api: "anthropic-messages",
+      baseUrl: "https://api.anthropic.com/v1",
+      contextWindow: 200_000,
+      enableServerCompaction: true,
+      extraParams: { anthropicServerCompaction: false },
+    });
+    const disabledPayload = simpleTextPayload();
+    applyAnthropicPayloadPolicyToParams(disabledPayload, disabledPolicy, new Set());
+    expect(disabledPayload).not.toHaveProperty("context_management");
+
+    const configuredPolicy = resolveAnthropicPayloadPolicy({
+      provider: "anthropic",
+      api: "anthropic-messages",
+      baseUrl: "https://api.anthropic.com/v1",
+      contextWindow: 200_000,
+      enableServerCompaction: true,
+      extraParams: { anthropicServerCompaction: true },
+    });
+    const existing = { edits: [{ type: "clear_tool_uses_20250919" }] };
+    const configuredPayload = { ...simpleTextPayload(), context_management: existing };
+    applyAnthropicPayloadPolicyToParams(configuredPayload, configuredPolicy, new Set());
+    expect(configuredPayload.context_management).toBe(existing);
+  });
+
+  it("applies native Anthropic service tier and checkpoints the user-message tail", () => {
+    const policy = cachePolicy({ cacheRetention: "long", serviceTier: "standard_only" });
     const payload: TestPayload = {
       system: [
         { type: "text", text: "Follow policy." },
@@ -76,7 +170,7 @@ describe("anthropic payload policy", () => {
       ],
     };
 
-    applyAnthropicPayloadPolicyToParams(payload, policy);
+    applyAnthropicPayloadPolicyToParams(payload, policy, new Set());
 
     expect(payload.service_tier).toBe("standard_only");
     expect(payload.system).toEqual([
@@ -101,18 +195,71 @@ describe("anthropic payload policy", () => {
     });
   });
 
+  it.each([
+    {
+      name: "keeps the previous tool-result checkpoint when the latest result advances",
+      systemTexts: ["Follow policy."],
+      earlier: { type: "tool_result", tool_use_id: "tool_1", content: "first" },
+      assistant: "Continue.",
+      latest: { tool_use_id: "tool_2", content: "second" },
+      toolMarker: false,
+      earlierCache: true,
+    },
+    {
+      name: "uses the latest tool result when only one message cache marker remains",
+      systemTexts: ["Claude Code identity.", "Follow policy."],
+      earlier: { type: "text", text: "Investigate the cache writes." },
+      assistant: "I'll inspect the logs.",
+      latest: { tool_use_id: "tool_1", content: "log chunk" },
+      toolMarker: true,
+      earlierCache: false,
+    },
+  ])("$name", (row) => {
+    const policy = cachePolicy();
+    const payload: TestPayload = {
+      system: row.systemTexts.map((text) => textBlock(text)),
+      ...(row.toolMarker
+        ? { tools: [{ name: "Read", cache_control: { type: "ephemeral" } }] }
+        : {}),
+      messages: [
+        { role: "user", content: [{ ...row.earlier }] },
+        { role: "assistant", content: [textBlock(row.assistant)] },
+        { role: "user", content: [{ type: "tool_result", ...row.latest }] },
+      ],
+    };
+
+    applyAnthropicPayloadPolicyToParams(payload, policy, new Set());
+
+    expect(payload.messages[0]).toEqual({
+      role: "user",
+      content: [
+        {
+          ...row.earlier,
+          ...(row.earlierCache ? { cache_control: { type: "ephemeral" } } : {}),
+        },
+      ],
+    });
+    expect(payload.messages[2]).toEqual({
+      role: "user",
+      content: [
+        {
+          type: "tool_result",
+          ...row.latest,
+          cache_control: { type: "ephemeral" },
+        },
+      ],
+    });
+  });
+
   it("denies proxied Anthropic service tier but honors explicit long TTL for custom hosts", () => {
-    const policy = resolveAnthropicPayloadPolicy({
-      provider: "anthropic",
-      api: "anthropic-messages",
+    const policy = cachePolicy({
       baseUrl: "https://proxy.example.com/anthropic",
       cacheRetention: "long",
-      enableCacheControl: true,
       serviceTier: "auto",
     });
     const payload = simpleTextPayload();
 
-    applyAnthropicPayloadPolicyToParams(payload, policy);
+    applyAnthropicPayloadPolicyToParams(payload, policy, new Set());
 
     expect(payload).not.toHaveProperty("service_tier");
     expect(payload.system).toEqual([textBlock("Follow policy.", { type: "ephemeral", ttl: "1h" })]);
@@ -122,70 +269,20 @@ describe("anthropic payload policy", () => {
     });
   });
 
-  it("keeps implicit env-driven long retention conservative for custom hosts", () => {
-    const previous = process.env.PI_CACHE_RETENTION;
-    process.env.PI_CACHE_RETENTION = "long";
-    try {
-      const policy = resolveAnthropicPayloadPolicy({
-        provider: "anthropic",
-        api: "anthropic-messages",
-        baseUrl: "https://proxy.example.com/anthropic",
-        enableCacheControl: true,
-      });
-      const payload = simpleTextPayload();
-
-      applyAnthropicPayloadPolicyToParams(payload, policy);
-
-      expectShortEphemeralTextPayload(payload);
-    } finally {
-      if (previous === undefined) {
-        delete process.env.PI_CACHE_RETENTION;
-      } else {
-        process.env.PI_CACHE_RETENTION = previous;
-      }
-    }
-  });
-
   it("keeps explicit short retention unchanged for custom hosts", () => {
-    const policy = resolveAnthropicPayloadPolicy({
-      provider: "anthropic",
-      api: "anthropic-messages",
-      baseUrl: "https://proxy.example.com/anthropic",
-      cacheRetention: "short",
-      enableCacheControl: true,
-    });
+    const policy = cachePolicy({ baseUrl: "https://proxy.example.com/anthropic" });
     const payload = simpleTextPayload();
 
-    applyAnthropicPayloadPolicyToParams(payload, policy);
+    applyAnthropicPayloadPolicyToParams(payload, policy, new Set());
 
     expectShortEphemeralTextPayload(payload);
   });
 
-  it("splits cached stable system content from uncached dynamic content", () => {
-    const policy = resolveAnthropicPayloadPolicy({
-      provider: "anthropic",
-      api: "anthropic-messages",
-      baseUrl: "https://api.anthropic.com/v1",
-      cacheRetention: "long",
-      enableCacheControl: true,
-    });
-    const payload = boundarySystemPayload();
-
-    applyAnthropicPayloadPolicyToParams(payload, policy);
-
-    expect(payload.system).toEqual([
-      textBlock("Stable prefix", { type: "ephemeral", ttl: "1h" }),
-      textBlock("Dynamic lab suffix"),
-    ]);
-  });
-
   it("applies 1h TTL for Vertex AI endpoints with long cache retention", () => {
-    const policy = resolveAnthropicPayloadPolicy({
+    const policy = cachePolicy({
       provider: "anthropic-vertex",
-      api: "anthropic-messages",
       baseUrl: "https://us-east5-aiplatform.googleapis.com",
       cacheRetention: "long",
-      enableCacheControl: true,
     });
     const payload: TestPayload = {
       system: [
@@ -195,7 +292,7 @@ describe("anthropic payload policy", () => {
       messages: [{ role: "user", content: "Hello" }],
     };
 
-    applyAnthropicPayloadPolicyToParams(payload, policy);
+    applyAnthropicPayloadPolicyToParams(payload, policy, new Set());
 
     expect(payload.system).toEqual([
       textBlock("Follow policy.", { type: "ephemeral", ttl: "1h" }),
@@ -207,32 +304,11 @@ describe("anthropic payload policy", () => {
     });
   });
 
-  it("applies 5m ephemeral cache for Vertex AI endpoints with short cache retention", () => {
-    const policy = resolveAnthropicPayloadPolicy({
-      provider: "anthropic-vertex",
-      api: "anthropic-messages",
-      baseUrl: "https://us-east5-aiplatform.googleapis.com",
-      cacheRetention: "short",
-      enableCacheControl: true,
-    });
-    const payload = simpleTextPayload();
-
-    applyAnthropicPayloadPolicyToParams(payload, policy);
-
-    expect(payload.system).toEqual([textBlock("Follow policy.", { type: "ephemeral" })]);
-  });
-
   it("strips the boundary even when cache retention is disabled", () => {
-    const policy = resolveAnthropicPayloadPolicy({
-      provider: "anthropic",
-      api: "anthropic-messages",
-      baseUrl: "https://api.anthropic.com/v1",
-      cacheRetention: "none",
-      enableCacheControl: true,
-    });
+    const policy = cachePolicy({ cacheRetention: "none" });
     const payload = boundarySystemPayload();
 
-    applyAnthropicPayloadPolicyToParams(payload, policy);
+    applyAnthropicPayloadPolicyToParams(payload, policy, new Set());
 
     expect(payload.system).toEqual([textBlock("Stable prefix\nDynamic lab suffix")]);
   });

@@ -1,387 +1,296 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { writeFile } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { EmbeddedPiQueueMessageOutcome } from "../../agents/pi-embedded-runner/runs.js";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { runEmbeddedAgent } from "../../agents/embedded-agent.js";
+import { setRuntimeConfigSnapshot } from "../../config/config.js";
+import { createReplyOperation as createRegisteredReplyOperation } from "../../sessions/session-controller.operation.js";
 import type { TemplateContext } from "../templating.js";
-import type { FollowupRun, QueueSettings } from "./queue.js";
-import { createMockFollowupRun, createMockTypingController } from "./test-helpers.js";
-
-const runEmbeddedPiAgentMock = vi.fn();
-const runWithModelFallbackMock = vi.fn();
-const abortEmbeddedPiRunMock = vi.fn();
-const compactEmbeddedPiSessionMock = vi.fn();
-const isEmbeddedPiRunActiveMock = vi.fn(() => false);
-const isEmbeddedPiRunStreamingMock = vi.fn(() => false);
-const queueEmbeddedPiMessageWithOutcomeAsyncMock = vi.fn(
-  async (
-    sessionId: string,
-    _text: string,
-    _options?: unknown,
-  ): Promise<EmbeddedPiQueueMessageOutcome> => ({
-    queued: false,
-    sessionId,
-    reason: "not_streaming",
-    gatewayHealth: "live",
-  }),
-);
-const resolveEmbeddedSessionLaneMock = vi.fn();
-const waitForEmbeddedPiRunEndMock = vi.fn();
-const enqueueFollowupRunMock = vi.fn();
-const scheduleFollowupDrainMock = vi.fn();
-const refreshQueuedFollowupSessionMock = vi.fn();
-const resolveOutboundAttachmentFromUrlMock = vi.fn();
-const createReplyMediaContextRuntimeMock = vi.fn();
-
-vi.mock("../../agents/model-fallback.js", () => ({
-  runWithModelFallback: (params: {
-    provider: string;
-    model: string;
-    run: (provider: string, model: string) => Promise<unknown>;
-  }) => runWithModelFallbackMock(params),
-  isFallbackSummaryError: (err: unknown) =>
-    err instanceof Error &&
-    err.name === "FallbackSummaryError" &&
-    Array.isArray((err as { attempts?: unknown[] }).attempts),
-}));
-
-vi.mock("../../agents/pi-embedded.js", () => ({
-  abortEmbeddedPiRun: abortEmbeddedPiRunMock,
-  compactEmbeddedPiSession: compactEmbeddedPiSessionMock,
-  isEmbeddedPiRunActive: isEmbeddedPiRunActiveMock,
-  isEmbeddedPiRunStreaming: isEmbeddedPiRunStreamingMock,
-  queueEmbeddedPiMessageWithOutcomeAsync: queueEmbeddedPiMessageWithOutcomeAsyncMock,
-  resolveEmbeddedSessionLane: resolveEmbeddedSessionLaneMock,
-  runEmbeddedPiAgent: runEmbeddedPiAgentMock,
-  waitForEmbeddedPiRunEnd: waitForEmbeddedPiRunEndMock,
-}));
-
-vi.mock("../../agents/pi-embedded-runner/runs.js", () => ({
-  formatEmbeddedPiQueueFailureSummary: (outcome: { reason?: string; sessionId?: string }) =>
-    outcome.reason && outcome.sessionId
-      ? `queue_message_failed reason=${outcome.reason} sessionId=${outcome.sessionId} gatewayHealth=live`
-      : undefined,
-  queueEmbeddedPiMessageWithOutcomeAsync: queueEmbeddedPiMessageWithOutcomeAsyncMock,
-}));
-
-vi.mock("./queue.js", () => ({
-  enqueueFollowupRun: enqueueFollowupRunMock,
-  refreshQueuedFollowupSession: refreshQueuedFollowupSessionMock,
-  scheduleFollowupDrain: scheduleFollowupDrainMock,
-}));
-
-vi.mock("../../media/outbound-attachment.js", () => ({
-  resolveOutboundAttachmentFromUrl: (...args: unknown[]) =>
-    resolveOutboundAttachmentFromUrlMock(...args),
-}));
-
-// Spy on the .runtime import path used by agent-runner-execution.ts so we can assert
-// that the fix prevents a second media context from being created inside runAgentTurnWithFallback.
-vi.mock("./reply-media-paths.runtime.js", async (importOriginal) => {
-  const mod = await importOriginal<typeof import("./reply-media-paths.runtime.js")>();
-  return {
-    createReplyMediaContext: (...args: Parameters<typeof mod.createReplyMediaContext>) => {
-      createReplyMediaContextRuntimeMock(...args);
-      return mod.createReplyMediaContext(...args);
-    },
-    createReplyMediaPathNormalizer: mod.createReplyMediaPathNormalizer,
-  };
-});
-
-let runReplyAgent: typeof import("./agent-runner.js").runReplyAgent;
-
-function makeRunReplyAgentParams(
-  overrides: Partial<Parameters<typeof runReplyAgent>[0]> & {
-    provider?: string;
-    prompt?: string;
-    workspaceDir?: string;
-  } = {},
-): Parameters<typeof runReplyAgent>[0] {
-  const provider = overrides.provider ?? "whatsapp";
-  const prompt = overrides.prompt ?? "generate chart";
-  const workspaceDir = overrides.workspaceDir ?? "/tmp/workspace";
-
-  return {
-    commandBody: prompt,
-    followupRun: createMockFollowupRun({
-      prompt,
-      run: {
-        agentId: "main",
-        agentDir: "/tmp/agent",
-        messageProvider: provider,
-        workspaceDir,
-      },
-    }) as unknown as FollowupRun,
-    queueKey: "main",
-    resolvedQueue: { mode: "interrupt" } as QueueSettings,
-    shouldSteer: false,
-    shouldFollowup: false,
-    isActive: false,
-    isStreaming: false,
-    typing: createMockTypingController(),
-    sessionCtx: {
-      Provider: provider,
-      Surface: provider,
-      To: "chat-1",
-      OriginatingTo: "chat-1",
-      AccountId: "default",
-      MessageSid: "msg-1",
-    } as unknown as TemplateContext,
-    defaultModel: "anthropic/claude",
-    resolvedVerboseLevel: "off",
-    isNewSession: false,
-    blockStreamingEnabled: false,
-    resolvedBlockStreamingBreak: "message_end",
-    shouldInjectGroupIntro: false,
-    typingMode: "instant",
-    ...overrides,
-  };
-}
+import type { AgentTurnParams } from "./agent-runner-execution.types.js";
+import {
+  createMediaFollowupRun,
+  createReplyMediaContextRuntimeMock as mediaContextMock,
+  enqueueFollowupRunMock,
+  makeRunReplyAgentParams as makeReplyParams,
+  reserveSteerCandidateMock,
+  parkedSteerConsumeMock,
+  parkedSteerFallbackMock,
+  backendQueueMessageMock as queueMessageMock,
+  runEmbeddedAgentMock,
+  runReplyAgent,
+  tempDirs,
+  testWorkspaceDir,
+  resetAgentRunnerMediaTestState,
+  cleanupAgentRunnerMediaTestState,
+} from "./agent-runner.media-paths.test-harness.js";
+import type { FollowupRun } from "./queue.js";
+import { prepareReplyToolAuthority } from "./reply-tool-authority.js";
+import { createMockTypingController } from "./test-helpers.js";
+import { createTypingSignaler } from "./typing-mode.js";
 
 describe("runReplyAgent media path normalization", () => {
-  const cleanupPaths: string[] = [];
+  beforeEach(resetAgentRunnerMediaTestState);
+  afterEach(cleanupAgentRunnerMediaTestState);
 
-  beforeAll(async () => {
-    ({ runReplyAgent } = await import("./agent-runner.js"));
-  });
+  it.each(["device-a", "device-b"])(
+    "steers active non-streaming prompts from reviewer %s in steer queue mode",
+    async (approvalReviewerDeviceId) => {
+      acceptSteer();
+      const followupRun = createMediaFollowupRun({ prompt: "generate chart" });
+      followupRun.run.taskSuggestionDeliveryMode = "gateway";
+      followupRun.run.approvalReviewerDeviceId = "device-a";
 
-  beforeEach(() => {
-    runEmbeddedPiAgentMock.mockReset();
-    runWithModelFallbackMock.mockReset();
-    abortEmbeddedPiRunMock.mockReset();
-    compactEmbeddedPiSessionMock.mockReset();
-    isEmbeddedPiRunActiveMock.mockReset();
-    isEmbeddedPiRunActiveMock.mockReturnValue(false);
-    isEmbeddedPiRunStreamingMock.mockReset();
-    isEmbeddedPiRunStreamingMock.mockReturnValue(false);
-    queueEmbeddedPiMessageWithOutcomeAsyncMock.mockReset();
-    queueEmbeddedPiMessageWithOutcomeAsyncMock.mockImplementation(async (sessionId: string) => ({
-      queued: false,
-      sessionId,
-      reason: "not_streaming",
-      gatewayHealth: "live",
-    }));
-    resolveEmbeddedSessionLaneMock.mockReset();
-    waitForEmbeddedPiRunEndMock.mockReset();
-    enqueueFollowupRunMock.mockReset();
-    scheduleFollowupDrainMock.mockReset();
-    refreshQueuedFollowupSessionMock.mockReset();
-    resolveOutboundAttachmentFromUrlMock.mockReset();
-    createReplyMediaContextRuntimeMock.mockReset();
-    vi.stubEnv("OPENCLAW_TEST_FAST", "1");
-    resolveOutboundAttachmentFromUrlMock.mockImplementation(async (mediaUrl: string) => ({
-      path: path.join("/tmp/outbound-media", path.basename(mediaUrl)),
-    }));
-    runWithModelFallbackMock.mockImplementation(
-      async ({
-        provider,
-        model,
-        run,
-      }: {
-        provider: string;
-        model: string;
-        run: (...args: unknown[]) => Promise<unknown>;
-      }) => ({
-        result: await run(provider, model),
-        provider,
-        model,
-      }),
-    );
-  });
+      const params = await makeSteerParams({ followupRun });
+      followupRun.run.approvalReviewerDeviceId = approvalReviewerDeviceId;
 
-  afterEach(() => {
-    vi.useRealTimers();
-    const paths = cleanupPaths.splice(0);
-    return Promise.all(paths.map((entry) => rm(entry, { recursive: true, force: true })));
-  });
+      await runReplyAgent(params);
 
-  it("normalizes final MEDIA replies against the run workspace", async () => {
-    runEmbeddedPiAgentMock.mockResolvedValue({
-      payloads: [{ text: "MEDIA:./out/generated.png" }],
-      meta: {
-        agentMeta: {
-          sessionId: "session",
-          provider: "anthropic",
-          model: "claude",
-        },
-      },
+      expectAcceptedSteer("generate chart");
+    },
+  );
+
+  const makeSteerParams = (overrides: Parameters<typeof makeReplyParams>[0] = {}) =>
+    makeReplyParams({
+      resolvedQueue: { mode: "steer" },
+      shouldSteer: true,
+      shouldFollowup: true,
+      isActive: true,
+      ...overrides,
     });
-
-    const result = await runReplyAgent(
-      makeRunReplyAgentParams({
-        provider: "telegram",
-        prompt: "generate",
-      }),
-    );
-
-    expect(Array.isArray(result)).toBe(false);
-    if (!result || Array.isArray(result)) {
-      throw new Error("expected single reply payload");
-    }
-    expect(result.mediaUrl).toBe("/tmp/outbound-media/generated.png");
-    expect(result.mediaUrls).toEqual(["/tmp/outbound-media/generated.png"]);
-    const outboundAttachmentCall = resolveOutboundAttachmentFromUrlMock.mock.calls.at(0);
-    expect(outboundAttachmentCall?.[0]).toBe(path.join("/tmp/workspace", "out", "generated.png"));
-    expect(outboundAttachmentCall?.[1]).toBe(5 * 1024 * 1024);
-    const outboundAttachmentOptions = outboundAttachmentCall?.[2] as
-      | { mediaAccess?: { workspaceDir?: unknown } }
-      | undefined;
-    expect(outboundAttachmentOptions?.mediaAccess?.workspaceDir).toBe("/tmp/workspace");
-  });
-
-  it("steers active prompts in steer queue mode", async () => {
-    queueEmbeddedPiMessageWithOutcomeAsyncMock.mockImplementation(async (sessionId: string) => ({
+  const acceptSteer = () =>
+    queueMessageMock.mockImplementation(async (sessionId: string) => ({
       queued: true,
       sessionId,
       target: "embedded_run",
       gatewayHealth: "live",
     }));
+  function expectAcceptedSteer(prompt: string, options: unknown = expect.anything()) {
+    expect(queueMessageMock).toHaveBeenCalledExactlyOnceWith("session", prompt, options);
+    expect(enqueueFollowupRunMock).not.toHaveBeenCalled();
+    expect(parkedSteerConsumeMock).toHaveBeenCalledOnce();
+    expect(parkedSteerFallbackMock).not.toHaveBeenCalled();
+  }
+  function expectDeferredSteer() {
+    expect(parkedSteerFallbackMock).toHaveBeenCalledOnce();
+    expect(parkedSteerConsumeMock).not.toHaveBeenCalled();
+    expect(enqueueFollowupRunMock).not.toHaveBeenCalled();
+  }
+  const makeSessionContext = () => ({
+    Provider: "telegram",
+    Surface: "telegram",
+    To: "chat-1",
+    OriginatingTo: "chat-1",
+    AccountId: "default",
+    MessageSid: "msg-1",
+  });
+
+  it.each([
+    { label: "permission mode", run: { permissionMode: "guarded" } },
+    { label: "tool overrides", run: { toolOverrides: { webSearch: false } } },
+    { label: "execution policy", run: { execOverrides: { security: "deny" } } },
+    { label: "elevation", run: { elevatedLevel: "full" } },
+    {
+      label: "shell elevation",
+      run: { bashElevated: { enabled: true, allowed: true, defaultLevel: "full" } },
+    },
+    { label: "workspace", run: { workspaceDir: "/tmp/different-steering-workspace" } },
+    { label: "client capabilities", run: { clientCaps: ["changed-capability"] } },
+    {
+      label: "tool bindings",
+      run: { toolBindings: { browser: { clientId: "different-browser" } } },
+    },
+  ] satisfies { label: string; run: Partial<FollowupRun["run"]> }[])(
+    "queues a different browser's prompt when its $label differs",
+    async ({ run }) => {
+      const followupRun = createMediaFollowupRun({
+        prompt: "generate chart",
+        run: { permissionMode: "full", approvalReviewerDeviceId: "device-a" },
+      });
+      const params = await makeSteerParams({
+        isRunActive: () => true,
+        followupRun,
+      });
+      followupRun.run = {
+        ...followupRun.run,
+        ...run,
+        approvalReviewerDeviceId: "device-b",
+      };
+
+      await runReplyAgent(params);
+
+      expect(queueMessageMock).not.toHaveBeenCalled();
+      expectDeferredSteer();
+      expect(reserveSteerCandidateMock).toHaveBeenCalledExactlyOnceWith(
+        params.queueKey,
+        followupRun,
+        params.resolvedQueue,
+        expect.any(Function),
+      );
+    },
+  );
+
+  it("does not wait on a queued command source when the target has no reply operation", async () => {
+    const source = createRegisteredReplyOperation({
+      sessionKey: "agent:main:slash:source",
+      sessionId: "command-source",
+      resetTriggered: false,
+    });
+    enqueueFollowupRunMock.mockReturnValueOnce(true);
+    const params = await makeSteerParams({
+      replyOperation: source,
+      sessionKey: "main",
+    });
+    await runReplyAgent(params);
+    expect(source).toMatchObject({ phase: "queued", abortSignal: { aborted: false } });
+    expect(enqueueFollowupRunMock).toHaveBeenCalledExactlyOnceWith(
+      params.queueKey,
+      params.followupRun,
+      params.resolvedQueue,
+      "message-id",
+      expect.any(Function),
+      false,
+    );
+    expect(reserveSteerCandidateMock).not.toHaveBeenCalled();
+    expect(queueMessageMock).not.toHaveBeenCalled();
+  });
+
+  it("steers ordered current-turn images and quoted context with the active prompt", async () => {
+    acceptSteer();
+    const images = [
+      { type: "image" as const, data: "first", mimeType: "image/jpeg" },
+      { type: "image" as const, data: "second", mimeType: "image/png" },
+    ];
+    const followupRun = createMediaFollowupRun({
+      prompt: "compare these",
+      images,
+      currentInboundContext: { text: "Replied message: Which color for the invitation?" },
+      media: [
+        { path: "/tmp/first.jpg", contentType: "image/jpeg" },
+        { path: "/tmp/second.png", contentType: "image/png" },
+      ],
+    });
+
+    await runReplyAgent(await makeSteerParams({ followupRun }));
+
+    expectAcceptedSteer(
+      "compare these",
+      expect.objectContaining({
+        images,
+        media: followupRun.media,
+        currentInboundContext: followupRun.currentInboundContext,
+      }),
+    );
+  });
+
+  it("defers the complete image turn when the active runtime cannot preserve images", async () => {
+    queueMessageMock.mockImplementation(async (sessionId: string) => ({
+      queued: false,
+      sessionId,
+      reason: "image_input_unsupported",
+      gatewayHealth: "live",
+    }));
+    const followupRun = createMediaFollowupRun({
+      prompt: "inspect this",
+      images: [{ type: "image", data: "png", mimeType: "image/png" }],
+    });
+
+    await runReplyAgent(await makeSteerParams({ followupRun }));
+
+    expect(reserveSteerCandidateMock).toHaveBeenCalledWith(
+      "main",
+      followupRun,
+      expect.objectContaining({ mode: "steer" }),
+      expect.any(Function),
+    );
+    expectDeferredSteer();
+  });
+
+  it("latches audio only after the active reply operation accepts the steer", async () => {
+    const followupRun = createMediaFollowupRun({
+      prompt: "summarize the audio",
+      currentInboundAudio: true,
+    });
+    const op = createRegisteredReplyOperation({
+      sessionKey: "agent:main:whatsapp:direct:chat-1",
+      sessionId: "session",
+      resetTriggered: false,
+    });
+    op.setPhase("running");
+    await op.bindToolAuthoritySnapshotAsync(prepareReplyToolAuthority(followupRun));
+    expect(op.acceptedSteeredInboundAudio).toBe(false);
+    // An answer sent before this steer must not count as answering it.
+    op.markSourceReplyDelivered();
+    acceptSteer();
 
     await runReplyAgent(
-      makeRunReplyAgentParams({
-        resolvedQueue: { mode: "steer" } as QueueSettings,
-        shouldSteer: true,
-        shouldFollowup: true,
-        isStreaming: true,
+      await makeSteerParams({
+        followupRun,
+        replyOperation: op,
+        sessionKey: "agent:main:whatsapp:direct:chat-1",
       }),
     );
 
-    expect(queueEmbeddedPiMessageWithOutcomeAsyncMock).toHaveBeenLastCalledWith(
-      "session",
-      "generate chart",
-      {
-        steeringMode: "all",
-      },
-    );
-    expect(enqueueFollowupRunMock).not.toHaveBeenCalled();
+    expect(op).toMatchObject({ acceptedSteeredInboundAudio: true, sourceReplyDelivered: false });
+    expectAcceptedSteer("summarize the audio");
   });
 
   it("queues active prompts in followup mode without steering", async () => {
     await runReplyAgent(
-      makeRunReplyAgentParams({
-        resolvedQueue: { mode: "followup" } as QueueSettings,
+      await makeSteerParams({
+        resolvedQueue: { mode: "followup" },
         shouldSteer: false,
-        shouldFollowup: true,
-        isActive: true,
         isRunActive: () => true,
-        isStreaming: true,
       }),
     );
 
-    expect(queueEmbeddedPiMessageWithOutcomeAsyncMock).not.toHaveBeenCalled();
+    expect(queueMessageMock).not.toHaveBeenCalled();
+    expect(reserveSteerCandidateMock).not.toHaveBeenCalled();
     expect(enqueueFollowupRunMock).toHaveBeenCalledOnce();
     expect(enqueueFollowupRunMock.mock.calls[0]?.[1].prompt).toBe("generate chart");
   });
 
-  it("falls back to a queued followup when active steering is rejected", async () => {
-    queueEmbeddedPiMessageWithOutcomeAsyncMock.mockImplementation(async (sessionId: string) => ({
-      queued: false,
-      sessionId,
-      reason: "runtime_rejected",
-      gatewayHealth: "live",
-      errorMessage: "cannot steer a compact turn",
-    }));
-
-    await runReplyAgent(
-      makeRunReplyAgentParams({
-        resolvedQueue: { mode: "steer" } as QueueSettings,
-        shouldSteer: true,
-        shouldFollowup: true,
-        isActive: true,
-        isRunActive: () => true,
-        isStreaming: true,
-      }),
-    );
-
-    expect(enqueueFollowupRunMock).toHaveBeenCalledOnce();
-    expect(enqueueFollowupRunMock.mock.calls[0]?.[1].prompt).toBe("generate chart");
-  });
-
-  it("shares one media cache between block accumulation and final payload delivery", async () => {
-    let stagedIndex = 0;
-    resolveOutboundAttachmentFromUrlMock.mockImplementation(async (mediaUrl: string) => {
-      stagedIndex += 1;
-      return {
-        path: path.join("/tmp/outbound-media", `${stagedIndex}-${path.basename(mediaUrl)}`),
-      };
-    });
-    const onBlockReply = vi.fn();
-    runEmbeddedPiAgentMock.mockImplementation(
-      async (params: {
-        onBlockReply?: (payload: { text?: string; mediaUrls?: string[] }) => Promise<void>;
-      }) => {
-        await params.onBlockReply?.({
-          text: "here is the chart\nMEDIA:./out/chart.png",
-        });
-        return {
-          payloads: [{ text: "here is the chart\nMEDIA:./out/chart.png" }],
-          meta: {
-            agentMeta: {
-              sessionId: "session",
-              provider: "anthropic",
-              model: "claude",
-            },
+  async function runTurn(
+    sessionCtx: TemplateContext,
+    prompt = "describe this image",
+    overrides: Partial<AgentTurnParams> = {},
+  ) {
+    const { executeAgentTurn } = await import("./agent-runner-execution.js");
+    const params: AgentTurnParams = {
+      commandBody: prompt,
+      followupRun:
+        overrides.followupRun ??
+        createMediaFollowupRun({
+          prompt,
+          run: {
+            provider: "ollama",
+            model: "gemma4:latest",
+            workspaceDir: testWorkspaceDir,
           },
-        };
-      },
-    );
-
-    const result = await runReplyAgent(
-      makeRunReplyAgentParams({
-        opts: {
-          onBlockReply,
-        },
+        }),
+      sessionCtx,
+      typingSignals: createTypingSignaler({
+        typing: createMockTypingController(),
+        mode: "instant",
       }),
-    );
+      blockReplyPipeline: null,
+      blockStreamingEnabled: false,
+      resolvedBlockStreamingBreak: "message_end",
+      applyReplyToMode: (payload) => payload,
+      shouldEmitToolResult: () => false,
+      shouldEmitToolOutput: () => false,
+      pendingToolTasks: new Set(),
 
-    expect(result).toBeUndefined();
-    expect(onBlockReply).toHaveBeenCalledWith({
-      text: "here is the chart",
-      mediaUrl: "/tmp/outbound-media/1-chart.png",
-      mediaUrls: ["/tmp/outbound-media/1-chart.png"],
-      replyToId: "msg-1",
-      replyToTag: false,
-      audioAsVoice: false,
-    });
-    expect(resolveOutboundAttachmentFromUrlMock).toHaveBeenCalledTimes(1);
-  });
+      sessionKey: "main",
+      getActiveSessionEntry: () => undefined,
+      resolvedVerboseLevel: "off",
+      replyMediaContext: { normalizePayload: async (payload) => payload },
+      ...overrides,
+    };
+    setRuntimeConfigSnapshot(params.followupRun.run.config);
+    return await executeAgentTurn(params);
+  }
 
-  it("does not create a second media context inside runAgentTurnWithFallback when onBlockReply is provided", async () => {
-    // Regression test for openclaw/openclaw#68056.
-    // Before the fix, runAgentTurnWithFallback created its own media context, separate from
-    // the one agent-runner.ts created and passed to buildReplyPayloads. Two separate caches
-    // meant the same source could be persisted twice (two UUID outbound files, two sends).
-    //
-    // After the fix, agent-runner.ts passes its media context into runAgentTurnWithFallback, so
-    // the .runtime import path is never called from inside that function.
-    runEmbeddedPiAgentMock.mockResolvedValue({
-      payloads: [],
-      meta: {
-        agentMeta: {
-          sessionId: "session",
-          provider: "anthropic",
-          model: "claude",
-        },
-      },
-    });
-
-    await runReplyAgent(
-      makeRunReplyAgentParams({
-        opts: {
-          onBlockReply: vi.fn(),
-        },
-      }),
-    );
-
-    // The .runtime import is only used by agent-runner-execution.ts. After the fix,
-    // runAgentTurnWithFallback receives the context from the caller and never
-    // creates its own.
-    expect(createReplyMediaContextRuntimeMock).not.toHaveBeenCalled();
-  });
-
-  it("passes current inbound media paths as native PI images", async () => {
-    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "openclaw-native-pi-media-"));
-    cleanupPaths.push(tmpDir);
+  async function nativeImage() {
+    const tmpDir = tempDirs.make("openclaw-native-agent-media-");
     const imagePath = path.join(tmpDir, "photo.png");
     await writeFile(
       imagePath,
@@ -390,157 +299,110 @@ describe("runReplyAgent media path normalization", () => {
         "base64",
       ),
     );
-    runEmbeddedPiAgentMock.mockResolvedValue({
+    runEmbeddedAgentMock.mockResolvedValue({
       payloads: [{ text: "ok" }],
-      meta: {
-        agentMeta: {
-          sessionId: "session",
-          provider: "ollama",
-          model: "gemma4:latest",
-        },
-      },
+      meta: { agentMeta: { sessionId: "session", provider: "ollama", model: "gemma4:latest" } },
     });
+    return { tmpDir, imagePath };
+  }
 
-    await runReplyAgent(
-      makeRunReplyAgentParams({
-        provider: "telegram",
-        prompt: "describe this image",
-        sessionCtx: {
-          Provider: "telegram",
-          Surface: "telegram",
-          To: "chat-1",
-          OriginatingTo: "chat-1",
-          AccountId: "default",
-          MessageSid: "msg-1",
-          MediaPaths: [imagePath],
-          MediaTypes: ["image/png"],
-          MediaWorkspaceDir: tmpDir,
-        } as unknown as TemplateContext,
-      }),
+  function nativeCall() {
+    expect(runEmbeddedAgentMock).toHaveBeenCalledOnce();
+    return runEmbeddedAgentMock.mock.calls[0]?.[0] as
+      | Parameters<typeof runEmbeddedAgent>[0]
+      | undefined;
+  }
+
+  it.each([true, false])(
+    "keeps the prepared global owner in executeAgentTurn (provided context: %s)",
+    async (providedContext) => {
+      // Regression: #68056, block and final replies must share the caller's media cache.
+      runEmbeddedAgentMock.mockResolvedValue({
+        payloads: [],
+        meta: { agentMeta: { sessionId: "session", provider: "anthropic", model: "claude" } },
+      });
+
+      const followupRun = createMediaFollowupRun({
+        prompt: "generate",
+        run: {
+          agentId: "qa",
+          sessionKey: "global",
+          workspaceDir: testWorkspaceDir,
+          config: { agents: { ownership: "explicit", entries: { qa: {}, beta: {} } } },
+        },
+      });
+      setRuntimeConfigSnapshot(followupRun.run.config, followupRun.run.config);
+      const result = await runTurn(makeSessionContext(), "generate", {
+        followupRun,
+        blockStreamingEnabled: true,
+        sessionKey: "global",
+        replyMediaContext: providedContext
+          ? { normalizePayload: async (payload) => payload }
+          : undefined,
+      });
+
+      if (providedContext) {
+        expect(mediaContextMock).not.toHaveBeenCalled();
+      } else {
+        expect(mediaContextMock).toHaveBeenCalledOnce();
+        expect(mediaContextMock).toHaveBeenCalledWith(
+          expect.objectContaining({ cfg: followupRun.run.config, sessionKey: "global" }),
+        );
+      }
+      expect(result.outcome).toMatchObject({ kind: "settled", status: "ok" });
+      expect(runEmbeddedAgentMock).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([
+    ["passes current inbound media as native images", false],
+    ["retains resolved images and skips unresolved attachments", true],
+  ] as const)("%s", async (_label, unresolvedAttachment) => {
+    const { tmpDir, imagePath } = await nativeImage();
+    const attachment = (file: string) => ({
+      path: file,
+      contentType: "image/png",
+      workspaceDir: tmpDir,
+    });
+    await runTurn(
+      {
+        ...makeSessionContext(),
+        media: [
+          ...(unresolvedAttachment ? [attachment(path.join(tmpDir, "missing.png"))] : []),
+          attachment(imagePath),
+        ],
+      } as unknown as TemplateContext,
+      unresolvedAttachment ? "compare these images" : "describe this image",
     );
 
-    expect(runEmbeddedPiAgentMock).toHaveBeenCalledOnce();
-    const call = runEmbeddedPiAgentMock.mock.calls[0]?.[0] as
-      | {
-          images?: Array<{ type?: string; data?: string; mimeType?: string }>;
-          imageOrder?: string[];
-        }
-      | undefined;
+    const call = nativeCall();
+    expect(call).toMatchObject({ modelHasVision: true, imageOrder: ["inline"] });
     expect(call?.images).toEqual([
-      {
-        type: "image",
-        data: expect.any(String),
-        mimeType: "image/png",
-      },
+      { type: "image", data: expect.any(String), mimeType: "image/png" },
     ]);
     expect(call?.images?.[0]?.data).toHaveLength(92);
-    expect(call?.imageOrder).toEqual(["inline"]);
   });
 
-  it("does not pass recent history images as unlabeled native PI images", async () => {
-    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "openclaw-native-pi-history-"));
-    cleanupPaths.push(tmpDir);
-    const imagePath = path.join(tmpDir, "recent.png");
-    await writeFile(
-      imagePath,
-      Buffer.from(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=",
-        "base64",
-      ),
-    );
-    runEmbeddedPiAgentMock.mockResolvedValue({
-      payloads: [{ text: "ok" }],
-      meta: {
-        agentMeta: {
-          sessionId: "session",
-          provider: "ollama",
-          model: "gemma4:latest",
-        },
-      },
-    });
+  it("does not pass recent history images as unlabeled native OpenClaw images", async () => {
+    const { imagePath } = await nativeImage();
 
-    await runReplyAgent(
-      makeRunReplyAgentParams({
-        provider: "telegram",
-        prompt: "what did we discuss?",
-        sessionCtx: {
-          Provider: "telegram",
-          Surface: "telegram",
-          To: "chat-1",
-          OriginatingTo: "chat-1",
-          AccountId: "default",
-          MessageSid: "msg-1",
-          Timestamp: 1_700_000_000_000,
-          InboundHistory: [
-            {
-              sender: "alice",
-              body: "<media:image>",
-              timestamp: 1_700_000_000_000,
-              media: [{ path: imagePath, contentType: "image/png", kind: "image" }],
-            },
-          ],
-        } as unknown as TemplateContext,
-      }),
+    await runTurn(
+      {
+        ...makeSessionContext(),
+        Timestamp: 1_700_000_000_000,
+        InboundHistory: [
+          {
+            sender: "alice",
+            body: "<media:image>",
+            timestamp: 1_700_000_000_000,
+            media: [{ path: imagePath, contentType: "image/png", kind: "image" }],
+          },
+        ],
+      } as unknown as TemplateContext,
+      "what did we discuss?",
     );
 
-    expect(runEmbeddedPiAgentMock).toHaveBeenCalledOnce();
-    const call = runEmbeddedPiAgentMock.mock.calls[0]?.[0] as
-      | {
-          images?: Array<{ type?: string; data?: string; mimeType?: string }>;
-          imageOrder?: string[];
-        }
-      | undefined;
-    expect(call?.images).toBeUndefined();
-    expect(call?.imageOrder).toBeUndefined();
-  });
-
-  it("falls back to prompt refs instead of forwarding partial current media", async () => {
-    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "openclaw-native-pi-partial-"));
-    cleanupPaths.push(tmpDir);
-    const imagePath = path.join(tmpDir, "present.png");
-    await writeFile(
-      imagePath,
-      Buffer.from(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=",
-        "base64",
-      ),
-    );
-    runEmbeddedPiAgentMock.mockResolvedValue({
-      payloads: [{ text: "ok" }],
-      meta: {
-        agentMeta: {
-          sessionId: "session",
-          provider: "ollama",
-          model: "gemma4:latest",
-        },
-      },
-    });
-
-    await runReplyAgent(
-      makeRunReplyAgentParams({
-        provider: "telegram",
-        prompt: "compare these images",
-        sessionCtx: {
-          Provider: "telegram",
-          Surface: "telegram",
-          To: "chat-1",
-          OriginatingTo: "chat-1",
-          AccountId: "default",
-          MessageSid: "msg-1",
-          MediaPaths: [path.join(tmpDir, "missing.png"), imagePath],
-          MediaTypes: ["image/png", "image/png"],
-          MediaWorkspaceDir: tmpDir,
-        } as unknown as TemplateContext,
-      }),
-    );
-
-    expect(runEmbeddedPiAgentMock).toHaveBeenCalledOnce();
-    const call = runEmbeddedPiAgentMock.mock.calls[0]?.[0] as
-      | {
-          images?: Array<{ type?: string; data?: string; mimeType?: string }>;
-          imageOrder?: string[];
-        }
-      | undefined;
+    const call = nativeCall();
     expect(call?.images).toBeUndefined();
     expect(call?.imageOrder).toBeUndefined();
   });

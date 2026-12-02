@@ -1,6 +1,8 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import "openclaw/plugin-sdk/compiled-subprocess-testing";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createSpeechDirectivePolicy } from "../test-support/speech-directive-policy.test-support.js";
+import { createClosedChunkStream } from "../test-support/streaming-error-response.js";
 import { buildVolcengineSpeechProvider } from "./speech-provider.js";
-import { volcengineTTS } from "./tts.js";
 
 const { fetchWithSsrFGuardMock } = vi.hoisted(() => ({
   fetchWithSsrFGuardMock: vi.fn(),
@@ -10,119 +12,74 @@ vi.mock("openclaw/plugin-sdk/ssrf-runtime", () => ({
   fetchWithSsrFGuard: fetchWithSsrFGuardMock,
 }));
 
-function requireFirstGuardedFetchCall(): unknown {
-  const [call] = fetchWithSsrFGuardMock.mock.calls;
-  if (!call) {
-    throw new Error("expected Volcengine guarded fetch call");
+function mockResponse(
+  response = Response.json({ code: 0, data: Buffer.from("voice-audio").toString("base64") }),
+) {
+  const release = vi.fn();
+  fetchWithSsrFGuardMock.mockResolvedValue({ response, release });
+  return release;
+}
+
+const directivePolicy = createSpeechDirectivePolicy();
+const provider = buildVolcengineSpeechProvider();
+const isConfigured = (providerConfig: Record<string, unknown> = {}) =>
+  provider.isConfiguredAsync?.({ providerConfig, timeoutMs: 30000 });
+
+const TTS_ENV_KEYS = [
+  "BYTEPLUS_SEED_SPEECH_API_KEY",
+  "VOLCENGINE_TTS_API_KEY",
+  "VOLCENGINE_TTS_APPID",
+  "VOLCENGINE_TTS_TOKEN",
+] as const;
+
+beforeEach(() => {
+  fetchWithSsrFGuardMock.mockReset();
+  for (const key of TTS_ENV_KEYS) {
+    vi.stubEnv(key, undefined);
   }
-  return call[0];
-}
+});
 
-function makeProviderConfig(overrides?: Record<string, unknown>) {
-  return {
-    apiKey: "test-api-key",
-    voice: "en_female_anna_mars_bigtts",
+afterEach(() => vi.unstubAllEnvs());
+
+function synthesize(
+  providerConfig: Record<string, unknown> = { apiKey: "test-api-key" },
+  overrides: Partial<Parameters<typeof provider.synthesize>[0]> = {},
+) {
+  return provider.synthesize({
+    text: "hello",
+    cfg: {},
+    providerConfig,
+    target: "audio-file",
+    timeoutMs: 1000,
     ...overrides,
-  };
-}
-
-function makeLegacyProviderConfig(overrides?: Record<string, unknown>) {
-  return {
-    appId: "test-app-id",
-    token: "test-token",
-    voice: "zh_female_xiaohe_uranus_bigtts",
-    cluster: "volcano_tts",
-    ...overrides,
-  };
-}
-
-function clearTtsEnv() {
-  delete process.env.BYTEPLUS_API_KEY;
-  delete process.env.BYTEPLUS_SEED_SPEECH_API_KEY;
-  delete process.env.VOLCENGINE_TTS_API_KEY;
-  delete process.env.VOLCENGINE_TTS_APPID;
-  delete process.env.VOLCENGINE_TTS_TOKEN;
-}
-
-function restoreOptionalEnv(key: string, value: string | undefined) {
-  if (value === undefined) {
-    delete process.env[key];
-  } else {
-    process.env[key] = value;
-  }
+  });
 }
 
 describe("Volcengine speech provider", () => {
-  const provider = buildVolcengineSpeechProvider();
-
-  beforeEach(() => {
-    fetchWithSsrFGuardMock.mockReset();
+  it("reports configured for legacy appId and token in providerConfig", async () => {
+    expect(await isConfigured({ appId: "test-app-id", token: "test-token" })).toBe(true);
   });
 
-  it("has correct id, label, and aliases", () => {
-    expect(provider.id).toBe("volcengine");
-    expect(provider.label).toBe("Volcengine");
-    expect(provider.aliases).toContain("bytedance");
-    expect(provider.aliases).toContain("doubao");
+  it("falls back to env vars for credentials", async () => {
+    vi.stubEnv("BYTEPLUS_SEED_SPEECH_API_KEY", "env-api-key");
+    expect(await isConfigured()).toBe(true);
   });
 
-  it("reports configured when an API key is present in providerConfig", () => {
-    expect(provider.isConfigured({ providerConfig: makeProviderConfig(), timeoutMs: 30000 })).toBe(
-      true,
-    );
-  });
-
-  it("reports configured for legacy appId and token in providerConfig", () => {
-    expect(
-      provider.isConfigured({ providerConfig: makeLegacyProviderConfig(), timeoutMs: 30000 }),
-    ).toBe(true);
-  });
-
-  it("reports not configured when credentials are missing", () => {
-    const oldBytePlusKey = process.env.BYTEPLUS_API_KEY;
-    const oldSeedKey = process.env.BYTEPLUS_SEED_SPEECH_API_KEY;
-    const oldApiKey = process.env.VOLCENGINE_TTS_API_KEY;
-    const oldAppId = process.env.VOLCENGINE_TTS_APPID;
-    const oldToken = process.env.VOLCENGINE_TTS_TOKEN;
-    clearTtsEnv();
-    try {
-      expect(provider.isConfigured({ providerConfig: {}, timeoutMs: 30000 })).toBe(false);
-    } finally {
-      restoreOptionalEnv("BYTEPLUS_API_KEY", oldBytePlusKey);
-      restoreOptionalEnv("BYTEPLUS_SEED_SPEECH_API_KEY", oldSeedKey);
-      restoreOptionalEnv("VOLCENGINE_TTS_API_KEY", oldApiKey);
-      restoreOptionalEnv("VOLCENGINE_TTS_APPID", oldAppId);
-      restoreOptionalEnv("VOLCENGINE_TTS_TOKEN", oldToken);
+  it("rejects blank Seed and legacy credentials before requests", async () => {
+    for (const key of TTS_ENV_KEYS) {
+      vi.stubEnv(key, "   ");
     }
-  });
+    const providerConfig = { apiKey: "   ", appId: "   ", token: "   " };
 
-  it("falls back to env vars for credentials", () => {
-    const oldBytePlusKey = process.env.BYTEPLUS_API_KEY;
-    const oldSeedKey = process.env.BYTEPLUS_SEED_SPEECH_API_KEY;
-    const oldApiKey = process.env.VOLCENGINE_TTS_API_KEY;
-    const oldAppId = process.env.VOLCENGINE_TTS_APPID;
-    const oldToken = process.env.VOLCENGINE_TTS_TOKEN;
-    clearTtsEnv();
-    process.env.BYTEPLUS_SEED_SPEECH_API_KEY = "env-api-key";
-    try {
-      expect(provider.isConfigured({ providerConfig: {}, timeoutMs: 30000 })).toBe(true);
-    } finally {
-      restoreOptionalEnv("BYTEPLUS_API_KEY", oldBytePlusKey);
-      restoreOptionalEnv("BYTEPLUS_SEED_SPEECH_API_KEY", oldSeedKey);
-      restoreOptionalEnv("VOLCENGINE_TTS_API_KEY", oldApiKey);
-      restoreOptionalEnv("VOLCENGINE_TTS_APPID", oldAppId);
-      restoreOptionalEnv("VOLCENGINE_TTS_TOKEN", oldToken);
-    }
+    expect(await isConfigured(providerConfig)).toBe(false);
+    await expect(synthesize(providerConfig)).rejects.toThrow("Volcengine TTS credentials missing");
+
+    expect(fetchWithSsrFGuardMock).not.toHaveBeenCalled();
   });
 
   it("lists voices with locale and gender", async () => {
-    const listVoices = provider.listVoices;
-    if (!listVoices) {
-      throw new Error("Expected Volcengine provider listVoices");
-    }
-    const voices = await listVoices({});
-    expect(voices.length).toBeGreaterThan(0);
-    expect(voices[0]).toEqual({
+    const voices = await provider.listVoices?.({});
+    expect(voices?.[0]).toEqual({
       id: "en_female_anna_mars_bigtts",
       name: "anna",
       locale: "en-US",
@@ -131,33 +88,25 @@ describe("Volcengine speech provider", () => {
   });
 
   it("sends the documented Seed Speech API key payload and returns voice-note Opus metadata", async () => {
-    const release = vi.fn();
-    fetchWithSsrFGuardMock.mockResolvedValue({
-      response: new Response(
-        JSON.stringify({
-          code: 0,
-          data: Buffer.from("voice-audio").toString("base64"),
-        }),
-      ),
-      release,
+    const release = mockResponse();
+
+    const result = await synthesize(
+      { apiKey: "test-api-key", emotion: "happy", speedRatio: 1.2 },
+      {
+        target: "voice-note",
+        providerOverrides: { voice: "zh_male_aojiao_mars_bigtts", speedRatio: 0.9 },
+        timeoutMs: 1234,
+      },
+    );
+
+    expect(result).toEqual({
+      audioBuffer: Buffer.from("voice-audio"),
+      outputFormat: "opus",
+      fileExtension: ".opus",
+      voiceCompatible: true,
     });
 
-    const result = await provider.synthesize({
-      text: "hello",
-      cfg: {},
-      providerConfig: makeProviderConfig({ emotion: "happy", speedRatio: 1.2 }),
-      target: "voice-note",
-      providerOverrides: { voice: "zh_male_aojiao_mars_bigtts", speedRatio: 0.9 },
-      timeoutMs: 1234,
-    });
-
-    expect(result.audioBuffer.toString()).toBe("voice-audio");
-    expect(result.outputFormat).toBe("opus");
-    expect(result.fileExtension).toBe(".opus");
-    expect(result.voiceCompatible).toBe(true);
-
-    const call = requireFirstGuardedFetchCall();
-    expect(call).toEqual({
+    expect(fetchWithSsrFGuardMock).toHaveBeenCalledWith({
       url: "https://voice.ap-southeast-1.bytepluses.com/api/v3/tts/unidirectional",
       init: {
         method: "POST",
@@ -173,10 +122,7 @@ describe("Volcengine speech provider", () => {
           req_params: {
             text: "hello",
             speaker: "zh_male_aojiao_mars_bigtts",
-            audio_params: {
-              format: "ogg_opus",
-              sample_rate: 24000,
-            },
+            audio_params: { format: "ogg_opus", sample_rate: 24000 },
             speed_ratio: 0.9,
             emotion: "happy",
           },
@@ -188,17 +134,26 @@ describe("Volcengine speech provider", () => {
     });
     expect(release).toHaveBeenCalledTimes(1);
   });
-});
 
-describe("volcengineTTS", () => {
-  beforeEach(() => {
-    fetchWithSsrFGuardMock.mockReset();
+  it("drops malformed speed ratios before synthesis", async () => {
+    mockResponse();
+
+    await synthesize(
+      { apiKey: "test-api-key", speedRatio: 4 },
+      {
+        providerOverrides: { speedRatio: -1 },
+      },
+    );
+
+    const body: { req_params?: { speed_ratio?: number } } = JSON.parse(
+      fetchWithSsrFGuardMock.mock.calls[0]![0].init.body,
+    );
+    expect(body.req_params).not.toHaveProperty("speed_ratio");
   });
 
   it("joins streamed Seed Speech audio frames", async () => {
-    const release = vi.fn();
-    fetchWithSsrFGuardMock.mockResolvedValue({
-      response: new Response(
+    const release = mockResponse(
+      new Response(
         [
           JSON.stringify({ code: 0, message: "" }),
           JSON.stringify({ code: 0, data: Buffer.from("audio-1").toString("base64") }),
@@ -206,74 +161,77 @@ describe("volcengineTTS", () => {
           JSON.stringify({ code: 20000000, message: "ok", data: null }),
         ].join("\n"),
       ),
-      release,
-    });
-
-    const audio = await volcengineTTS({
-      text: "hello",
-      apiKey: "secret-api-key",
-      voice: "zh_female_xiaohe_uranus_bigtts",
-      encoding: "mp3",
-      timeoutMs: 1000,
-    });
-
-    expect(audio.toString()).toBe("audio-1audio-2");
-    expect(release).toHaveBeenCalledTimes(1);
-  });
-
-  it("reports Seed Speech provider errors without exposing credentials", async () => {
-    const release = vi.fn();
-    fetchWithSsrFGuardMock.mockResolvedValue({
-      response: new Response(
-        JSON.stringify({ header: { code: 45000000, message: "speaker permission denied" } }),
-        { status: 403 },
-      ),
-      release,
-    });
-
-    let error: unknown;
-    try {
-      await volcengineTTS({
-        text: "hello",
-        apiKey: "secret-api-key",
-        timeoutMs: 1000,
-      });
-    } catch (err) {
-      error = err;
-    }
-
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toBe(
-      "BytePlus Seed Speech TTS error 45000000: speaker permission denied",
     );
-    expect((error as Error).message).not.toContain("secret-api-key");
+
+    const { audioBuffer } = await synthesize();
+
+    expect(audioBuffer.toString()).toBe("audio-1audio-2");
     expect(release).toHaveBeenCalledTimes(1);
   });
 
-  it("reports provider errors without exposing credentials", async () => {
-    const release = vi.fn();
-    fetchWithSsrFGuardMock.mockResolvedValue({
-      response: new Response(JSON.stringify({ code: 3001, message: "load grant failed" }), {
-        status: 401,
-      }),
-      release,
-    });
-
-    let error: unknown;
-    try {
-      await volcengineTTS({
-        text: "hello",
-        appId: "app-id",
-        token: "secret-token",
-        timeoutMs: 1000,
+  describe.each([
+    {
+      name: "BytePlus Seed Speech",
+      code: 0,
+      params: { apiKey: "secret-api-key" },
+      secret: "secret-api-key",
+      failure: { header: { code: 45000000, message: "speaker permission denied" } },
+      status: 403,
+      error: "BytePlus Seed Speech TTS error 45000000: speaker permission denied",
+    },
+    {
+      name: "Volcengine",
+      code: 3000,
+      params: { appId: "app-id", token: "secret-token" },
+      secret: "secret-token",
+      failure: { code: 3001, message: "load grant failed" },
+      status: 401,
+      error: "Volcengine TTS error 3001: load grant failed",
+    },
+  ])("$name responses", ({ name, code, params, secret, failure, status, error }) => {
+    it.each([
+      [
+        "malformed base64",
+        () => Response.json({ code, data: "%%%not-base64!!" }),
+        `${name} TTS returned malformed base64 audio data`,
+      ],
+      ["invalid UTF-8", () => new Response(new Uint8Array([0xff])), TypeError],
+      ["provider error", () => Response.json(failure, { status }), error],
+      [
+        "oversized response",
+        () =>
+          new Response(
+            createClosedChunkStream([new Uint8Array(16 * 1024 * 1024), new Uint8Array(1)]),
+          ),
+        `${name} TTS response exceeds 16777216 bytes`,
+      ],
+    ] as const)("rejects %s; redacts and releases", async (_label, response, expected) => {
+      const release = mockResponse(response());
+      await expect(synthesize(params)).rejects.toSatisfy((err: unknown) => {
+        expect(err).toBeInstanceOf(typeof expected === "string" ? Error : expected);
+        if (typeof expected === "string") {
+          expect(err).toHaveProperty("message", expected);
+        }
+        expect(err).not.toHaveProperty("message", expect.stringContaining(secret));
+        return true;
       });
-    } catch (err) {
-      error = err;
-    }
+      expect(release).toHaveBeenCalledTimes(1);
+    });
+  });
 
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toBe("Volcengine TTS error 3001: load grant failed");
-    expect((error as Error).message).not.toContain("secret-token");
-    expect(release).toHaveBeenCalledTimes(1);
+  it.each([
+    ["speed", "0.2", { overrides: { speedRatio: 0.2 } }],
+    ["speedratio", "1.25", { overrides: { speedRatio: 1.25 } }],
+    ["speed_ratio", "3", { overrides: { speedRatio: 3 } }],
+    ["speed", "0x1", { warnings: ['invalid Volcengine speedRatio "0x1"'] }],
+  ] as const)("parses %s=%s without mutating prior overrides", (key, value, expected) => {
+    const currentOverrides = Object.freeze({ voice: "retained", speedRatio: 0.75 });
+    const result = provider.parseDirectiveToken?.({
+      key,
+      value,
+      currentOverrides,
+      policy: directivePolicy,
+    });
+    expect(result).toEqual({ handled: true, ...expected });
   });
 });

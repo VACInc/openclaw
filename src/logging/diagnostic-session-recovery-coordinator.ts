@@ -1,220 +1,86 @@
-import { emitDiagnosticEvent } from "../infra/diagnostic-events.js";
-import { markDiagnosticActivity as markActivity } from "./diagnostic-runtime.js";
+import { emitInternalDiagnosticEvent as emitDiagnosticEvent } from "../infra/diagnostic-events.js";
 import type { SessionAttentionClassification } from "./diagnostic-session-attention.js";
-import {
-  recoveryOutcomeClearsQueuedSessionState,
-  recoveryOutcomeMutatesSessionState,
-  recoveryOutcomeReleasedCount,
-  type StuckSessionRecoveryOutcome,
-  type StuckSessionRecoveryRequest,
+import type {
+  StuckSessionRecoveryOutcome,
+  StuckSessionRecoveryRequest,
 } from "./diagnostic-session-recovery.js";
-import {
-  getDiagnosticSessionState,
-  isDiagnosticSessionStateCurrent,
-  peekDiagnosticSessionState,
-} from "./diagnostic-session-state.js";
+import { isDiagnosticSessionStateCurrent } from "./diagnostic-session-state.js";
 
 export type RecoverStuckSession = (
   params: StuckSessionRecoveryRequest,
 ) => void | StuckSessionRecoveryOutcome | Promise<void | StuckSessionRecoveryOutcome>;
 
-const recoveryRequestsInFlight = new Set<string>();
-
-function emitSessionRecoveryRequested(params: {
-  request: StuckSessionRecoveryRequest;
-  classification: SessionAttentionClassification;
-}): void {
-  emitDiagnosticEvent({
-    type: "session.recovery.requested",
-    sessionId: params.request.sessionId,
-    sessionKey: params.request.sessionKey,
-    state: params.request.expectedState ?? "processing",
-    stateGeneration: params.request.stateGeneration,
-    ageMs: params.request.ageMs,
-    queueDepth: params.request.queueDepth,
-    reason: params.classification.reason,
-    activeWorkKind: params.classification.activeWorkKind,
-    allowActiveAbort: params.request.allowActiveAbort,
-  });
-}
-
-function emitSessionRecoveryCompleted(params: {
-  request: StuckSessionRecoveryRequest;
-  outcome: StuckSessionRecoveryOutcome;
-  stale?: boolean;
-}): void {
-  emitDiagnosticEvent({
-    type: "session.recovery.completed",
-    sessionId: params.request.sessionId,
-    sessionKey: params.request.sessionKey,
-    state: params.request.expectedState ?? "processing",
-    stateGeneration: params.request.stateGeneration,
-    ageMs: params.request.ageMs,
-    queueDepth: params.request.queueDepth,
-    activeWorkKind: params.outcome.activeWorkKind,
-    status: params.outcome.status,
-    action: params.outcome.action,
-    outcomeReason: "reason" in params.outcome ? params.outcome.reason : undefined,
-    released: recoveryOutcomeReleasedCount(params.outcome) || undefined,
-    stale: params.stale,
-  });
-}
-
-function recoveryRequestKey(request: StuckSessionRecoveryRequest): string | undefined {
-  const ref = request.sessionKey?.trim() || request.sessionId?.trim();
-  if (!ref) {
-    return undefined;
-  }
-  return `${ref}:${request.stateGeneration ?? "unknown"}`;
-}
-
-function isRecoveryPromiseLike(
-  value: void | StuckSessionRecoveryOutcome | Promise<void | StuckSessionRecoveryOutcome>,
-): value is Promise<void | StuckSessionRecoveryOutcome> {
-  return (
-    typeof (value as Promise<void | StuckSessionRecoveryOutcome> | undefined)?.then === "function"
-  );
-}
-
-function recoveryOutcomeHasQueuedLaneWork(outcome: StuckSessionRecoveryOutcome): boolean {
-  return outcome.status === "aborted" && (outcome.queuedCount ?? 0) > 0;
-}
-
-function applyRecoveryOutcomeToDiagnosticState(params: {
-  request: StuckSessionRecoveryRequest;
-  outcome: StuckSessionRecoveryOutcome | undefined;
-}): void {
-  if (!params.outcome) {
-    return;
-  }
-  if (!recoveryOutcomeMutatesSessionState(params.outcome)) {
-    emitSessionRecoveryCompleted({ request: params.request, outcome: params.outcome });
-    return;
-  }
-  const expectedState = params.request.expectedState ?? "processing";
-  const currentState = peekDiagnosticSessionState(params.request);
-  const currentGeneration = currentState?.generation ?? 0;
-  const requestGeneration = params.request.stateGeneration ?? 0;
-  const stateIsCurrent =
-    expectedState === "idle" &&
-    params.request.stateGeneration !== undefined &&
-    params.outcome.action === "abort_embedded_run"
-      ? currentState?.state === "idle" &&
-        (currentGeneration === requestGeneration || currentGeneration === requestGeneration + 1)
-      : isDiagnosticSessionStateCurrent({
-          sessionId: params.request.sessionId,
-          sessionKey: params.request.sessionKey,
-          generation: params.request.stateGeneration,
-          state: expectedState,
-        });
-  if (!stateIsCurrent) {
-    emitSessionRecoveryCompleted({
-      request: params.request,
-      outcome: params.outcome,
-      stale: true,
-    });
-    return;
-  }
-  const state = getDiagnosticSessionState(params.request);
-  const prevState = state.state;
-  state.state = "idle";
-  state.lastActivity = Date.now();
-  state.generation = (state.generation ?? 0) + 1;
-  state.lastStuckWarnAgeMs = undefined;
-  state.lastLongRunningWarnAgeMs = undefined;
-  const preserveQueuedIdleWork =
-    params.request.expectedState === "idle" && recoveryOutcomeHasQueuedLaneWork(params.outcome);
-  state.queueDepth = recoveryOutcomeClearsQueuedSessionState(params.outcome)
-    ? 0
-    : preserveQueuedIdleWork
-      ? Math.max(state.queueDepth, params.request.queueDepth ?? 0)
-      : Math.max(0, state.queueDepth - 1);
-  emitDiagnosticEvent({
-    type: "session.state",
-    sessionId: state.sessionId,
-    sessionKey: state.sessionKey,
-    prevState,
-    state: "idle",
-    reason: `stuck_recovery:${params.outcome.status}`,
-    queueDepth: state.queueDepth,
-  });
-  emitSessionRecoveryCompleted({ request: params.request, outcome: params.outcome });
-  markActivity();
-}
-
 export function requestStuckSessionRecovery(params: {
   recover: RecoverStuckSession;
-  request: StuckSessionRecoveryRequest;
+  request: StuckSessionRecoveryRequest & { operation: StuckSessionRecoveryRequest["operation"] };
   classification: SessionAttentionClassification;
 }): void {
-  const inFlightKey = recoveryRequestKey(params.request);
-  if (inFlightKey && recoveryRequestsInFlight.has(inFlightKey)) {
-    emitSessionRecoveryCompleted({
-      request: params.request,
-      outcome: {
-        status: "skipped",
-        action: "observe_only",
-        reason: "already_in_flight",
-        sessionId: params.request.sessionId,
-        sessionKey: params.request.sessionKey,
-        activeWorkKind: params.classification.activeWorkKind,
-      },
-    });
+  // The producer captures before logging or awaiting; absence never adopts a later occupant.
+  const operation = params.request.operation;
+  if (!operation && params.classification.eventType !== "session.stuck") {
     return;
   }
-  if (inFlightKey) {
-    recoveryRequestsInFlight.add(inFlightKey);
+  const decision = operation?.watchdog.decide();
+  if (decision && decision.action !== "stop" && decision.action !== "expire_cleanup") {
+    return;
   }
-  emitSessionRecoveryRequested({
-    request: params.request,
+  const request = {
+    ...params.request,
+    operation,
+    allowActiveAbort: decision?.action === "stop",
+    // Carry the attention classification so the recovery outcome can report the
+    // semantic cause (e.g. blocked_tool_call) instead of a cause-free literal.
     classification: params.classification,
+  };
+  const sessionFields = {
+    sessionId: request.sessionId,
+    sessionKey: request.sessionKey,
+    state: request.expectedState ?? "processing",
+    stateGeneration: request.stateGeneration,
+    ageMs: request.ageMs,
+    queueDepth: request.queueDepth,
+  };
+  emitDiagnosticEvent({
+    type: "session.recovery.requested",
+    ...sessionFields,
+    reason: decision?.reason ?? "stale_session_state",
+    activeWorkKind: params.classification.activeWorkKind,
+    allowActiveAbort: request.allowActiveAbort,
   });
-  const clearInFlight = () => {
-    if (inFlightKey) {
-      recoveryRequestsInFlight.delete(inFlightKey);
-    }
-  };
-  const failRecovery = (err: unknown) => {
-    applyRecoveryOutcomeToDiagnosticState({
-      request: params.request,
-      outcome: {
-        status: "failed",
-        action: "none",
-        reason: "exception",
-        sessionId: params.request.sessionId,
-        sessionKey: params.request.sessionKey,
-        error: String(err),
-      },
-    });
-  };
-  try {
-    const result = params.recover(params.request);
-    if (isRecoveryPromiseLike(result)) {
-      void result
-        .then((outcome) => {
-          applyRecoveryOutcomeToDiagnosticState({
-            request: params.request,
-            outcome: outcome ?? undefined,
-          });
-        })
-        .catch(failRecovery)
-        .finally(clearInFlight);
+  const complete = (outcome: void | StuckSessionRecoveryOutcome) => {
+    if (!outcome) {
       return;
     }
-    applyRecoveryOutcomeToDiagnosticState({
-      request: params.request,
-      outcome: result ?? undefined,
+    // This is a projection only. Completion never declares idle or changes queue counts.
+    emitDiagnosticEvent({
+      type: "session.recovery.completed",
+      ...sessionFields,
+      activeWorkKind: outcome.activeWorkKind,
+      status: outcome.status,
+      action: outcome.action,
+      outcomeReason: "reason" in outcome ? outcome.reason : undefined,
+      released: "released" in outcome ? outcome.released || undefined : undefined,
+      stale: operation
+        ? !operation.watchdog.snapshot().current
+        : !isDiagnosticSessionStateCurrent({
+            ...request,
+            generation: request.stateGeneration,
+            state: request.expectedState,
+          }),
     });
-    clearInFlight();
-  } catch (err) {
-    try {
-      failRecovery(err);
-    } finally {
-      clearInFlight();
-    }
+  };
+  const failed = (error: unknown) =>
+    complete({
+      status: "failed",
+      action: "none",
+      reason: "exception",
+      error: String(error),
+      sessionId: request.sessionId,
+      sessionKey: request.sessionKey,
+    });
+  try {
+    void Promise.resolve(params.recover(request)).then(complete, failed);
+  } catch (error) {
+    failed(error);
   }
-}
-
-export function resetDiagnosticSessionRecoveryCoordinatorForTest(): void {
-  recoveryRequestsInFlight.clear();
 }

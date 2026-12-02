@@ -1,4 +1,6 @@
 import { defineBundledChannelEntry } from "openclaw/plugin-sdk/channel-entry-contract";
+import { registerTelegramMiniApp } from "./miniapp-api.js";
+import { registerTelegramWidgetPresenter } from "./widget-api.js";
 
 export default defineBundledChannelEntry({
   id: "telegram",
@@ -20,5 +22,9 @@ export default defineBundledChannelEntry({
   accountInspect: {
     specifier: "./account-inspect-api.js",
     exportName: "inspectTelegramReadOnlyAccount",
+  },
+  registerFull: (api) => {
+    registerTelegramMiniApp(api);
+    registerTelegramWidgetPresenter(api);
   },
 });

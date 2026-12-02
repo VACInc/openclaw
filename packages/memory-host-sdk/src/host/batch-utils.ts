@@ -1,15 +1,22 @@
-import type { SsrFPolicy } from "./ssrf-policy.js";
+import { floorPositiveFiniteNumber } from "@openclaw/normalization-core/number-coercion";
+import type { SsrFPolicy } from "./openclaw-runtime-network.js";
+import type { RemoteEmbeddingRequestAuth } from "./remote-http.js";
 
+/** Minimal HTTP client config needed by batch providers. */
 export type BatchHttpClientConfig = {
   baseUrl?: string;
   headers?: Record<string, string>;
   ssrfPolicy?: SsrFPolicy;
+  fetchImpl?: typeof fetch;
+  resolveRequestHeaders?: RemoteEmbeddingRequestAuth;
 };
 
+/** Normalize batch API base URLs by removing one trailing slash. */
 export function normalizeBatchBaseUrl(client: BatchHttpClientConfig): string {
   return client.baseUrl?.replace(/\/$/, "") ?? "";
 }
 
+/** Build request headers, preserving caller auth and controlling JSON/form content type. */
 export function buildBatchHeaders(
   client: Pick<BatchHttpClientConfig, "headers">,
   params: { json: boolean },
@@ -26,13 +33,40 @@ export function buildBatchHeaders(
   return headers;
 }
 
-export function splitBatchRequests<T>(requests: T[], maxRequests: number): T[][] {
-  if (requests.length <= maxRequests) {
-    return [requests];
+export function splitBatchRequestsByLimits<T>(
+  requests: T[],
+  limits: { maxRequests: number; maxJsonlBytes?: number },
+): T[][] {
+  const maxRequests = floorPositiveFiniteNumber(limits.maxRequests) ?? 1;
+  const maxJsonlBytes = floorPositiveFiniteNumber(limits.maxJsonlBytes);
+  if (requests.length === 0) {
+    return maxJsonlBytes ? [] : [requests];
   }
+
   const groups: T[][] = [];
-  for (let i = 0; i < requests.length; i += maxRequests) {
-    groups.push(requests.slice(i, i + maxRequests));
+  let current: T[] = [];
+  let currentBytes = 0;
+  for (const request of requests) {
+    // A normalized zero is still a byte cap; only an absent cap skips sizing.
+    const requestBytes =
+      maxJsonlBytes === undefined ? 0 : Buffer.byteLength(JSON.stringify(request) ?? "", "utf8");
+    const separatorBytes = current.length === 0 ? 0 : 1;
+    const wouldExceedRequests = current.length >= maxRequests;
+    const wouldExceedBytes =
+      maxJsonlBytes !== undefined &&
+      current.length > 0 &&
+      currentBytes + separatorBytes + requestBytes > maxJsonlBytes;
+    if (current.length > 0 && (wouldExceedRequests || wouldExceedBytes)) {
+      groups.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+
+    currentBytes += (current.length === 0 ? 0 : 1) + requestBytes;
+    current.push(request);
+  }
+  if (current.length > 0) {
+    groups.push(current);
   }
   return groups;
 }

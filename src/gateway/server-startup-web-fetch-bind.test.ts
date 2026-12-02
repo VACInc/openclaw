@@ -1,128 +1,74 @@
-import http from "node:http";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import type { OpenClawConfig } from "../config/config.js";
-import { getFreePort, installGatewayTestHooks, startGatewayServer } from "./test-helpers.js";
+import { expect, it, vi } from "vitest";
+import { withEnvAsync } from "../test-utils/env.js";
+import { acquireTestPortBlock } from "../test-utils/port-claims.js";
+import { installGatewayTestHooks, startTestGatewayServer } from "./test-helpers.js";
 
-const webFetchProviderDiscovery = vi.hoisted(() => ({
-  resolveBundledWebFetchProvidersFromPublicArtifactsMock: vi.fn(() => {
-    throw new Error("gateway startup must not discover bundled web fetch providers before bind");
+const webFetchProviderDiscovery = vi.hoisted(() =>
+  vi.fn(() => {
+    throw new Error("gateway startup must not discover web fetch providers before bind");
   }),
-  resolvePluginWebFetchProvidersMock: vi.fn(() => {
-    throw new Error("gateway startup must not discover plugin web fetch providers before bind");
-  }),
+);
+
+// This boundary proves that credential-free web fetch config reaches the HTTP
+// listener. Model publication and chat metadata have dedicated owners.
+vi.mock("../agents/prepared-model-runtime.js", () => ({
+  cancelPreparedModelRuntimeRefresh: vi.fn(),
+  publishPreparedModelRuntimeSnapshot: vi.fn(async () => ({})),
+  refreshPreparedModelRuntimeSnapshots: vi.fn(async () => {}),
 }));
 
-vi.mock("../secrets/runtime-web-tools-fallback.runtime.js", async () => {
-  const actual = await vi.importActual<
-    typeof import("../secrets/runtime-web-tools-fallback.runtime.js")
-  >("../secrets/runtime-web-tools-fallback.runtime.js");
+// mock-isolation: Prove HTTP bind without starting the unrelated chat metadata runtime or listeners.
+vi.mock("./server-chat-metadata-lifecycle.js", () => ({
+  createGatewayChatMetadataLifecycle: vi.fn(async () => ({
+    attachContext: vi.fn(async () => {}),
+    read: vi.fn().mockRejectedValue(new Error("chat metadata is outside this startup test")),
+    refresh: vi.fn(async () => {}),
+  })),
+}));
+
+vi.mock("../secrets/runtime-web-tools-fallback.runtime.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../secrets/runtime-web-tools-fallback.runtime.js")>();
   return {
     ...actual,
     runtimeWebToolsFallbackProviders: {
       ...actual.runtimeWebToolsFallbackProviders,
-      resolvePluginWebFetchProviders: webFetchProviderDiscovery.resolvePluginWebFetchProvidersMock,
+      resolvePluginWebFetchProviders: webFetchProviderDiscovery,
     },
   };
 });
 
-vi.mock("../secrets/runtime-web-tools-public-artifacts.runtime.js", async () => {
-  const actual = await vi.importActual<
-    typeof import("../secrets/runtime-web-tools-public-artifacts.runtime.js")
-  >("../secrets/runtime-web-tools-public-artifacts.runtime.js");
+vi.mock("../plugins/web-provider-public-artifacts.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../plugins/web-provider-public-artifacts.js")>();
   return {
     ...actual,
-    resolveBundledWebFetchProvidersFromPublicArtifacts:
-      webFetchProviderDiscovery.resolveBundledWebFetchProvidersFromPublicArtifactsMock,
+    resolveBundledWebFetchProvidersFromPublicArtifacts: webFetchProviderDiscovery,
   };
 });
 
-installGatewayTestHooks();
+installGatewayTestHooks({ scope: "suite" });
 
-afterEach(() => {
-  webFetchProviderDiscovery.resolveBundledWebFetchProvidersFromPublicArtifactsMock.mockClear();
-  webFetchProviderDiscovery.resolvePluginWebFetchProvidersMock.mockClear();
-});
-
-async function requestHealthz(port: number): Promise<{ status: number; body: string }> {
-  return await new Promise((resolve, reject) => {
-    const req = http.request(
-      {
-        host: "127.0.0.1",
-        port,
-        path: "/healthz",
-      },
-      (res) => {
-        let body = "";
-        res.setEncoding("utf8");
-        res.on("data", (chunk) => {
-          body += chunk;
-        });
-        res.once("end", () => {
-          resolve({ status: res.statusCode ?? 0, body });
-        });
-      },
-    );
-    req.once("error", reject);
-    req.setTimeout(5_000, () => {
-      req.destroy(new Error("timeout waiting for /healthz"));
+it("binds HTTP with credential-free tools.web.fetch config without fetch provider discovery", async () => {
+  await withEnvAsync({ OPENCLAW_TEST_MINIMAL_GATEWAY: "0" }, async () => {
+    const { writeConfigFile } = await import("../config/config.js");
+    await writeConfigFile({
+      gateway: { mode: "local", bind: "loopback", auth: { mode: "none" } },
+      plugins: { enabled: true, allow: [], entries: {} },
+      tools: { web: { fetch: { enabled: true, maxChars: 200_000, maxCharsCap: 2_000_000 } } },
     });
-    req.end();
-  });
-}
 
-async function writeConfig(config: OpenClawConfig): Promise<void> {
-  const { writeConfigFile } = await import("../config/config.js");
-  await writeConfigFile(config);
-}
-
-describe("gateway startup web fetch config", () => {
-  it("binds HTTP with credential-free tools.web.fetch config without fetch provider discovery", async () => {
-    const previousMinimal = process.env.OPENCLAW_TEST_MINIMAL_GATEWAY;
-    process.env.OPENCLAW_TEST_MINIMAL_GATEWAY = "0";
-    let server: Awaited<ReturnType<typeof startGatewayServer>> | undefined;
+    const portClaim = await acquireTestPortBlock({ offsets: [0, 1, 2, 3, 4] });
+    const server = await startTestGatewayServer(portClaim, { auth: { mode: "none" } });
     try {
-      await writeConfig({
-        gateway: {
-          mode: "local",
-          bind: "loopback",
-          auth: { mode: "none" },
-        },
-        plugins: {
-          enabled: true,
-          allow: [],
-          entries: {},
-        },
-        tools: {
-          web: {
-            fetch: {
-              enabled: true,
-              maxChars: 200_000,
-              maxCharsCap: 2_000_000,
-            },
-          },
-        },
-      } as OpenClawConfig);
-
-      const port = await getFreePort();
-      server = await startGatewayServer(port, {
-        auth: { mode: "none" },
+      const response = await fetch(`http://127.0.0.1:${portClaim.port}/healthz`, {
+        signal: AbortSignal.timeout(5_000),
       });
-
-      const response = await requestHealthz(port);
+      await response.text();
       expect(response.status).toBe(200);
-      expect(
-        webFetchProviderDiscovery.resolveBundledWebFetchProvidersFromPublicArtifactsMock,
-      ).not.toHaveBeenCalled();
-      expect(webFetchProviderDiscovery.resolvePluginWebFetchProvidersMock).not.toHaveBeenCalled();
+      expect(webFetchProviderDiscovery).not.toHaveBeenCalled();
     } finally {
-      if (server) {
-        await server.close();
-      }
-      if (previousMinimal === undefined) {
-        delete process.env.OPENCLAW_TEST_MINIMAL_GATEWAY;
-      } else {
-        process.env.OPENCLAW_TEST_MINIMAL_GATEWAY = previousMinimal;
-      }
+      await server.close();
     }
   });
 });

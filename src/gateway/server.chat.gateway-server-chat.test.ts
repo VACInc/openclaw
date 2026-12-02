@@ -1,262 +1,594 @@
+// Gateway server chat tests cover WebSocket chat flow, history construction,
+// NO_REPLY handling, agent events, and connected control-UI delivery.
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { expectDefined } from "@openclaw/normalization-core/expect";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { describe, expect, test, vi } from "vitest";
 import { WebSocket } from "ws";
-import { emitAgentEvent, registerAgentRunContext } from "../infra/agent-events.js";
-import { extractFirstTextBlock } from "../shared/chat-message-content.js";
-import { GATEWAY_CLIENT_MODES, GATEWAY_CLIENT_NAMES } from "../utils/message-channel.js";
-import { __testing as agentJobTesting } from "./server-methods/agent-job.js";
+import { createDeferred, withinTest } from "../../test/helpers/promise.js";
+import { waitForFast } from "../../test/helpers/vitest-wait.js";
+import type { InternalGetReplyOptions } from "../auto-reply/reply/get-reply.types.js";
+import type { ReplyDispatcher } from "../auto-reply/reply/reply-dispatcher.types.js";
+import { loadSessionEntry, updateSessionEntry } from "../config/sessions/session-accessor.js";
+import { emitAgentEvent } from "../infra/agent-events.js";
+import * as gatewayActiveWork from "../infra/gateway-active-work.js";
+import { createSafeGatewayRestartPreflight } from "../infra/restart-coordinator.js";
 import {
-  connectOk,
+  getActiveGatewayRootWorkCount,
+  isGatewaySubordinateWorkAdmissionClosed,
+  markGatewayRestartDraining,
+  resetGatewayWorkAdmission,
+  tryBeginGatewaySuspendAdmission,
+} from "../process/gateway-work-admission.js";
+import { getSessionControllerOperation } from "../sessions/session-controller.js";
+import {
+  beginSessionEffect,
+  captureSessionTarget,
+  getSessionControllerWorkCount,
+} from "../sessions/session-controller.lifecycle.js";
+import { getRpcSource, isRpcSourceExecuting } from "../sessions/session-controller.rpc-sources.js";
+import { installGatewayServerChatTestSuite } from "./server.chat.gateway-server-chat.test-support.js";
+import { collectHistoryTextValues } from "./session-history-fixtures.test-support.js";
+import * as sessionLifecycleState from "./session-lifecycle-state.js";
+import { removeChatTestDirectory as removeTempDir } from "./session-test-directories.test-support.js";
+import {
   dispatchInboundMessageMock,
-  installGatewayTestHooks,
   mockGetReplyFromConfigOnce,
   onceMessage,
+  prepareGatewayReplyRuntimeForTest,
   rpcReq,
   testState,
-  trackConnectChallengeNonce,
-  withGatewayServer,
   writeSessionStore,
 } from "./test-helpers.js";
-import { agentCommand } from "./test-helpers.runtime-state.js";
-import { installConnectedControlUiServerSuite } from "./test-with-server.js";
-
-installGatewayTestHooks({ scope: "suite" });
-const CHAT_RESPONSE_TIMEOUT_MS = 10_000;
 
 let ws: WebSocket;
-let port: number;
 
-installConnectedControlUiServerSuite((started) => {
+const gatewaySuite = installGatewayServerChatTestSuite((started) => {
   ws = started.ws;
-  port = started.port;
 });
+const {
+  expectRecordFields,
+  sendChatAndExpectStarted,
+  settleGatewayFixture,
+  waitForAgentRunDrained,
+  withMainSessionStore,
+} = gatewaySuite;
 
 describe("gateway server chat", () => {
-  beforeEach(() => {
-    dispatchInboundMessageMock.mockReset();
+  const waitForChatEvent = (runId: string, state = "final") =>
+    onceMessage(
+      ws,
+      (event) =>
+        event.type === "event" &&
+        event.event === "chat" &&
+        event.payload?.state === state &&
+        event.payload?.runId === runId,
+      8_000,
+    );
+
+  test("chat.send rejects archived sessions before dispatch", async () => {
+    await withMainSessionStore(
+      async () => {
+        dispatchInboundMessageMock.mockClear();
+        const res = await rpcReq(ws, "chat.send", {
+          sessionKey: "main",
+          message: "blocked while archived",
+          idempotencyKey: "proof-chat-archived-session",
+        });
+        expect(res.ok).toBe(false);
+        expect(res.error).toMatchObject({
+          code: "INVALID_REQUEST",
+          message: 'Session "agent:main:main" is archived. Restore it before starting new work.',
+        });
+        expect(dispatchInboundMessageMock).not.toHaveBeenCalled();
+      },
+      { archivedAt: Date.now() },
+    );
   });
 
-  const removeTempDir = async (dir: string): Promise<void> => {
-    await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  };
-
-  const buildNoReplyHistoryFixture = (includeMixedAssistant = false) => [
-    {
-      role: "user",
-      content: [{ type: "text", text: "hello" }],
-      timestamp: 1,
-    },
-    {
-      role: "assistant",
-      content: [{ type: "text", text: "NO_REPLY" }],
-      timestamp: 2,
-    },
-    {
-      role: "assistant",
-      content: [{ type: "text", text: "real reply" }],
-      timestamp: 3,
-    },
-    {
-      role: "assistant",
-      text: "real text field reply",
-      content: "NO_REPLY",
-      timestamp: 4,
-    },
-    {
-      role: "user",
-      content: [{ type: "text", text: "NO_REPLY" }],
-      timestamp: 5,
-    },
-    ...(includeMixedAssistant
-      ? [
-          {
-            role: "assistant",
-            content: [
-              { type: "text", text: "NO_REPLY" },
-              { type: "image", source: { type: "base64", media_type: "image/png", data: "abc" } },
-            ],
-            timestamp: 6,
-          },
-        ]
-      : []),
-  ];
-
-  const loadChatHistoryWithMessages = async (
-    messages: Array<Record<string, unknown>>,
-  ): Promise<unknown[]> => {
-    return withMainSessionStore(async (dir) => {
-      const lines = messages.map((message) => JSON.stringify({ message }));
-      await fs.writeFile(path.join(dir, "sess-main.jsonl"), lines.join("\n"), "utf-8");
-
-      const res = await rpcReq<{ messages?: unknown[] }>(ws, "chat.history", {
-        sessionKey: "main",
+  test("chat.send fences the admitted session settings", async () => {
+    await withMainSessionStore(async () => {
+      const set = await rpcReq(ws, "sessions.patch", {
+        key: "main",
+        permissionMode: "guarded",
+        toolOverrides: { webSearch: false },
       });
-      expect(res.ok).toBe(true);
-      return res.payload?.messages ?? [];
-    });
-  };
+      expect(set.ok).toBe(true);
 
-  const withMainSessionStore = async <T>(run: (dir: string) => Promise<T>): Promise<T> => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-gw-"));
-    try {
-      testState.sessionStorePath = path.join(dir, "sessions.json");
-      await writeSessionStore({
-        entries: {
-          main: {
-            sessionId: "sess-main",
-            updatedAt: Date.now(),
-          },
+      mockGetReplyFromConfigOnce(async () => ({ text: "Matched settings applied." }));
+      const accepted = await rpcReq(ws, "chat.send", {
+        sessionKey: "main",
+        message: "use the matched settings",
+        expectedPermissionMode: "guarded",
+        expectedToolOverrides: { webSearch: false },
+        idempotencyKey: "idem-chat-settings-cas-success",
+      });
+      expect(accepted.ok).toBe(true);
+      await waitForAgentRunDrained("idem-chat-settings-cas-success");
+
+      const changed = await rpcReq(ws, "sessions.patch", {
+        key: "main",
+        permissionMode: "read-only",
+        toolOverrides: { skills: { release: false } },
+      });
+      expect(changed.ok).toBe(true);
+      const rejected = await rpcReq(ws, "chat.send", {
+        sessionKey: "main",
+        message: "do not use stale settings",
+        expectedPermissionMode: "guarded",
+        expectedToolOverrides: { webSearch: false },
+        idempotencyKey: "idem-chat-settings-cas-conflict",
+      });
+      expect(rejected).toMatchObject({
+        ok: false,
+        error: {
+          code: "INVALID_REQUEST",
+          details: { reason: "session-settings-changed" },
         },
       });
-      return await run(dir);
-    } finally {
-      testState.sessionStorePath = undefined;
-      await removeTempDir(dir);
-    }
-  };
-
-  const collectHistoryTextValues = (historyMessages: unknown[]) =>
-    historyMessages
-      .map((message) => {
-        if (message && typeof message === "object") {
-          const entry = message as { text?: unknown };
-          if (typeof entry.text === "string") {
-            return entry.text;
-          }
-        }
-        return extractFirstTextBlock(message);
-      })
-      .filter((value): value is string => typeof value === "string");
-
-  const expectRecordFields = (value: unknown, expected: Record<string, unknown>) => {
-    if (!value || typeof value !== "object") {
-      throw new Error("Expected record");
-    }
-    const actual = value as Record<string, unknown>;
-    for (const [key, expectedValue] of Object.entries(expected)) {
-      expect(actual[key]).toEqual(expectedValue);
-    }
-    return actual;
-  };
-
-  const expectStringRunId = (payload: unknown) => {
-    const actual = expectRecordFields(payload, {});
-    expect(typeof actual.runId).toBe("string");
-    return actual.runId as string;
-  };
-
-  const expectAgentWaitTimeout = (res: Awaited<ReturnType<typeof rpcReq>>) => {
-    expect(res.ok).toBe(true);
-    expect(res.payload?.status).toBe("timeout");
-  };
-
-  const expectAgentWaitStartedAt = (res: Awaited<ReturnType<typeof rpcReq>>, startedAt: number) => {
-    expect(res.ok).toBe(true);
-    expect(res.payload?.status).toBe("ok");
-    expect(res.payload?.startedAt).toBe(startedAt);
-  };
-
-  const sendChatAndExpectStarted = async (runId: string, message = "/context list") => {
-    const res = await rpcReq(ws, "chat.send", {
-      sessionKey: "main",
-      message,
-      idempotencyKey: runId,
     });
-    expect(res.ok).toBe(true);
-    expect(res.payload?.status).toBe("started");
-    return res;
-  };
+  });
 
-  const waitForAgentRunOk = async (runId: string, timeoutMs = 1_000) => {
-    const res = await rpcReq(ws, "agent.wait", {
-      runId,
-      timeoutMs,
-    });
-    expect(res.ok).toBe(true);
-    expect(res.payload?.status).toBe("ok");
-    return res;
-  };
-
-  const waitForLifecycleWaiter = async (runId: string) => {
-    await vi.waitFor(() => expect(agentJobTesting.getWaiterCount(runId)).toBeGreaterThan(0));
-  };
-
-  const abortChatRun = async (runId: string) => {
-    const res = await rpcReq(ws, "chat.abort", {
-      sessionKey: "main",
-      runId,
-    });
-    expect(res.ok).toBe(true);
-    return res;
-  };
-
-  const mockBlockedChatReply = () => {
-    let releaseBlockedReply: (() => void) | undefined;
-    const blockedReply = new Promise<void>((resolve) => {
-      releaseBlockedReply = resolve;
-    });
-    mockGetReplyFromConfigOnce(async (_ctx, opts) => {
-      await new Promise<void>((resolve) => {
-        let settled = false;
-        const finish = () => {
-          if (settled) {
-            return;
-          }
-          settled = true;
-          resolve();
-        };
-        void blockedReply.then(finish);
-        if (opts?.abortSignal?.aborted) {
-          finish();
-          return;
-        }
-        opts?.abortSignal?.addEventListener("abort", finish, { once: true });
+  test("chat.send keeps stored settings for legacy callers after the session row broadens", async () => {
+    await withMainSessionStore(async () => {
+      const dispatchEntered = createDeferred<InternalGetReplyOptions | undefined>();
+      const releaseDispatch = createDeferred();
+      dispatchInboundMessageMock.mockImplementationOnce(async (args: unknown) => {
+        const params = args as { replyOptions?: InternalGetReplyOptions };
+        dispatchEntered.resolve(params.replyOptions);
+        await releaseDispatch.promise;
+        return { queuedFinal: false, counts: { tool: 0, block: 0, final: 0 } };
       });
+      expect(
+        (
+          await rpcReq(ws, "sessions.patch", {
+            key: "main",
+            permissionMode: "guarded",
+            toolOverrides: { webSearch: false },
+          })
+        ).ok,
+      ).toBe(true);
+
+      const accepted = await rpcReq(ws, "chat.send", {
+        sessionKey: "main",
+        message: "keep admitted authority",
+        idempotencyKey: "idem-chat-settings-final-freeze",
+      });
+      expect(accepted.ok).toBe(true);
+      const admittedOptions = await dispatchEntered.promise;
+
+      expect(
+        (
+          await rpcReq(ws, "sessions.patch", {
+            key: "main",
+            permissionMode: "full",
+            toolOverrides: null,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(admittedOptions?.admittedSessionSettings).toEqual({
+        permissionMode: "guarded",
+        toolOverrides: { webSearch: false },
+      });
+      releaseDispatch.resolve();
+      await waitForAgentRunDrained("idem-chat-settings-final-freeze");
+    });
+  });
+
+  test("keeps started chat dispatch on its retained request root", async () => {
+    await withMainSessionStore(async () => {
+      let subordinateAdmissionClosed: boolean | undefined;
+      dispatchInboundMessageMock.mockImplementationOnce(async (...args: unknown[]) => {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+        const suspension = tryBeginGatewaySuspendAdmission(() => {});
+        expect(suspension).not.toBeNull();
+        try {
+          subordinateAdmissionClosed = isGatewaySubordinateWorkAdmissionClosed();
+        } finally {
+          suspension?.rollback();
+        }
+        const [params] = args as [{ dispatcher: ReplyDispatcher }];
+        params.dispatcher.sendFinalReply({ text: "detached root stayed live" });
+        params.dispatcher.markComplete();
+        await params.dispatcher.waitForIdle();
+        return {
+          queuedFinal: true,
+          counts: params.dispatcher.getQueuedCounts(),
+        };
+      });
+      const finalPromise = waitForChatEvent("idem-chat-detached-root");
+
+      const res = await rpcReq(ws, "chat.send", {
+        sessionKey: "main",
+        message: "prove detached root transfer",
+        idempotencyKey: "idem-chat-detached-root",
+      });
+
+      expect(res.ok).toBe(true);
+      expect(res.payload?.status).toBe("started");
+      await waitForFast(() => {
+        expect(subordinateAdmissionClosed).toBe(false);
+      });
+      await finalPromise;
+      await gatewaySuite.requestExecution.waitForCompletion("idem-chat-detached-root");
+      expect(getActiveGatewayRootWorkCount()).toBe(0);
+    });
+  });
+
+  test("sessions.list projects an accepted chat.send before backend execution starts", async () => {
+    await withMainSessionStore(async () => {
+      const dispatchEntered = createDeferred();
+      const releaseDispatch = createDeferred();
+      dispatchInboundMessageMock.mockImplementationOnce(async () => {
+        dispatchEntered.resolve();
+        await releaseDispatch.promise;
+        return { queuedFinal: false, counts: { tool: 0, block: 0, final: 0 } };
+      });
+      const runId = "idem-chat-accepted-session-projection";
+      try {
+        const accepted = await rpcReq(ws, "chat.send", {
+          sessionKey: "main",
+          message: "hold before backend execution",
+          idempotencyKey: runId,
+        });
+        expect(accepted).toMatchObject({ ok: true, payload: { runId, status: "started" } });
+        await dispatchEntered.promise;
+        expect(isRpcSourceExecuting(getRpcSource(runId))).toBe(false);
+
+        const listed = await rpcReq<{ sessions?: unknown[] }>(ws, "sessions.list", {});
+        expect(listed.ok).toBe(true);
+        expect(listed.payload?.sessions).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              key: "agent:main:main",
+              hasActiveRun: true,
+              activeRunIds: [runId],
+              status: "running",
+            }),
+          ]),
+        );
+      } finally {
+        releaseDispatch.resolve();
+        await waitForAgentRunDrained(runId);
+      }
+    });
+  });
+
+  test("chat.abort does not persist a partial after finalizing dispatch refuses cancellation", async () => {
+    await withMainSessionStore(async () => {
+      const runId = "idem-finalizing-abort-refusal";
+      const dispatchFinalizing = createDeferred();
+      const releaseDispatch = createDeferred();
+      try {
+        const partialPublished = waitForChatEvent(runId, "delta");
+        mockGetReplyFromConfigOnce(async (_ctx, replyOptions) => {
+          const replyOperation = expectDefined(
+            replyOptions?.replyOperation,
+            "expected admitted reply operation",
+          );
+          expect(replyOptions?.abortSignal).toBe(replyOperation.abortSignal);
+          replyOptions?.onAgentRunStart?.(runId);
+          emitAgentEvent({
+            runId,
+            stream: "assistant",
+            data: { text: "stale aborted partial" },
+          });
+          replyOperation.freezeAbort();
+          dispatchFinalizing.resolve();
+          await releaseDispatch.promise;
+          return undefined;
+        });
+
+        await sendChatAndExpectStarted(runId, "finish successfully");
+        expect((await partialPublished).payload?.message).toMatchObject({
+          role: "assistant",
+          content: [{ type: "text", text: "stale aborted partial" }],
+        });
+        await dispatchFinalizing.promise;
+        const abort = await rpcReq(ws, "chat.abort", {
+          sessionKey: "main",
+          runId,
+        });
+        expect(abort).toMatchObject({
+          ok: true,
+          payload: { ok: true, aborted: false, runIds: [] },
+        });
+
+        releaseDispatch.resolve();
+        await waitForAgentRunDrained(runId);
+        mockGetReplyFromConfigOnce(async () => ({ text: "Continued after finalization." }));
+        await sendChatAndExpectStarted(`${runId}-successor`, "continue after finalization");
+        await waitForAgentRunDrained(`${runId}-successor`);
+        await settleGatewayFixture();
+
+        const history = await rpcReq<{ messages?: unknown[] }>(ws, "chat.history", {
+          sessionKey: "main",
+        });
+        expect(history.ok).toBe(true);
+        expect(collectHistoryTextValues(history.payload?.messages ?? [])).not.toContain(
+          "stale aborted partial",
+        );
+      } finally {
+        releaseDispatch.resolve();
+      }
+    });
+  });
+
+  test.each([
+    { method: "send", message: "hello from dashboard" },
+    { method: "steer", message: "follow-up from dashboard" },
+  ])(
+    "sessions.$method returns the committed history position when starting an existing session input",
+    async ({ method, message }) => {
+      const sessionKey = `agent:main:dashboard:test-${method}`;
+      const runId = `idem-sessions-${method}-1`;
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), `openclaw-sessions-${method}-`));
+      testState.sessionStorePath = path.join(dir, "sessions.json");
+      try {
+        await writeSessionStore({
+          entries: {
+            [sessionKey]: {
+              sessionId: `sess-dashboard-${method}`,
+              updatedAt: Date.now(),
+            },
+          },
+        });
+
+        mockGetReplyFromConfigOnce(async () => ({ text: "Dashboard input received." }));
+        const res = await rpcReq(ws, `sessions.${method}`, {
+          key: sessionKey,
+          message,
+          idempotencyKey: runId,
+        });
+        expect(res.ok).toBe(true);
+        // Direct operator input commits history before the ACK.
+        expectRecordFields(res.payload, { runId, status: "started", messageSeq: 1 });
+        await waitForAgentRunDrained(runId);
+
+        const history = await rpcReq<{ messages?: unknown[] }>(ws, "chat.history", { sessionKey });
+        expect(history.ok).toBe(true);
+        const users = (history.payload?.messages ?? []).filter(
+          (entry) => expectRecordFields(entry, {}).role === "user",
+        );
+        expect(users).toHaveLength(1);
+        const user = expectRecordFields(users[0], { role: "user" });
+        expectRecordFields(user["__openclaw"], {
+          seq: res.payload?.messageSeq,
+          idempotencyKey: `${runId}:user`,
+        });
+        expect(collectHistoryTextValues(users)).toEqual([message]);
+      } finally {
+        // A failed ACK assertion must not retire storage before detached work finishes.
+        await settleGatewayFixture();
+        testState.sessionStorePath = undefined;
+        await removeTempDir(dir);
+      }
+    },
+  );
+
+  const startInterruptibleChatRun = async (runId: string, settlementGate?: Promise<void>) => {
+    const activeRunStarted = createDeferred();
+    const producer = { cancelled: false, settled: false };
+    mockGetReplyFromConfigOnce(async (_ctx, opts) => {
+      activeRunStarted.resolve(undefined);
+      if (!opts?.abortSignal?.aborted) {
+        await new Promise<void>((resolve) => {
+          opts?.abortSignal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      }
+      producer.cancelled = true;
+      // The gate holds the real producer after cancellation, through replacement acknowledgement.
+      if (settlementGate) {
+        await settlementGate;
+      }
+      producer.settled = true;
       return undefined;
     });
-    return () => {
-      releaseBlockedReply?.();
-    };
+    const active = await rpcReq(ws, "chat.send", {
+      sessionKey: "main",
+      message: "captured active turn",
+      idempotencyKey: runId,
+    });
+    expect(active.ok).toBe(true);
+    await activeRunStarted.promise;
+    return producer;
   };
 
-  test("sessions.send accepts dashboard messages for existing sessions", async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-sessions-send-"));
-    testState.sessionStorePath = path.join(dir, "sessions.json");
-    try {
-      await writeSessionStore({
-        entries: {
-          "agent:main:dashboard:test-send": {
-            sessionId: "sess-dashboard-send",
-            updatedAt: Date.now(),
+  test.each(["chat.send", "sessions.send"] as const)(
+    "%s acknowledges an interrupt before predecessor settlement",
+    async (method) => {
+      await withMainSessionStore(async () => {
+        await updateSessionEntry(
+          {
+            sessionKey: "main",
+            storePath: expectDefined(testState.sessionStorePath, "session store path"),
           },
+          () => ({ queueMode: "interrupt" }),
+        );
+        const oldRunId = `idem-${method}-interrupt-old`;
+        const newRunId = `idem-${method}-interrupt-active`;
+        const releasePredecessor = createDeferred();
+        const predecessor = await startInterruptibleChatRun(oldRunId, releasePredecessor.promise);
+        mockGetReplyFromConfigOnce(async () => ({ text: "Replacement completed." }));
+        try {
+          await expect(
+            rpcReq(ws, method, {
+              ...(method === "chat.send"
+                ? { sessionKey: "main", queueMode: "interrupt" }
+                : { key: "main" }),
+              message: "replace the captured turn",
+              idempotencyKey: newRunId,
+            }),
+          ).resolves.toMatchObject({
+            ok: true,
+            payload: { runId: newRunId, status: "started", interruptedActiveRun: true },
+          });
+          expect(predecessor.cancelled).toBe(true);
+          expect(predecessor.settled).toBe(false);
+        } finally {
+          releasePredecessor.resolve();
+        }
+        await gatewaySuite.requestExecution.waitForCompletion(oldRunId);
+        await waitForAgentRunDrained(newRunId);
+      });
+    },
+  );
+
+  test("chat.send interrupt keeps committed cancellation when the backend observer throws", async () => {
+    await withMainSessionStore(async () => {
+      await startInterruptibleChatRun("idem-chat-interrupt-throw-old");
+
+      const operation = getSessionControllerOperation(
+        "agent:main:main",
+        captureSessionTarget({
+          storeScope: expectDefined(testState.sessionStorePath, "session store path"),
+          sessionKey: "agent:main:main",
+          incarnation: "sess-main",
+        }),
+      );
+      expect(operation).toBeDefined();
+      operation?.attachBackend({
+        kind: "embedded",
+        cancel: () => {
+          throw new Error("cancel failed");
         },
+        isStreaming: () => true,
       });
 
-      const res = await rpcReq(ws, "sessions.send", {
-        key: "agent:main:dashboard:test-send",
-        message: "hello from dashboard",
-        idempotencyKey: "idem-sessions-send-1",
+      const res = await rpcReq(ws, "chat.send", {
+        sessionKey: "main",
+        message: "replace the captured turn",
+        queueMode: "interrupt",
+        idempotencyKey: "idem-chat-interrupt-throw-new",
       });
-      expect(res.ok).toBe(true);
-      expect(res.payload?.runId).toBe("idem-sessions-send-1");
-      expect(res.payload?.messageSeq).toBe(1);
-    } finally {
-      testState.sessionStorePath = undefined;
-      await removeTempDir(dir);
-    }
+      expect(res).toMatchObject({
+        ok: true,
+        payload: {
+          runId: "idem-chat-interrupt-throw-new",
+          status: "started",
+          interruptedActiveRun: true,
+        },
+      });
+      await waitForFast(() => expect(getSessionControllerWorkCount()).toBe(0));
+      await gatewaySuite.requestExecution.waitForCompletion("idem-chat-interrupt-throw-old");
+      await gatewaySuite.requestExecution.waitForCompletion("idem-chat-interrupt-throw-new");
+      expect(getActiveGatewayRootWorkCount()).toBe(0);
+
+      const reset = await rpcReq(ws, "sessions.reset", { key: "main", reason: "new" });
+      expect(reset.ok).toBe(true);
+    });
+  });
+
+  test("chat.send interrupt ignores subordinate session-effect interruption hooks", async () => {
+    await withMainSessionStore(async () => {
+      const storePath = testState.sessionStorePath;
+      if (!storePath) {
+        throw new Error("session store path was not initialized");
+      }
+      const onInterrupt = vi.fn(() => {
+        throw new Error("session interruption failed");
+      });
+      const activeAdmission = await beginSessionEffect({
+        scope: storePath,
+        identities: ["agent:main:main", "sess-main"],
+        assertAllowed: () => {},
+        onInterrupt,
+      });
+
+      try {
+        const res = await rpcReq(ws, "chat.send", {
+          sessionKey: "main",
+          message: "replace non-reply session work",
+          queueMode: "interrupt",
+          idempotencyKey: "idem-chat-interrupt-non-reply-throw",
+        });
+
+        expect(res).toMatchObject({
+          ok: true,
+          payload: {
+            runId: "idem-chat-interrupt-non-reply-throw",
+            status: "started",
+          },
+        });
+        expect(res.payload).not.toHaveProperty("interruptedActiveRun");
+        expect(onInterrupt).not.toHaveBeenCalled();
+        await gatewaySuite.requestExecution.waitForCompletion(
+          "idem-chat-interrupt-non-reply-throw",
+        );
+      } finally {
+        activeAdmission.release();
+      }
+      await waitForFast(() => expect(getSessionControllerWorkCount()).toBe(0));
+      expect(getActiveGatewayRootWorkCount()).toBe(0);
+
+      const reset = await rpcReq(ws, "sessions.reset", { key: "main", reason: "new" });
+      expect(reset.ok).toBe(true);
+    });
+  });
+
+  test("chat.send interrupt leaves a subordinate session effect with its owner", async () => {
+    await withMainSessionStore(async () => {
+      const storePath = testState.sessionStorePath;
+      if (!storePath) {
+        throw new Error("session store path was not initialized");
+      }
+      const onInterrupt = vi.fn();
+      const interrupted = createDeferred();
+      const activeAdmission = await beginSessionEffect({
+        scope: storePath,
+        identities: ["agent:main:main", "sess-main"],
+        assertAllowed: () => {},
+        onInterrupt: () => {
+          onInterrupt();
+          interrupted.resolve(undefined);
+        },
+      });
+      const activeWork = activeAdmission.run(async () => {
+        await interrupted.promise;
+        activeAdmission.release();
+      });
+
+      try {
+        mockGetReplyFromConfigOnce(async () => ({ text: "Reply completed." }));
+        const res = await rpcReq(ws, "chat.send", {
+          sessionKey: "main",
+          message: "replace non-reply session work",
+          queueMode: "interrupt",
+          idempotencyKey: "idem-chat-interrupt-non-reply",
+        });
+
+        expect(res.ok).toBe(true);
+        expect(onInterrupt).not.toHaveBeenCalled();
+        expect(res.payload).toMatchObject({
+          runId: "idem-chat-interrupt-non-reply",
+          status: "started",
+        });
+        expect(res.payload).not.toHaveProperty("interruptedActiveRun");
+        await waitForAgentRunDrained("idem-chat-interrupt-non-reply");
+      } finally {
+        interrupted.resolve(undefined);
+        activeAdmission.release();
+        await activeWork;
+      }
+      await waitForFast(() => expect(getSessionControllerWorkCount()).toBe(0));
+    });
   });
 
   test("sessions.send creates a configured agent main session before sending", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-sessions-send-agent-"));
     testState.sessionStorePath = path.join(dir, "sessions.json");
     testState.agentsConfig = {
-      list: [{ id: "main", default: true }, { id: "orion" }],
+      entries: { main: {}, orion: {} },
     };
     try {
       await writeSessionStore({ entries: {} });
+      await prepareGatewayReplyRuntimeForTest({ force: true });
 
+      mockGetReplyFromConfigOnce(async () => ({ text: "Hello from Orion." }));
       const res = await rpcReq(ws, "sessions.send", {
         key: "agent:orion:main",
         message: "hello orion",
@@ -265,43 +597,16 @@ describe("gateway server chat", () => {
       expect(res.ok).toBe(true);
       expect(res.payload?.runId).toBe("idem-sessions-send-orion");
 
-      const rawStore = JSON.parse(await fs.readFile(testState.sessionStorePath, "utf-8")) as Record<
-        string,
-        {
-          sessionId?: string;
-        }
-      >;
-      expect(rawStore["agent:orion:main"]?.sessionId).toBeTypeOf("string");
+      expect(
+        loadSessionEntry({
+          sessionKey: "agent:orion:main",
+          storePath: testState.sessionStorePath,
+        })?.sessionId,
+      ).toBeTypeOf("string");
+      await waitForAgentRunDrained("idem-sessions-send-orion");
     } finally {
+      await settleGatewayFixture();
       testState.agentsConfig = undefined;
-      testState.sessionStorePath = undefined;
-      await removeTempDir(dir);
-    }
-  });
-
-  test("sessions.steer accepts dashboard follow-up messages for existing sessions", async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-sessions-steer-"));
-    testState.sessionStorePath = path.join(dir, "sessions.json");
-    try {
-      await writeSessionStore({
-        entries: {
-          "agent:main:dashboard:test-steer": {
-            sessionId: "sess-dashboard-steer",
-            updatedAt: Date.now(),
-          },
-        },
-      });
-
-      const res = await rpcReq(ws, "sessions.steer", {
-        key: "agent:main:dashboard:test-steer",
-        message: "follow-up from dashboard",
-        idempotencyKey: "idem-sessions-steer-1",
-      });
-      expect(res.ok).toBe(true);
-      expect(res.payload?.runId).toBe("idem-sessions-steer-1");
-      expect(res.payload?.messageSeq).toBe(1);
-    } finally {
-      testState.sessionStorePath = undefined;
       await removeTempDir(dir);
     }
   });
@@ -351,7 +656,7 @@ describe("gateway server chat", () => {
         key: "agent:main:dashboard:test-abort",
         runId: "idem-sessions-abort-1",
       });
-      expect(abortRes.ok).toBe(true);
+      expect(abortRes.ok, JSON.stringify(abortRes.error)).toBe(true);
       expect(["aborted", "no-active-run"]).toContain(abortRes.payload?.status);
       if (abortRes.payload?.status === "aborted") {
         expect(abortRes.payload?.abortedRunId).toBe("idem-sessions-abort-1");
@@ -369,18 +674,19 @@ describe("gateway server chat", () => {
         expect(waitRes.ok).toBe(true);
         expectRecordFields(waitRes.payload, {
           runId: "idem-sessions-abort-1",
-          status: "timeout",
+          status: "error",
           stopReason: "rpc",
         });
       } else {
         expect(abortRes.payload?.abortedRunId).toBeNull();
       }
+      await gatewaySuite.requestExecution.waitForCompletion("idem-sessions-abort-1");
+      expect(getActiveGatewayRootWorkCount()).toBe(0);
     } finally {
-      testState.sessionStorePath = undefined;
+      await settleGatewayFixture();
       await removeTempDir(dir);
     }
   });
-
   test("sessions.abort resolves active runs by runId without a caller session key", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-sessions-abort-runid-"));
     testState.sessionStorePath = path.join(dir, "sessions.json");
@@ -410,1049 +716,138 @@ describe("gateway server chat", () => {
       if (abortRes.payload?.status === "aborted") {
         expect(abortRes.payload?.abortedRunId).toBe("idem-sessions-abort-runid-1");
       }
+      await gatewaySuite.requestExecution.waitForCompletion("idem-sessions-abort-runid-1");
+      expect(getActiveGatewayRootWorkCount()).toBe(0);
     } finally {
-      testState.sessionStorePath = undefined;
+      await settleGatewayFixture();
       await removeTempDir(dir);
     }
   });
 
-  test("sanitizes inbound chat.send message text and rejects null bytes", async () => {
-    const nullByteRes = await rpcReq(ws, "chat.send", {
-      sessionKey: "main",
-      message: "hello\u0000world",
-      idempotencyKey: "idem-null-byte-1",
-    });
-    expect(nullByteRes.ok).toBe(false);
-    expect((nullByteRes.error as { message?: string } | undefined)?.message ?? "").toMatch(
-      /null bytes/i,
-    );
-
-    const sanitizedRes = await rpcReq(ws, "chat.send", {
-      sessionKey: "main",
-      message: "Cafe\u0301\u0007\tline",
-      idempotencyKey: "idem-sanitized-1",
-    });
-    expect(sanitizedRes.ok).toBe(true);
-  });
-
-  test("handles chat send and history flows", async () => {
-    const tempDirs: string[] = [];
-    let webchatWs: WebSocket | undefined;
-
-    try {
-      webchatWs = new WebSocket(`ws://127.0.0.1:${port}`, {
-        headers: { origin: `http://127.0.0.1:${port}` },
-      });
-      trackConnectChallengeNonce(webchatWs);
-      await new Promise<void>((resolve) => webchatWs?.once("open", resolve));
-      await connectOk(webchatWs, {
-        client: {
-          id: GATEWAY_CLIENT_NAMES.CONTROL_UI,
-          version: "dev",
-          platform: "web",
-          mode: GATEWAY_CLIENT_MODES.WEBCHAT,
-        },
-      });
-
-      const webchatRes = await rpcReq(webchatWs, "chat.send", {
-        sessionKey: "main",
-        message: "hello",
-        idempotencyKey: "idem-webchat-1",
-      });
-      expect(webchatRes.ok).toBe(true);
-
-      webchatWs.close();
-      webchatWs = undefined;
-
-      testState.agentConfig = { timeoutSeconds: 123 };
-      const timeoutRes = await rpcReq(ws, "chat.send", {
-        sessionKey: "main",
-        message: "hello",
-        idempotencyKey: "idem-timeout-1",
-      });
-      expect(timeoutRes.ok).toBe(true);
-      expect(timeoutRes.payload?.runId).toBe("idem-timeout-1");
-      testState.agentConfig = undefined;
-
-      const sessionRes = await rpcReq(ws, "chat.send", {
-        sessionKey: "agent:main:subagent:abc",
-        message: "hello",
-        idempotencyKey: "idem-session-key-1",
-      });
-      expect(sessionRes.ok).toBe(true);
-      expect(sessionRes.payload?.runId).toBe("idem-session-key-1");
-
-      const sendPolicyDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-gw-"));
-      tempDirs.push(sendPolicyDir);
-      testState.sessionStorePath = path.join(sendPolicyDir, "sessions.json");
-      testState.sessionConfig = {
-        sendPolicy: {
-          default: "allow",
-          rules: [
-            {
-              action: "deny",
-              match: { channel: "discord", chatType: "group" },
-            },
-          ],
-        },
-      };
-
-      await writeSessionStore({
-        entries: {
-          "discord:group:dev": {
-            sessionId: "sess-discord",
-            updatedAt: Date.now(),
-            chatType: "group",
-            channel: "discord",
-          },
-        },
-      });
-
-      const blockedRes = await rpcReq(ws, "chat.send", {
-        sessionKey: "discord:group:dev",
-        message: "hello",
-        idempotencyKey: "idem-1",
-      });
-      expect(blockedRes.ok).toBe(false);
-      expect((blockedRes.error as { message?: string } | undefined)?.message ?? "").toMatch(
-        /send blocked/i,
-      );
-
-      testState.sessionStorePath = undefined;
-      testState.sessionConfig = undefined;
-
-      const agentBlockedDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-gw-"));
-      tempDirs.push(agentBlockedDir);
-      testState.sessionStorePath = path.join(agentBlockedDir, "sessions.json");
-      testState.sessionConfig = {
-        sendPolicy: {
-          default: "allow",
-          rules: [{ action: "deny", match: { keyPrefix: "cron:" } }],
-        },
-      };
-
-      await writeSessionStore({
-        entries: {
-          "cron:job-1": {
-            sessionId: "sess-cron",
-            updatedAt: Date.now(),
-          },
-        },
-      });
-
-      vi.mocked(agentCommand).mockClear();
-      const agentAllowedRes = await rpcReq(ws, "agent", {
-        sessionKey: "cron:job-1",
-        message: "hi",
-        idempotencyKey: "idem-2",
-      });
-      expect(agentAllowedRes.ok).toBe(true);
-      expect(agentAllowedRes.payload?.status).toBe("accepted");
-      expect(agentAllowedRes.payload?.runId).toBe("idem-2");
-      await vi.waitFor(() => expect(agentCommand).toHaveBeenCalled());
-
-      testState.sessionStorePath = undefined;
-      testState.sessionConfig = undefined;
-
-      const pngB64 =
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/woAAn8B9FD5fHAAAAAASUVORK5CYII=";
-
-      const reqId = "chat-img";
-      ws.send(
-        JSON.stringify({
-          type: "req",
-          id: reqId,
-          method: "chat.send",
-          params: {
-            sessionKey: "main",
-            message: "see image",
-            idempotencyKey: "idem-img",
-            attachments: [
-              {
-                type: "image",
-                source: {
-                  type: "base64",
-                  media_type: "image/png",
-                  data: pngB64,
-                },
-              },
-            ],
-          },
-        }),
-      );
-
-      const imgRes = await onceMessage(
-        ws,
-        (o) => o.type === "res" && o.id === reqId,
-        CHAT_RESPONSE_TIMEOUT_MS,
-      );
-      expect(imgRes.ok).toBe(true);
-      expectStringRunId(imgRes.payload);
-      const reqIdOnly = "chat-img-only";
-      ws.send(
-        JSON.stringify({
-          type: "req",
-          id: reqIdOnly,
-          method: "chat.send",
-          params: {
-            sessionKey: "main",
-            message: "",
-            idempotencyKey: "idem-img-only",
-            attachments: [
-              {
-                type: "image",
-                mimeType: "image/png",
-                fileName: "dot.png",
-                content: `data:image/png;base64,${pngB64}`,
-              },
-            ],
-          },
-        }),
-      );
-
-      const imgOnlyRes = await onceMessage(
-        ws,
-        (o) => o.type === "res" && o.id === reqIdOnly,
-        CHAT_RESPONSE_TIMEOUT_MS,
-      );
-      expect(imgOnlyRes.ok).toBe(true);
-      expectStringRunId(imgOnlyRes.payload);
-
-      const historyDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-gw-"));
-      tempDirs.push(historyDir);
-      testState.sessionStorePath = path.join(historyDir, "sessions.json");
+  test("persists a failed chat dispatch before restart drain can finish", async ({ signal }) => {
+    await withMainSessionStore(async (dir) => {
       await writeSessionStore({
         entries: {
           main: {
             sessionId: "sess-main",
-            updatedAt: Date.now(),
+            sessionFile: path.join(dir, "sess-main.jsonl"),
+            updatedAt: 1_000,
+            startedAt: 900,
           },
         },
       });
-
-      const lines: string[] = [];
-      for (let i = 0; i < 201; i += 1) {
-        lines.push(
-          JSON.stringify({
-            message: {
-              role: "user",
-              content: [{ type: "text", text: `m${i}` }],
-              timestamp: Date.now() + i,
-            },
-          }),
-        );
-      }
-      await fs.writeFile(path.join(historyDir, "sess-main.jsonl"), lines.join("\n"), "utf-8");
-
-      const defaultRes = await rpcReq<{ messages?: unknown[] }>(ws, "chat.history", {
-        sessionKey: "main",
-      });
-      expect(defaultRes.ok).toBe(true);
-      const defaultMsgs = defaultRes.payload?.messages ?? [];
-      expect(defaultMsgs.length).toBe(200);
-      expect(extractFirstTextBlock(defaultMsgs[0])).toBe("m1");
-    } finally {
-      testState.agentConfig = undefined;
-      testState.sessionStorePath = undefined;
-      testState.sessionConfig = undefined;
-      if (webchatWs) {
-        webchatWs.close();
-      }
-      await Promise.all(tempDirs.map((dir) => removeTempDir(dir)));
-    }
-  });
-
-  test("chat.send accepts the backing session id returned by chat.history", async () => {
-    await withMainSessionStore(async () => {
-      const historyRes = await rpcReq<{ sessionId?: string }>(ws, "chat.history", {
-        sessionKey: "main",
-      });
-      expect(historyRes.ok).toBe(true);
-      const sessionId = historyRes.payload?.sessionId;
-      expect(sessionId).toBe("sess-main");
-
-      const runId = "idem-chat-send-history-session-id";
-      const sendRes = await rpcReq(ws, "chat.send", {
-        sessionKey: "main",
-        sessionId,
-        message: "/context list",
-        idempotencyKey: runId,
-      });
-      expect(sendRes.ok).toBe(true);
-      expect(sendRes.payload?.status).toBe("started");
-
-      await waitForAgentRunOk(runId);
-    });
-  });
-
-  test("chat.history hides assistant NO_REPLY-only entries", async () => {
-    const historyMessages = await loadChatHistoryWithMessages(buildNoReplyHistoryFixture());
-    const textValues = collectHistoryTextValues(historyMessages);
-    // The NO_REPLY assistant message (content block) should be dropped.
-    // The assistant with text="real text field reply" + content="NO_REPLY" stays
-    // because entry.text takes precedence over entry.content for the silent check.
-    // The user message with NO_REPLY text is preserved (only assistant filtered).
-    expect(textValues).toEqual(["hello", "real reply", "real text field reply", "NO_REPLY"]);
-  });
-
-  test("chat.history hides commentary-only assistant entries", async () => {
-    const historyMessages = await loadChatHistoryWithMessages([
-      {
-        role: "user",
-        content: [{ type: "text", text: "hello" }],
-        timestamp: 1,
-      },
-      {
-        role: "assistant",
-        phase: "commentary",
-        content: [{ type: "text", text: "thinking like caveman" }],
-        timestamp: 2,
-      },
-      {
-        role: "assistant",
-        content: [{ type: "text", text: "real reply" }],
-        timestamp: 3,
-      },
-    ]);
-
-    expect(collectHistoryTextValues(historyMessages)).toEqual(["hello", "real reply"]);
-  });
-
-  test("chat.history hides assistant announce/reply skip-only entries", async () => {
-    const historyMessages = await loadChatHistoryWithMessages([
-      {
-        role: "assistant",
-        content: [{ type: "text", text: "ANNOUNCE_SKIP" }],
-        timestamp: 1,
-      },
-      {
-        role: "assistant",
-        content: [{ type: "text", text: "REPLY_SKIP" }],
-        timestamp: 2,
-      },
-      {
-        role: "assistant",
-        text: "real text field reply",
-        content: "ANNOUNCE_SKIP",
-        timestamp: 3,
-      },
-      {
-        role: "assistant",
-        content: [{ type: "text", text: "real reply" }],
-        timestamp: 4,
-      },
-    ]);
-    const roleAndText = historyMessages
-      .map((message) => {
-        const role =
-          message &&
-          typeof message === "object" &&
-          typeof (message as { role?: unknown }).role === "string"
-            ? (message as { role: string }).role
-            : "unknown";
-        const text =
-          message &&
-          typeof message === "object" &&
-          typeof (message as { text?: unknown }).text === "string"
-            ? (message as { text: string }).text
-            : (extractFirstTextBlock(message) ?? "");
-        return `${role}:${text}`;
-      })
-      .filter((entry) => entry !== "unknown:");
-
-    expect(roleAndText).toEqual(["assistant:real text field reply", "assistant:real reply"]);
-  });
-  test("routes chat.send slash commands without agent runs", async () => {
-    await withMainSessionStore(async () => {
-      const spy = vi.mocked(agentCommand);
-      const callsBefore = spy.mock.calls.length;
-      const eventPromise = onceMessage(
-        ws,
-        (o) =>
-          o.type === "event" &&
-          o.event === "chat" &&
-          o.payload?.state === "final" &&
-          o.payload?.runId === "idem-command-1",
-        8000,
-      );
-      const res = await rpcReq(ws, "chat.send", {
-        sessionKey: "main",
-        message: "/context list",
-        idempotencyKey: "idem-command-1",
-      });
-      expect(res.ok).toBe(true);
-      await eventPromise;
-      expect(spy.mock.calls.length).toBe(callsBefore);
-    });
-  });
-
-  test("routes /btw replies through side-result events without transcript injection", async () => {
-    await withMainSessionStore(async (dir) => {
-      await fs.writeFile(
-        path.join(dir, "sess-main.jsonl"),
-        `${JSON.stringify({
-          message: {
-            role: "user",
-            content: [{ type: "text", text: "main thread context" }],
-            timestamp: Date.now(),
-          },
-        })}\n`,
-        "utf-8",
-      );
-      dispatchInboundMessageMock.mockImplementationOnce(async (...args: unknown[]) => {
-        const [params] = args as [
-          {
-            dispatcher: {
-              sendFinalReply: (payload: { text: string; btw: { question: string } }) => boolean;
-              markComplete: () => void;
-              waitForIdle: () => Promise<void>;
-              getQueuedCounts: () => { final: number; block: number; tool: number };
-            };
-          },
-        ];
-        params.dispatcher.sendFinalReply({
-          text: "323",
-          btw: { question: "what is 17 * 19?" },
-        });
-        params.dispatcher.markComplete();
-        await params.dispatcher.waitForIdle();
-        return {
-          queuedFinal: true,
-          counts: params.dispatcher.getQueuedCounts(),
-        };
-      });
-      const sideResultPromise = onceMessage(
-        ws,
-        (o) =>
-          o.type === "event" &&
-          o.event === "chat.side_result" &&
-          o.payload?.kind === "btw" &&
-          o.payload?.runId === "idem-btw-1",
-        8000,
-      );
-      const finalPromise = onceMessage(
-        ws,
-        (o) =>
-          o.type === "event" &&
-          o.event === "chat" &&
-          o.payload?.state === "final" &&
-          o.payload?.runId === "idem-btw-1",
-        8000,
-      );
-
-      const res = await rpcReq(ws, "chat.send", {
-        sessionKey: "main",
-        message: "/btw what is 17 * 19?",
-        idempotencyKey: "idem-btw-1",
-      });
-
-      expect(res.ok).toBe(true);
-      await vi.waitFor(() => {
-        expect(dispatchInboundMessageMock).toHaveBeenCalled();
-      });
-      const sideResult = await sideResultPromise;
-      const finalEvent = await finalPromise;
-      expectRecordFields(sideResult.payload, {
-        kind: "btw",
-        runId: "idem-btw-1",
-        sessionKey: "agent:main:main",
-        question: "what is 17 * 19?",
-        text: "323",
-      });
-      expectRecordFields(finalEvent.payload, {
-        runId: "idem-btw-1",
-        sessionKey: "agent:main:main",
-        state: "final",
-      });
-
-      const historyRes = await rpcReq<{ messages?: unknown[] }>(ws, "chat.history", {
-        sessionKey: "main",
-      });
-      expect(historyRes.ok).toBe(true);
-      const historyTexts = collectHistoryTextValues(historyRes.payload?.messages ?? []);
-      expect(historyTexts).toEqual(["main thread context"]);
-    });
-  });
-
-  test("routes block-streamed /btw replies through side-result events", async () => {
-    await withMainSessionStore(async (dir) => {
-      await fs.writeFile(
-        path.join(dir, "sess-main.jsonl"),
-        `${JSON.stringify({
-          message: {
-            role: "assistant",
-            content: [{ type: "text", text: "existing context" }],
-            timestamp: Date.now(),
-          },
-        })}\n`,
-        "utf-8",
-      );
-      dispatchInboundMessageMock.mockImplementationOnce(async (...args: unknown[]) => {
-        const [params] = args as [
-          {
-            dispatcher: {
-              sendBlockReply: (payload: { text: string; btw: { question: string } }) => boolean;
-              markComplete: () => void;
-              waitForIdle: () => Promise<void>;
-              getQueuedCounts: () => { final: number; block: number; tool: number };
-            };
-          },
-        ];
-        params.dispatcher.sendBlockReply({
-          text: "first chunk",
-          btw: { question: "what changed?" },
-        });
-        params.dispatcher.sendBlockReply({
-          text: "second chunk",
-          btw: { question: "what changed?" },
-        });
-        params.dispatcher.markComplete();
-        await params.dispatcher.waitForIdle();
-        return {
-          queuedFinal: false,
-          counts: params.dispatcher.getQueuedCounts(),
-        };
-      });
-      const sideResultPromise = onceMessage(
-        ws,
-        (o) =>
-          o.type === "event" &&
-          o.event === "chat.side_result" &&
-          o.payload?.kind === "btw" &&
-          o.payload?.runId === "idem-btw-block-1",
-        8000,
-      );
-
-      const res = await rpcReq(ws, "chat.send", {
-        sessionKey: "main",
-        message: "/btw what changed?",
-        idempotencyKey: "idem-btw-block-1",
-      });
-
-      expect(res.ok).toBe(true);
-      await vi.waitFor(() => {
-        expect(dispatchInboundMessageMock).toHaveBeenCalled();
-      });
-      const sideResult = await sideResultPromise;
-      expectRecordFields(sideResult.payload, {
-        kind: "btw",
-        runId: "idem-btw-block-1",
-        question: "what changed?",
-        text: "first chunk\n\nsecond chunk",
-      });
-    });
-  });
-
-  test("chat.history persists assistant image data URLs as managed image blocks", async () => {
-    await withMainSessionStore(async (dir) => {
-      const previousStateDir = process.env.OPENCLAW_STATE_DIR;
-      process.env.OPENCLAW_STATE_DIR = dir;
-      const pngB64 =
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=";
-      dispatchInboundMessageMock.mockImplementationOnce(async (...args: unknown[]) => {
-        const [params] = args as [
-          {
-            dispatcher: {
-              sendFinalReply: (payload: { text?: string; mediaUrls?: string[] }) => boolean;
-              markComplete: () => void;
-              waitForIdle: () => Promise<void>;
-              getQueuedCounts: () => { final: number; block: number; tool: number };
-            };
-          },
-        ];
-        params.dispatcher.sendFinalReply({
-          mediaUrls: [`data:image/png;base64,${pngB64}`],
-        });
-        params.dispatcher.markComplete();
-        await params.dispatcher.waitForIdle();
-        return {
-          queuedFinal: true,
-          counts: params.dispatcher.getQueuedCounts(),
-        };
-      });
-
-      try {
-        const finalPromise = onceMessage(
-          ws,
-          (o) =>
-            o.type === "event" &&
-            o.event === "chat" &&
-            o.payload?.state === "final" &&
-            o.payload?.runId === "idem-managed-image-history",
-          8000,
-        );
-        const res = await rpcReq(ws, "chat.send", {
-          sessionKey: "main",
-          message: "show me an image",
-          idempotencyKey: "idem-managed-image-history",
-        });
-
-        expect(res.ok).toBe(true);
-        expect(res.payload?.runId).toBe("idem-managed-image-history");
-        await finalPromise;
-
-        let assistantMessage: Record<string, unknown> | undefined;
-        await vi.waitFor(async () => {
-          const historyRes = await rpcReq<{ messages?: unknown[] }>(ws, "chat.history", {
-            sessionKey: "main",
-          });
-          expect(historyRes.ok).toBe(true);
-          const messages = historyRes.payload?.messages ?? [];
-          assistantMessage = messages.find(
-            (message): message is Record<string, unknown> =>
-              typeof message === "object" &&
-              message !== null &&
-              (message as { role?: unknown }).role === "assistant",
-          );
-          if (!assistantMessage) {
-            throw new Error("Expected assistant history message");
+      const subscribeRes = await rpcReq(ws, "sessions.subscribe", {});
+      expect(subscribeRes.ok).toBe(true);
+      const rejectDispatch = createDeferred();
+      const releasePersistence = createDeferred();
+      const dispatchStarted = createDeferred();
+      const persistenceEntered = createDeferred();
+      const persistLifecycle = sessionLifecycleState.persistGatewaySessionLifecycleEvent;
+      const persistSpy = vi
+        .spyOn(sessionLifecycleState, "persistGatewaySessionLifecycleEvent")
+        .mockImplementation(async (params) => {
+          if (
+            params.event.runId === "idem-dispatch-error-1" &&
+            params.event.data?.phase === "error"
+          ) {
+            persistenceEntered.resolve();
+            await releasePersistence.promise;
           }
+          return persistLifecycle(params);
         });
-        const assistantContent = (assistantMessage as { content?: unknown[] }).content ?? [];
-        expect(assistantContent).toHaveLength(2);
-        expect(assistantContent[0]).toEqual({ type: "text", text: "Image reply" });
-        const imageBlock = expectRecordFields(assistantContent[1], {
-          type: "image",
-          alt: "Generated image 1",
-          mimeType: "image/png",
-          width: 1,
-          height: 1,
-        });
-        expect(String(imageBlock.url)).toContain("/api/chat/media/outgoing/");
-        expect(String(imageBlock.openUrl)).toContain("/full");
-        const serializedAssistant = JSON.stringify(assistantMessage);
-        expect(serializedAssistant).not.toContain("data:image/png;base64");
-        expect(serializedAssistant).not.toContain(pngB64);
-      } finally {
-        if (previousStateDir == null) {
-          delete process.env.OPENCLAW_STATE_DIR;
-        } else {
-          process.env.OPENCLAW_STATE_DIR = previousStateDir;
-        }
-      }
-    });
-  });
-
-  test("chat.history hides assistant NO_REPLY-only entries and keeps mixed-content assistant entries", async () => {
-    const historyMessages = await loadChatHistoryWithMessages(buildNoReplyHistoryFixture(true));
-    const roleAndText = historyMessages
-      .map((message) => {
-        const role =
-          message &&
-          typeof message === "object" &&
-          typeof (message as { role?: unknown }).role === "string"
-            ? (message as { role: string }).role
-            : "unknown";
-        const text =
-          message &&
-          typeof message === "object" &&
-          typeof (message as { text?: unknown }).text === "string"
-            ? (message as { text: string }).text
-            : (extractFirstTextBlock(message) ?? "");
-        return `${role}:${text}`;
-      })
-      .filter((entry) => entry !== "unknown:");
-
-    expect(roleAndText).toEqual([
-      "user:hello",
-      "assistant:real reply",
-      "assistant:real text field reply",
-      "user:NO_REPLY",
-      "assistant:NO_REPLY",
-    ]);
-  });
-
-  test("chat.history uses the owning agent thinkingDefault for non-default agent sessions", async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-gw-"));
-    try {
-      testState.sessionStorePath = path.join(dir, "sessions.json");
-      testState.agentConfig = {
-        model: { primary: "openai/gpt-5" },
-        thinkingDefault: "low",
-      };
-      testState.agentsConfig = {
-        list: [
-          { id: "main", default: true },
-          { id: "alpha", thinkingDefault: "minimal" },
-        ],
-      };
-      await writeSessionStore({
-        entries: {
-          "agent:alpha:main": {
-            sessionId: "sess-alpha",
-            updatedAt: Date.now(),
-            modelProvider: "openai",
-            model: "gpt-5",
-          },
-        },
-      });
-
-      const historyRes = await rpcReq<{ thinkingLevel?: string }>(ws, "chat.history", {
-        sessionKey: "agent:alpha:main",
-      });
-
-      expect(historyRes.ok).toBe(true);
-      expect(historyRes.payload?.thinkingLevel).toBe("minimal");
-    } finally {
-      testState.agentConfig = undefined;
-      testState.agentsConfig = undefined;
-      testState.sessionStorePath = undefined;
-      await removeTempDir(dir);
-    }
-  });
-
-  test("chat.send does not persist verboseLevel for operator.write callers", async () => {
-    await withGatewayServer(async ({ port }) => {
-      await withMainSessionStore(async () => {
-        let scopedWs: WebSocket | undefined;
-
+      const createSnapshot = gatewayActiveWork.createGatewayActiveWorkSnapshot;
+      const snapshotSpy = vi.spyOn(gatewayActiveWork, "createGatewayActiveWorkSnapshot");
+      const messagePromises: Promise<unknown>[] = [];
+      const sessionChanged = await (async () => {
         try {
-          scopedWs = new WebSocket(`ws://127.0.0.1:${port}`);
-          trackConnectChallengeNonce(scopedWs);
-          await new Promise<void>((resolve) => scopedWs?.once("open", resolve));
-          await connectOk(scopedWs, {
-            scopes: ["operator.write"],
+          dispatchInboundMessageMock.mockImplementationOnce(async () => {
+            dispatchStarted.resolve();
+            await rejectDispatch.promise;
+            throw new Error("provider rejected request");
           });
-
-          const sendRes = await rpcReq(scopedWs, "chat.send", {
+          const errorPromise = waitForChatEvent("idem-dispatch-error-1", "error");
+          messagePromises.push(errorPromise);
+          const sessionChangedPromise = onceMessage(
+            ws,
+            (o) =>
+              o.type === "event" &&
+              o.event === "sessions.changed" &&
+              o.payload?.sessionKey === "agent:main:main" &&
+              o.payload?.status === "failed" &&
+              o.payload?.lastRunId === "idem-dispatch-error-1" &&
+              o.payload?.hasActiveRun === false,
+            8_000,
+          );
+          messagePromises.push(sessionChangedPromise);
+          const res = await rpcReq(ws, "chat.send", {
             sessionKey: "main",
-            message: "/verbose full",
-            idempotencyKey: "idem-write-scope-verbose-no-persist",
+            message: "run: pwd",
+            idempotencyKey: "idem-dispatch-error-1",
           });
-          expect(sendRes.ok).toBe(true);
-
-          const waitRes = await rpcReq(scopedWs, "agent.wait", {
-            runId: "idem-write-scope-verbose-no-persist",
-            timeoutMs: 1_000,
-          });
-          expect(waitRes.ok).toBe(true);
-          expect(waitRes.payload?.status).toBe("ok");
-
-          const raw = await fs.readFile(testState.sessionStorePath!, "utf-8");
-          const stored = JSON.parse(raw) as {
-            "agent:main:main"?: {
-              verboseLevel?: string;
-            };
+          expect(res.ok).toBe(true);
+          await withinTest(dispatchStarted.promise, signal);
+          rejectDispatch.resolve();
+          await withinTest(persistenceEntered.promise, signal);
+          // Begin draining with the failure write already held.
+          markGatewayRestartDraining();
+          const restartInspectors = {
+            getQueueSize: () => 0,
+            getPendingReplies: () => 0,
+            getEmbeddedRuns: () => 0,
+            getCronRuns: () => 0,
+            getBackgroundExecSessions: () => 0,
+            getAgentRuns: () => 0,
+            getAcpRuns: () => 0,
+            getMediaRuns: () => 0,
           };
-          expect(stored["agent:main:main"]?.verboseLevel).toBeUndefined();
+          snapshotSpy.mockImplementationOnce((inspectors, options) =>
+            createSnapshot({ ...inspectors, ...restartInspectors }, options),
+          );
+          expect(createSafeGatewayRestartPreflight()).toMatchObject({
+            safe: false,
+            counts: { rootRequests: 1 },
+          });
+          releasePersistence.resolve();
+          await errorPromise;
+          const changed = await sessionChangedPromise;
+          await withinTest(
+            gatewaySuite.requestExecution.waitForCompletion("idem-dispatch-error-1"),
+            signal,
+          );
+          snapshotSpy.mockImplementationOnce((inspectors, options) =>
+            createSnapshot({ ...inspectors, ...restartInspectors }, options),
+          );
+          expect(createSafeGatewayRestartPreflight().safe).toBe(true);
+          return changed;
         } finally {
-          scopedWs?.close();
+          rejectDispatch.resolve();
+          releasePersistence.resolve();
+          await Promise.allSettled(messagePromises);
+          persistSpy.mockRestore();
+          snapshotSpy.mockRestore();
+          resetGatewayWorkAdmission();
         }
-      });
-    });
-  });
-
-  test("chat.send does not rotate sessions for operator.write reset triggers", async () => {
-    await withGatewayServer(async ({ port }) => {
-      await withMainSessionStore(async () => {
-        let scopedWs: WebSocket | undefined;
-
-        try {
-          scopedWs = new WebSocket(`ws://127.0.0.1:${port}`);
-          trackConnectChallengeNonce(scopedWs);
-          await new Promise<void>((resolve) => scopedWs?.once("open", resolve));
-          await connectOk(scopedWs, {
-            scopes: ["operator.write"],
-          });
-
-          const sendRes = await rpcReq(scopedWs, "chat.send", {
-            sessionKey: "main",
-            message: "/reset",
-            idempotencyKey: "idem-write-scope-reset-no-rotate",
-          });
-          expect(sendRes.ok).toBe(true);
-
-          const waitRes = await rpcReq(scopedWs, "agent.wait", {
-            runId: "idem-write-scope-reset-no-rotate",
-            timeoutMs: 1_000,
-          });
-          expect(waitRes.ok).toBe(true);
-          expect(waitRes.payload?.status).toBe("ok");
-
-          const raw = await fs.readFile(testState.sessionStorePath!, "utf-8");
-          const stored = JSON.parse(raw) as {
-            "agent:main:main"?: {
-              sessionId?: string;
-            };
-          };
-          expect(stored["agent:main:main"]?.sessionId).toBe("sess-main");
-        } finally {
-          scopedWs?.close();
-        }
-      });
-    });
-  });
-
-  test("agent.wait resolves chat.send runs that finish without lifecycle events", async () => {
-    await withMainSessionStore(async () => {
-      const runId = "idem-wait-chat-1";
-      await sendChatAndExpectStarted(runId);
-      await waitForAgentRunOk(runId);
-    });
-  });
-
-  test("agent.wait ignores stale chat dedupe when an agent run with the same runId is in flight", async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-gw-"));
-    let resolveAgentRun: (() => void) | undefined;
-    const blockedAgentRun = new Promise<void>((resolve) => {
-      resolveAgentRun = resolve;
-    });
-    const agentSpy = vi.mocked(agentCommand);
-    agentSpy.mockImplementationOnce(async () => {
-      await blockedAgentRun;
-      return undefined;
-    });
-
-    try {
-      testState.sessionStorePath = path.join(dir, "sessions.json");
-      await writeSessionStore({
-        entries: {
-          main: {
-            sessionId: "sess-main",
-            updatedAt: Date.now(),
-          },
-        },
+      })();
+      expectRecordFields(sessionChanged.payload, {
+        sessionId: "sess-main",
+        status: "failed",
+        lastRunId: "idem-dispatch-error-1",
+        hasActiveRun: false,
       });
 
-      const runId = "idem-wait-chat-vs-agent";
-      await sendChatAndExpectStarted(runId);
-      await waitForAgentRunOk(runId);
-
-      const agentRes = await rpcReq(ws, "agent", {
-        sessionKey: "main",
-        message: "hold this run open",
-        idempotencyKey: runId,
+      const sessionsRes = await rpcReq<{ sessions?: unknown[] }>(ws, "sessions.list", {});
+      expect(sessionsRes.ok).toBe(true);
+      const session = sessionsRes.payload?.sessions?.find(
+        (row) => isRecord(row) && row.key === "agent:main:main",
+      );
+      const actualSession = expectRecordFields(session, {
+        status: "failed",
+        lastRunId: "idem-dispatch-error-1",
+        hasActiveRun: false,
       });
-      expect(agentRes.ok).toBe(true);
-      expect(agentRes.payload?.status).toBe("accepted");
-
-      const waitWhileAgentInFlight = await rpcReq(ws, "agent.wait", {
-        runId,
-        timeoutMs: 40,
-      });
-      expectAgentWaitTimeout(waitWhileAgentInFlight);
-
-      resolveAgentRun?.();
-      await waitForAgentRunOk(runId);
-    } finally {
-      resolveAgentRun?.();
-      testState.sessionStorePath = undefined;
-      await removeTempDir(dir);
-    }
-  });
-
-  test("agent.wait ignores stale agent snapshots while same-runId chat.send is active", async () => {
-    await withMainSessionStore(async () => {
-      const runId = "idem-wait-chat-active-vs-stale-agent";
-      const seedAgentRes = await rpcReq(ws, "agent", {
-        sessionKey: "main",
-        message: "seed stale agent snapshot",
-        idempotencyKey: runId,
-      });
-      expect(seedAgentRes.ok).toBe(true);
-      expect(seedAgentRes.payload?.status).toBe("accepted");
-
-      const seedWaitRes = await rpcReq(ws, "agent.wait", {
-        runId,
-        timeoutMs: 1_000,
-      });
-      expect(seedWaitRes.ok).toBe(true);
-      expect(seedWaitRes.payload?.status).toBe("ok");
-
-      const releaseBlockedReply = mockBlockedChatReply();
-
-      try {
-        await sendChatAndExpectStarted(runId, "hold chat run open");
-
-        const waitWhileChatActive = await rpcReq(ws, "agent.wait", {
-          runId,
-          timeoutMs: 40,
-        });
-        expectAgentWaitTimeout(waitWhileChatActive);
-
-        await abortChatRun(runId);
-      } finally {
-        releaseBlockedReply();
-      }
+      expect(typeof actualSession.startedAt).toBe("number");
+      expect(typeof actualSession.endedAt).toBe("number");
+      expect(typeof actualSession.runtimeMs).toBe("number");
     });
-  });
-
-  test("agent.wait keeps lifecycle wait active while same-runId chat.send is active", async () => {
-    await withMainSessionStore(async () => {
-      const runId = "idem-wait-chat-active-with-agent-lifecycle";
-      const releaseBlockedReply = mockBlockedChatReply();
-
-      try {
-        await sendChatAndExpectStarted(runId, "hold chat run open");
-
-        const waitP = rpcReq(ws, "agent.wait", {
-          runId,
-          timeoutMs: 1_000,
-        });
-
-        await waitForLifecycleWaiter(runId);
-        emitAgentEvent({
-          runId,
-          stream: "lifecycle",
-          data: { phase: "start", startedAt: 1 },
-        });
-        emitAgentEvent({
-          runId,
-          stream: "lifecycle",
-          data: { phase: "end", startedAt: 1, endedAt: 2 },
-        });
-
-        const waitRes = await waitP;
-        expect(waitRes.ok).toBe(true);
-        expect(waitRes.payload?.status).toBe("ok");
-
-        await abortChatRun(runId);
-      } finally {
-        releaseBlockedReply();
-      }
-    });
-  });
-
-  test("agent events include sessionKey and agent.wait covers lifecycle flows", async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-gw-"));
-    testState.sessionStorePath = path.join(dir, "sessions.json");
-    await writeSessionStore({
-      entries: {
-        main: {
-          sessionId: "sess-main",
-          updatedAt: Date.now(),
-          verboseLevel: "off",
-        },
-      },
-    });
-
-    const webchatWs = new WebSocket(`ws://127.0.0.1:${port}`, {
-      headers: { origin: `http://127.0.0.1:${port}` },
-    });
-    trackConnectChallengeNonce(webchatWs);
-    await new Promise<void>((resolve) => webchatWs.once("open", resolve));
-    await connectOk(webchatWs, {
-      client: {
-        id: GATEWAY_CLIENT_NAMES.WEBCHAT,
-        version: "1.0.0",
-        platform: "test",
-        mode: GATEWAY_CLIENT_MODES.WEBCHAT,
-      },
-    });
-
-    try {
-      registerAgentRunContext("run-tool-1", {
-        sessionKey: "main",
-        verboseLevel: "on",
-      });
-
-      {
-        const agentEvtP = onceMessage(
-          webchatWs,
-          (o) => o.type === "event" && o.event === "agent" && o.payload?.runId === "run-tool-1",
-          8000,
-        );
-
-        emitAgentEvent({
-          runId: "run-tool-1",
-          stream: "assistant",
-          data: { text: "hello" },
-        });
-
-        const evt = await agentEvtP;
-        const payload = evt.payload && typeof evt.payload === "object" ? evt.payload : {};
-        expect(payload.sessionKey).toBe("main");
-        expect(payload.stream).toBe("assistant");
-      }
-
-      {
-        const waitP = rpcReq(webchatWs, "agent.wait", {
-          runId: "run-wait-1",
-          timeoutMs: 200,
-        });
-
-        queueMicrotask(() => {
-          emitAgentEvent({
-            runId: "run-wait-1",
-            stream: "lifecycle",
-            data: { phase: "end", startedAt: 200, endedAt: 210 },
-          });
-        });
-
-        const res = await waitP;
-        expectAgentWaitStartedAt(res, 200);
-      }
-
-      {
-        emitAgentEvent({
-          runId: "run-wait-early",
-          stream: "lifecycle",
-          data: { phase: "end", startedAt: 50, endedAt: 55 },
-        });
-
-        const res = await rpcReq(webchatWs, "agent.wait", {
-          runId: "run-wait-early",
-          timeoutMs: 200,
-        });
-        expect(res.ok).toBe(true);
-        expect(res.payload?.status).toBe("ok");
-        expect(res.payload?.startedAt).toBe(50);
-      }
-
-      {
-        const res = await rpcReq(webchatWs, "agent.wait", {
-          runId: "run-wait-3",
-          timeoutMs: 30,
-        });
-        expectAgentWaitTimeout(res);
-      }
-
-      {
-        const waitP = rpcReq(webchatWs, "agent.wait", {
-          runId: "run-wait-err",
-          timeoutMs: 50,
-        });
-
-        queueMicrotask(() => {
-          emitAgentEvent({
-            runId: "run-wait-err",
-            stream: "lifecycle",
-            data: { phase: "error", error: "boom" },
-          });
-        });
-
-        const res = await waitP;
-        expectAgentWaitTimeout(res);
-      }
-
-      {
-        const waitP = rpcReq(webchatWs, "agent.wait", {
-          runId: "run-wait-start",
-          timeoutMs: 200,
-        });
-
-        emitAgentEvent({
-          runId: "run-wait-start",
-          stream: "lifecycle",
-          data: { phase: "start", startedAt: 123 },
-        });
-
-        queueMicrotask(() => {
-          emitAgentEvent({
-            runId: "run-wait-start",
-            stream: "lifecycle",
-            data: { phase: "end", endedAt: 456 },
-          });
-        });
-
-        const res = await waitP;
-        expectAgentWaitStartedAt(res, 123);
-        expect(res.payload?.endedAt).toBe(456);
-      }
-    } finally {
-      webchatWs.close();
-      await removeTempDir(dir);
-      testState.sessionStorePath = undefined;
-    }
   });
 });

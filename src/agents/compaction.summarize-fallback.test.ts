@@ -1,24 +1,17 @@
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { UserMessage } from "@earendil-works/pi-ai";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { summarizeWithFallback } from "./compaction.js";
+import type { ExtensionContext } from "openclaw/plugin-sdk/agent-sessions";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CompactionError } from "../../packages/agent-core/src/harness/types.js";
+import { makeUserMessage } from "../../test/helpers/user-message.js";
+import { summarizeCompactionHistory } from "./compaction.js";
 
-const piCodingAgentMocks = vi.hoisted(() => ({
+const agentSessionMocks = vi.hoisted(() => ({
   generateSummary: vi.fn(),
-  estimateTokens: vi.fn((_message: unknown) => 100),
 }));
 
-vi.mock("@earendil-works/pi-coding-agent", async () => {
-  const actual = await vi.importActual<typeof import("@earendil-works/pi-coding-agent")>(
-    "@earendil-works/pi-coding-agent",
-  );
-  return {
-    ...actual,
-    generateSummary: piCodingAgentMocks.generateSummary,
-    estimateTokens: piCodingAgentMocks.estimateTokens,
-  };
-});
+vi.mock("./sessions/compaction/compaction.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./sessions/compaction/compaction.js")>()),
+  generateSummary: agentSessionMocks.generateSummary,
+}));
 
 const testModel = {
   id: "test",
@@ -28,75 +21,98 @@ const testModel = {
   maxTokens: 8192,
 } as unknown as NonNullable<ExtensionContext["model"]>;
 
-describe("summarizeWithFallback", () => {
+function summarizeHello(signal = new AbortController().signal): Promise<string> {
+  return summarizeCompactionHistory({
+    messages: [makeUserMessage("hello", 1)],
+    model: testModel,
+    apiKey: "test-key", // pragma: allowlist secret
+    signal,
+    reserveTokens: 1000,
+  });
+}
+
+async function finish(assertion: Promise<unknown>, calls: number) {
+  // Observe failures before yielding to the async clock drain.
+  void assertion.catch(() => undefined);
+  await vi.runAllTimersAsync();
+  await assertion;
+  expect(agentSessionMocks.generateSummary).toHaveBeenCalledTimes(calls);
+}
+
+describe("compaction summarization fallback", () => {
   beforeEach(() => {
-    piCodingAgentMocks.generateSummary.mockReset();
-    piCodingAgentMocks.generateSummary.mockRejectedValue(
-      new Error("Summarization failed: fetch failed"),
+    vi.useFakeTimers();
+    agentSessionMocks.generateSummary.mockReset().mockRejectedValue(new Error("fetch failed"));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each([
+    // A provider disconnect can look like caller cancellation without aborting its signal.
+    Object.assign(new Error("This operation was aborted"), { name: "AbortError" }),
+    new CompactionError(
+      "summarization_failed",
+      "Summarization failed: model returned no summary text",
+    ),
+  ])("retries %s and returns the recovered summary without caller cancellation", async (error) => {
+    agentSessionMocks.generateSummary
+      .mockRejectedValueOnce(error)
+      .mockResolvedValueOnce("recovered summary");
+    await finish(expect(summarizeHello()).resolves.toBe("recovered summary"), 2);
+  });
+
+  it("stops retry backoff promptly when the caller aborts mid-sleep", async () => {
+    const controller = new AbortController();
+    agentSessionMocks.generateSummary.mockRejectedValueOnce(new Error("transient rate limit"));
+
+    const startedAt = Date.now();
+    const rejection = expect(summarizeHello(controller.signal)).rejects.toThrow("aborted");
+    setTimeout(() => controller.abort(), 50);
+    await finish(rejection, 1);
+    // Well under the 500ms minimum backoff — the abort interrupted the sleep.
+    expect(Date.now() - startedAt).toBeLessThan(400);
+  });
+
+  it("rethrows the raw error without retrying when the caller already aborted", async () => {
+    const abortErr = Object.assign(new Error("aborted"), { name: "AbortError" });
+    agentSessionMocks.generateSummary.mockRejectedValue(abortErr);
+    const controller = new AbortController();
+    controller.abort();
+
+    await finish(expect(summarizeHello(controller.signal)).rejects.toBe(abortErr), 1);
+  });
+
+  it("does not retry transport timeouts", async () => {
+    const timeoutErr = Object.assign(new Error("request timed out"), { name: "TimeoutError" });
+    agentSessionMocks.generateSummary.mockRejectedValue(timeoutErr);
+
+    await finish(
+      expect(summarizeHello()).rejects.toThrow(
+        "Summarization failed for 1 messages: request timed out",
+      ),
+      1,
     );
-    piCodingAgentMocks.estimateTokens.mockReset();
-    piCodingAgentMocks.estimateTokens.mockImplementation(() => 100);
   });
 
-  it("does not duplicate summarization when no messages were oversized", async () => {
-    const messages: AgentMessage[] = [
-      {
-        role: "user",
-        content: "hello",
-        timestamp: 1,
-      } satisfies UserMessage,
-    ];
-
-    const result = await summarizeWithFallback({
-      messages,
-      model: testModel,
-      apiKey: "test-key", // pragma: allowlist secret
-      signal: new AbortController().signal,
-      reserveTokens: 1000,
-      maxChunkTokens: 50_000,
-      contextWindow: 200_000,
-    });
-
-    expect(result).toContain("Context contained 1 messages");
-    expect(result).toContain("0 oversized");
-    // "fetch failed" is timeout-classed now, so summarizeChunks does not retry it.
-    expect(piCodingAgentMocks.generateSummary).toHaveBeenCalledTimes(1);
+  it("does not replay a deterministic provider rejection", async () => {
+    agentSessionMocks.generateSummary.mockRejectedValue(
+      new Error(
+        '400 {"error":{"code":"401006","type":"invalid_request_error","message":"Unsupported operation"}}',
+      ),
+    );
+    await finish(expect(summarizeHello()).rejects.toThrow("Unsupported operation"), 1);
   });
 
-  it("still attempts partial summarization when oversized messages were excluded", async () => {
-    piCodingAgentMocks.estimateTokens.mockImplementation((message: unknown) => {
-      const content =
-        typeof (message as { content?: unknown }).content === "string"
-          ? (message as { content: string }).content
-          : "";
-      return content.length > 10_000 ? 500_000 : 100;
-    });
+  it("throws CompactionError with the last error after retries are exhausted", async () => {
+    agentSessionMocks.generateSummary.mockRejectedValue(new Error("provider unavailable"));
 
-    const messages: AgentMessage[] = [
-      {
-        role: "user",
-        content: "small",
-        timestamp: 1,
-      } satisfies UserMessage,
-      {
-        role: "user",
-        content: "x".repeat(500_000),
-        timestamp: 2,
-      } satisfies UserMessage,
-    ];
-
-    const result = await summarizeWithFallback({
-      messages,
-      model: testModel,
-      apiKey: "test-key", // pragma: allowlist secret
-      signal: new AbortController().signal,
-      reserveTokens: 1000,
-      maxChunkTokens: 50_000,
-      contextWindow: 200_000,
-    });
-
-    expect(result).toContain("2 messages (1 oversized)");
-    // Full attempt plus distinct partial transcript; timeout-classed failures do not retry.
-    expect(piCodingAgentMocks.generateSummary.mock.calls.length).toBe(2);
+    const promise = summarizeHello();
+    const result = expect(promise).rejects.toBeInstanceOf(CompactionError);
+    const message = expect(promise).rejects.toThrow(
+      "Summarization failed for 1 messages: provider unavailable",
+    );
+    await finish(Promise.all([result, message]), 3);
   });
 });

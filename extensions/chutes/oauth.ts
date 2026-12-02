@@ -1,20 +1,33 @@
-import { randomBytes } from "node:crypto";
-import type { OAuthCredentials } from "@earendil-works/pi-ai";
-import { generatePkceVerifierChallenge, toFormUrlEncoded } from "openclaw/plugin-sdk/provider-auth";
+import { createDeferred } from "openclaw/plugin-sdk/concurrency-runtime";
+import { withTrustedEnvProxyGuardedFetchMode } from "openclaw/plugin-sdk/fetch-runtime";
+import { resolveExpiresAtMsFromDurationSeconds } from "openclaw/plugin-sdk/number-runtime";
 import {
-  parseOAuthCallbackInput,
-  waitForLocalOAuthCallback,
-} from "openclaw/plugin-sdk/provider-auth-runtime";
+  generatePkceVerifierChallenge,
+  ProviderAuthFailure,
+  type OAuthCredential,
+  type ProviderAuthFailureReason,
+} from "openclaw/plugin-sdk/provider-auth";
+import { waitForLocalOAuthCallback } from "openclaw/plugin-sdk/provider-auth-runtime";
+import {
+  assertOkOrThrowProviderError,
+  ProviderHttpError,
+  readProviderJsonResponse,
+} from "openclaw/plugin-sdk/provider-http";
+import {
+  buildOAuthRequestSignal,
+  createOAuthRefreshError,
+  createOAuthRefreshResponseError,
+  generateOAuthState,
+  type OAuthCredentials,
+  type OAuthPrompt,
+} from "openclaw/plugin-sdk/provider-oauth-runtime";
+import { fetchWithSsrFGuard } from "openclaw/plugin-sdk/ssrf-runtime";
 import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 
 const CHUTES_AUTHORIZE_ENDPOINT = "https://api.chutes.ai/idp/authorize";
 const CHUTES_TOKEN_ENDPOINT = "https://api.chutes.ai/idp/token";
 const CHUTES_USERINFO_ENDPOINT = "https://api.chutes.ai/idp/userinfo";
-
-type OAuthPrompt = {
-  message: string;
-  placeholder?: string;
-};
+const CHUTES_OAUTH_REQUEST_TIMEOUT_MS = 30_000;
 
 type ChutesOAuthAppConfig = {
   clientId: string;
@@ -33,203 +46,258 @@ type ChutesStoredOAuth = OAuthCredentials & {
   clientId?: string;
 };
 
-function parseRedirectUri(redirectUri: string): {
-  hostname: string;
-  port: number;
-  pathname: string;
-} {
-  const url = new URL(redirectUri);
-  if (url.protocol !== "http:") {
-    throw new Error(`Chutes OAuth redirect URI must be http:// (got ${redirectUri})`);
+async function requestChutesTokenGrant(params: {
+  body: URLSearchParams;
+  responseLabel: "Chutes token exchange" | "Chutes token refresh";
+  now?: number;
+  signal?: AbortSignal;
+}): Promise<{ access: string; refresh: string | undefined; expires: number }> {
+  const { response, release } = await fetchWithSsrFGuard(
+    withTrustedEnvProxyGuardedFetchMode({
+      url: CHUTES_TOKEN_ENDPOINT,
+      init: {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: params.body,
+      },
+      signal: buildOAuthRequestSignal({
+        timeoutMs: CHUTES_OAUTH_REQUEST_TIMEOUT_MS,
+        ...(params.signal ? { signal: params.signal } : {}),
+      }),
+    }),
+  );
+  try {
+    // Login keeps its bounded, redacted HTTP diagnostic; refresh needs structured
+    // protocol facts before presentation can discard token-consumption evidence.
+    if (params.responseLabel === "Chutes token exchange") {
+      // RFC 6749 section 5.2: 400 is a rejected grant, 401 a rejected client.
+      await assertOkOrThrowProviderError(response, `${params.responseLabel} failed`).catch(
+        (error: unknown) => {
+          if (!(error instanceof ProviderHttpError)) {
+            throw error;
+          }
+          const reason =
+            error.status === 400
+              ? "grant_rejected"
+              : error.status === 401
+                ? "client_misconfigured"
+                : error.status === 429
+                  ? "rate_limited"
+                  : undefined;
+          throw reason
+            ? new ProviderAuthFailure(reason, { retryAfterMs: error.retryAfterMs, cause: error })
+            : error;
+        },
+      );
+    }
+    const data = await readProviderJsonResponse<{
+      error?: unknown;
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+    }>(response, params.responseLabel);
+    if (!response.ok || data.error !== undefined) {
+      throw createOAuthRefreshResponseError(params.responseLabel, response.status, data);
+    }
+    const access = normalizeOptionalString(data.access_token);
+    const expires = resolveExpiresAtMsFromDurationSeconds(data.expires_in, {
+      nowMs: params.now ?? Date.now(),
+      bufferMs: 5 * 60 * 1000,
+      minRemainingMs: 30_000,
+    });
+    if (!access) {
+      throw createOAuthRefreshError(`${params.responseLabel} returned no access_token`, {
+        version: 1,
+        phase: "after-token-response",
+        outcome: "unknown",
+        status: response.status,
+      });
+    }
+    if (expires === undefined) {
+      throw createOAuthRefreshError(`${params.responseLabel} returned invalid expires_in`, {
+        version: 1,
+        phase: "after-token-response",
+        outcome: "unknown",
+        status: response.status,
+      });
+    }
+    const refresh = normalizeOptionalString(data.refresh_token);
+    if (data.refresh_token !== undefined && !refresh) {
+      throw createOAuthRefreshError(`${params.responseLabel} returned invalid refresh_token`, {
+        version: 1,
+        phase: "after-token-response",
+        outcome: "unknown",
+        status: response.status,
+      });
+    }
+    return { access, refresh, expires };
+  } finally {
+    await release();
   }
-  const hostname = url.hostname || "127.0.0.1";
-  if (hostname !== "localhost" && hostname !== "127.0.0.1" && hostname !== "::1") {
-    throw new Error(
-      `Chutes OAuth redirect hostname must be loopback (got ${hostname}). Use http://127.0.0.1:<port>/...`,
-    );
-  }
-  return {
-    hostname,
-    port: url.port ? Number.parseInt(url.port, 10) : 80,
-    pathname: url.pathname || "/",
-  };
-}
-
-function parseManualOAuthInput(
-  input: string,
-  expectedState: string,
-): { code: string; state: string } {
-  const parsed = parseOAuthCallbackInput(input, {
-    invalidInput: "Paste the full redirect URL (must include code + state).",
-    missingState: "Missing 'state' parameter. Paste the full redirect URL.",
-  });
-  if ("error" in parsed) {
-    throw new Error(parsed.error);
-  }
-  if (parsed.state !== expectedState) {
-    throw new Error("OAuth state mismatch - possible CSRF attack. Please retry login.");
-  }
-  return parsed;
-}
-
-function buildAuthorizeUrl(params: {
-  clientId: string;
-  redirectUri: string;
-  scopes: string[];
-  state: string;
-  challenge: string;
-}): string {
-  const qs = new URLSearchParams({
-    client_id: params.clientId,
-    redirect_uri: params.redirectUri,
-    response_type: "code",
-    scope: params.scopes.join(" "),
-    state: params.state,
-    code_challenge: params.challenge,
-    code_challenge_method: "S256",
-  });
-  return `${CHUTES_AUTHORIZE_ENDPOINT}?${qs.toString()}`;
-}
-
-function coerceExpiresAt(expiresInSeconds: number, now: number): number {
-  const value = now + Math.max(0, Math.floor(expiresInSeconds)) * 1000 - 5 * 60 * 1000;
-  return Math.max(value, now + 30_000);
 }
 
 async function fetchChutesUserInfo(params: {
   accessToken: string;
-  fetchFn?: typeof fetch;
+  signal?: AbortSignal;
 }): Promise<ChutesUserInfo | null> {
-  const fetchFn = params.fetchFn ?? fetch;
-  const response = await fetchFn(CHUTES_USERINFO_ENDPOINT, {
-    headers: { Authorization: `Bearer ${params.accessToken}` },
-  });
-  if (!response.ok) {
-    return null;
-  }
-  const data = (await response.json()) as unknown;
-  return data && typeof data === "object" ? (data as ChutesUserInfo) : null;
-}
-
-async function exchangeChutesCodeForTokens(params: {
-  app: ChutesOAuthAppConfig;
-  code: string;
-  codeVerifier: string;
-  fetchFn?: typeof fetch;
-  now?: number;
-}): Promise<ChutesStoredOAuth> {
-  const fetchFn = params.fetchFn ?? fetch;
-  const now = params.now ?? Date.now();
-  const body = new URLSearchParams(
-    toFormUrlEncoded({
-      grant_type: "authorization_code",
-      client_id: params.app.clientId,
-      code: params.code,
-      redirect_uri: params.app.redirectUri,
-      code_verifier: params.codeVerifier,
+  const { response, release } = await fetchWithSsrFGuard(
+    withTrustedEnvProxyGuardedFetchMode({
+      url: CHUTES_USERINFO_ENDPOINT,
+      init: { headers: { Authorization: `Bearer ${params.accessToken}` } },
+      signal: buildOAuthRequestSignal({
+        timeoutMs: CHUTES_OAUTH_REQUEST_TIMEOUT_MS,
+        ...(params.signal ? { signal: params.signal } : {}),
+      }),
     }),
   );
-  if (params.app.clientSecret) {
-    body.set("client_secret", params.app.clientSecret);
+  try {
+    if (!response.ok) {
+      return null;
+    }
+    const data = await readProviderJsonResponse<unknown>(response, "Chutes userinfo");
+    return data && typeof data === "object" ? (data as ChutesUserInfo) : null;
+  } finally {
+    await release();
+  }
+}
+
+/** Refreshes a stored Chutes OAuth credential through the provider token endpoint. */
+export async function refreshChutesOAuthCredential(
+  credential: OAuthCredential,
+): Promise<OAuthCredential> {
+  const refreshToken = normalizeOptionalString(credential.refresh);
+  if (!refreshToken) {
+    throw new ProviderAuthFailure("refresh_rejected", {
+      providerDetail: "This Chutes sign-in has no refresh token.",
+    });
   }
 
-  const response = await fetchFn(CHUTES_TOKEN_ENDPOINT, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body,
+  const clientId = normalizeOptionalString(credential.clientId ?? process.env.CHUTES_CLIENT_ID);
+  if (!clientId) {
+    throw new ProviderAuthFailure("client_misconfigured", {
+      providerDetail: "This Chutes sign-in does not record its OAuth client id.",
+    });
+  }
+  const clientSecret = normalizeOptionalString(process.env.CHUTES_CLIENT_SECRET);
+  const body = new URLSearchParams({
+    grant_type: "refresh_token",
+    client_id: clientId,
+    refresh_token: refreshToken,
   });
-  if (!response.ok) {
-    throw new Error(`Chutes token exchange failed: ${await response.text()}`);
+  if (clientSecret) {
+    body.set("client_secret", clientSecret);
   }
 
-  const data = (await response.json()) as {
-    access_token?: string;
-    refresh_token?: string;
-    expires_in?: number;
+  const token = await requestChutesTokenGrant({
+    body,
+    responseLabel: "Chutes token refresh",
+  });
+
+  return {
+    ...credential,
+    access: token.access,
+    // RFC 6749 section 6 makes replacement refresh tokens optional.
+    refresh: token.refresh ?? refreshToken,
+    expires: token.expires,
+    clientId,
   };
-  const access = normalizeOptionalString(data.access_token);
-  const refresh = normalizeOptionalString(data.refresh_token);
-  if (!access) {
-    throw new Error("Chutes token exchange returned no access_token");
+}
+
+/** Runs Chutes OAuth and returns refreshable stored credentials. */
+export async function loginChutes(params: {
+  app: ChutesOAuthAppConfig;
+  onAuth: (event: { url: string }) => Promise<void>;
+  onPrompt: (prompt: OAuthPrompt, signal?: AbortSignal) => Promise<string>;
+  /** `reason` names a refusal or busy callback port while the sign-in stays open. */
+  onProgress?: (message: string, reason?: ProviderAuthFailureReason) => void;
+  signal?: AbortSignal;
+}): Promise<ChutesStoredOAuth> {
+  const { verifier, challenge } = generatePkceVerifierChallenge();
+  const state = generateOAuthState();
+  const query = new URLSearchParams({
+    client_id: params.app.clientId,
+    redirect_uri: params.app.redirectUri,
+    response_type: "code",
+    scope: params.app.scopes.join(" "),
+    state,
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+  });
+  const url = `${CHUTES_AUTHORIZE_ENDPOINT}?${query}`;
+  const redirectUri = params.app.redirectUri;
+  const redirect = new URL(redirectUri);
+  const linkShown = createDeferred();
+  // The listener binds before the link is shown; the paste step opens once it is. The paste
+  // keeps its field open until the answer fits this sign-in. A redirect that is not a loopback
+  // address leaves only the paste.
+  const callback = waitForLocalOAuthCallback({
+    expectedState: state,
+    timeoutMs: 3 * 60 * 1000,
+    port: redirect.port ? Number.parseInt(redirect.port, 10) : 80,
+    callbackPath: redirect.pathname || "/",
+    redirectUri,
+    successTitle: "Chutes authorization received",
+    hostname: redirect.hostname === "[::1]" ? "::1" : redirect.hostname || "127.0.0.1",
+    onProgress: params.onProgress,
+    ...(params.signal ? { signal: params.signal } : {}),
+    paste: async (pasteSignal) => {
+      await linkShown.promise;
+      return await params.onPrompt({ message: "Paste the redirect URL" }, pasteSignal);
+    },
+  });
+  // A failed link step also ends the paste wait and the listener; its error is reported below.
+  void linkShown.promise.catch(() => undefined);
+  void callback.catch(() => undefined);
+  await params.onAuth({ url }).then(linkShown.resolve, (error: unknown) => {
+    linkShown.reject(error);
+    throw error;
+  });
+  const codeAndState = await callback;
+
+  params.onProgress?.("Exchanging code for tokens...");
+  const app = params.app;
+  const signal = params.signal;
+  const now = Date.now();
+  const body = new URLSearchParams({
+    grant_type: "authorization_code",
+    client_id: app.clientId,
+    code: codeAndState.code,
+    redirect_uri: app.redirectUri,
+    code_verifier: verifier,
+  });
+  if (app.clientSecret) {
+    body.set("client_secret", app.clientSecret);
   }
-  if (!refresh) {
+
+  const token = await requestChutesTokenGrant({
+    body,
+    responseLabel: "Chutes token exchange",
+    now,
+    ...(signal ? { signal } : {}),
+  });
+  if (!token.refresh) {
     throw new Error("Chutes token exchange returned no refresh_token");
   }
 
-  const info = await fetchChutesUserInfo({ accessToken: access, fetchFn });
+  let info: ChutesUserInfo | null = null;
+  try {
+    info = await fetchChutesUserInfo({
+      accessToken: token.access,
+      ...(signal ? { signal } : {}),
+    });
+  } catch (error) {
+    if (signal?.aborted) {
+      throw error;
+    }
+    // Token exchange completes authentication; optional profile enrichment must
+    // not discard issued credentials when userinfo is unavailable or times out.
+  }
   return {
-    access,
-    refresh,
-    expires: coerceExpiresAt(data.expires_in ?? 0, now),
+    access: token.access,
+    refresh: token.refresh,
+    expires: token.expires,
     email: info?.username,
     accountId: info?.sub,
-    clientId: params.app.clientId,
-  } as ChutesStoredOAuth;
-}
-
-export async function loginChutes(params: {
-  app: ChutesOAuthAppConfig;
-  manual?: boolean;
-  timeoutMs?: number;
-  createState?: () => string;
-  onAuth: (event: { url: string }) => Promise<void>;
-  onPrompt: (prompt: OAuthPrompt) => Promise<string>;
-  onProgress?: (message: string) => void;
-  fetchFn?: typeof fetch;
-}): Promise<ChutesStoredOAuth> {
-  const { verifier, challenge } = generatePkceVerifierChallenge();
-  const state = params.createState?.() ?? randomBytes(16).toString("hex");
-  const timeoutMs = params.timeoutMs ?? 3 * 60 * 1000;
-  const url = buildAuthorizeUrl({
-    clientId: params.app.clientId,
-    redirectUri: params.app.redirectUri,
-    scopes: params.app.scopes,
-    state,
-    challenge,
-  });
-
-  let codeAndState: { code: string; state: string };
-  if (params.manual) {
-    await params.onAuth({ url });
-    params.onProgress?.("Waiting for redirect URL...");
-    codeAndState = parseManualOAuthInput(
-      await params.onPrompt({
-        message: "Paste the redirect URL",
-        placeholder: `${params.app.redirectUri}?code=...&state=...`,
-      }),
-      state,
-    );
-  } else {
-    const redirect = parseRedirectUri(params.app.redirectUri);
-    const callback = waitForLocalOAuthCallback({
-      expectedState: state,
-      timeoutMs,
-      port: redirect.port,
-      callbackPath: redirect.pathname,
-      redirectUri: params.app.redirectUri,
-      successTitle: "Chutes OAuth complete",
-      hostname: redirect.hostname,
-      onProgress: params.onProgress,
-    }).catch(async () => {
-      params.onProgress?.("OAuth callback not detected; paste redirect URL...");
-      return parseManualOAuthInput(
-        await params.onPrompt({
-          message: "Paste the redirect URL",
-          placeholder: `${params.app.redirectUri}?code=...&state=...`,
-        }),
-        state,
-      );
-    });
-
-    await params.onAuth({ url });
-    codeAndState = await callback;
-  }
-
-  params.onProgress?.("Exchanging code for tokens...");
-  return await exchangeChutesCodeForTokens({
-    app: params.app,
-    code: codeAndState.code,
-    codeVerifier: verifier,
-    fetchFn: params.fetchFn,
-  });
+    clientId: app.clientId,
+  };
 }

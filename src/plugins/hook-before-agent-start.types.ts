@@ -1,4 +1,5 @@
-// before_model_resolve hook
+import type { ImageContent } from "../llm/types.js";
+
 export type PluginHookBeforeModelResolveAttachment = {
   kind: "image" | "video" | "audio" | "document" | "other";
   mimeType?: string;
@@ -16,19 +17,49 @@ export type PluginHookBeforeModelResolveResult = {
   modelOverride?: string;
   /** Override the provider for this agent run. E.g. "local-provider" */
   providerOverride?: string;
+  /** Replace this run's fallback chain. An empty list disables model fallback. */
+  fallbacksOverride?: string[];
 };
 
-// before_prompt_build hook
+/**
+ * Host-owned session continuity for this turn, as decided by the runtime's session owner.
+ * Reports facts only; it carries no transcript content and grants nothing.
+ */
+export type PluginHookPromptContinuity = {
+  /** `invalidated`: a stored native session binding was discarded for this turn. */
+  state: "fresh" | "resumed" | "invalidated";
+  /** Runtime reason for `invalidated`, e.g. `prompt-tools`, `auth-profile`, `missing-transcript`. */
+  invalidatedReason?: string;
+  /** Prior conversation the host placed in this request: content, an omission notice, or nothing. */
+  history: "included" | "withheld" | "none";
+};
+
 export type PluginHookBeforePromptBuildEvent = {
   prompt: string;
-  /** Session messages prepared for this run. */
+  /** Current request before projection. Empty means no textual request; omission is legacy. */
+  currentUserMessage?: string;
+  /** Stable native admission identity across rebuilds; differs between admitted requests. */
+  currentUserMessageId?: string;
+  /**
+   * Model-context history: fresh array/envelopes per dispatch, shared frozen transcript payloads.
+   * Treat nested content as read-only; strict-mode writes to frozen leaves throw TypeError.
+   * Return result fields to contribute context. Array/envelope edits stay local to this dispatch,
+   * whose handlers share them in priority order; they never update core history.
+   */
   messages: unknown[];
+  /** Authorized phase only, on runtimes that report it. Omitted means unknown. */
+  continuity?: PluginHookPromptContinuity;
 };
 
 export type PluginHookBeforePromptBuildResult = {
   systemPrompt?: string;
   prependContext?: string;
   appendContext?: string;
+  /**
+   * Narrows the tools submitted to the model for this turn.
+   * An empty array disables optional tools; omitted leaves the existing tool policy unchanged.
+   */
+  toolsAllow?: string[];
   /**
    * Prepended to the agent system prompt so providers can cache it (e.g. prompt caching).
    * Use for static plugin guidance instead of prependContext to avoid per-turn token cost.
@@ -41,56 +72,22 @@ export type PluginHookBeforePromptBuildResult = {
   appendSystemContext?: string;
 };
 
-export const PLUGIN_PROMPT_MUTATION_RESULT_FIELDS = [
-  "systemPrompt",
-  "prependContext",
-  "appendContext",
-  "prependSystemContext",
-  "appendSystemContext",
-] as const satisfies readonly (keyof PluginHookBeforePromptBuildResult)[];
-
-type MissingPluginPromptMutationResultFields = Exclude<
-  keyof PluginHookBeforePromptBuildResult,
-  (typeof PLUGIN_PROMPT_MUTATION_RESULT_FIELDS)[number]
->;
-type AssertAllPluginPromptMutationResultFieldsListed =
-  MissingPluginPromptMutationResultFields extends never ? true : never;
-const assertAllPluginPromptMutationResultFieldsListed: AssertAllPluginPromptMutationResultFieldsListed = true;
-void assertAllPluginPromptMutationResultFieldsListed;
-
-/**
- * @deprecated Use before_model_resolve and before_prompt_build.
- *
- * Legacy compatibility hook that combines both phases.
- */
-export type PluginHookBeforeAgentStartEvent = {
+/** Event payload for the before_agent_run gate hook. */
+export type PluginHookBeforeAgentRunEvent = {
+  /** The user's message that triggered this run. */
   prompt: string;
-  runId?: string;
-  /** Optional because legacy hook can run in pre-session phase. */
-  messages?: unknown[];
-};
-
-/** @deprecated Use before_model_resolve and before_prompt_build result types. */
-export type PluginHookBeforeAgentStartResult = PluginHookBeforePromptBuildResult &
-  PluginHookBeforeModelResolveResult;
-
-/** @deprecated Use before_model_resolve override result types. */
-export type PluginHookBeforeAgentStartOverrideResult = Omit<
-  PluginHookBeforeAgentStartResult,
-  keyof PluginHookBeforePromptBuildResult
->;
-
-export const stripPromptMutationFieldsFromLegacyHookResult = (
-  result: PluginHookBeforeAgentStartResult | void,
-): PluginHookBeforeAgentStartOverrideResult | void => {
-  if (!result || typeof result !== "object") {
-    return result;
-  }
-  const remaining: Partial<PluginHookBeforeAgentStartResult> = { ...result };
-  for (const field of PLUGIN_PROMPT_MUTATION_RESULT_FIELDS) {
-    delete remaining[field];
-  }
-  return Object.keys(remaining).length > 0
-    ? (remaining as PluginHookBeforeAgentStartOverrideResult)
-    : undefined;
+  /** Prepared current-turn images, including prompt-local references. Absent on older hosts. */
+  images?: ImageContent[];
+  /** Loaded session history before the current prompt is submitted. */
+  messages: unknown[];
+  /** Active system prompt prepared for this run. */
+  systemPrompt?: string;
+  /** Account identity when available. */
+  accountId?: string;
+  /** Channel the message came from. */
+  channelId?: string;
+  /** Sender identity when available. */
+  senderId?: string;
+  /** Trusted sender identity bit when available. */
+  senderIsOwner?: boolean;
 };

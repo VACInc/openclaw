@@ -17,6 +17,7 @@ export {
   createScheduledEventDiscord,
   resolveEventCoverImage,
   fetchChannelInfoDiscord,
+  fetchGuildInfoDiscord,
   fetchMemberInfoDiscord,
   fetchRoleInfoDiscord,
   fetchVoiceStatusDiscord,
@@ -43,10 +44,14 @@ export { sendMessageDiscord, sendPollDiscord, sendStickerDiscord } from "./send.
 export { sendWebhookMessageDiscord } from "./send.webhook.js";
 export { sendVoiceMessageDiscord } from "./send.voice.js";
 export { sendTypingDiscord } from "./send.typing.js";
+export { resolveDiscordTargetChannelId } from "./send.shared.js";
 export {
   canViewDiscordGuildChannel,
+  canManageGuildRoleDiscord,
+  canManageGuildMemberRoleDiscord,
   fetchChannelPermissionsDiscord,
   hasAllGuildPermissionsDiscord,
+  hasAnyChannelPermissionDiscord,
   hasAnyGuildPermissionDiscord,
   fetchMemberGuildPermissionsDiscord,
 } from "./send.permissions.js";

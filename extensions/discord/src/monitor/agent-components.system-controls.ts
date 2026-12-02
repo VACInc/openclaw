@@ -1,215 +1,185 @@
-import type { APIStringSelectComponent } from "discord-api-types/v10";
-import { ButtonStyle } from "discord-api-types/v10";
-import { logDebug, logError } from "openclaw/plugin-sdk/logging-core";
 import {
-  Button,
-  StringSelectMenu,
-  type ButtonInteraction,
-  type ComponentData,
-  type StringSelectMenuInteraction,
+  ComponentType,
+  type APIComponentInContainer,
+  type APIComponentInMessageActionRow,
+  type APIMessageTopLevelComponent,
+} from "discord-api-types/v10";
+import { agentControlText } from "openclaw/plugin-sdk/interactive-runtime";
+import { logError } from "openclaw/plugin-sdk/logging-core";
+import {
+  isDiscordAgentControlCustomId,
+  parseDiscordAgentButtonCustomId,
+} from "../component-custom-id.js";
+import type {
+  BaseMessageInteractiveComponent,
+  BaseComponentInteraction,
 } from "../internal/discord.js";
-import {
-  AGENT_BUTTON_KEY,
-  AGENT_SELECT_KEY,
-  ackComponentInteraction,
-  ensureAgentComponentInteractionAllowed,
-  parseAgentComponentData,
-  resolveAgentComponentRoute,
-  resolveInteractionContextWithDmAuth,
-  type AgentComponentContext,
-} from "./agent-components-helpers.js";
-import { enqueueSystemEvent } from "./agent-components.deps.runtime.js";
+import { replyUnavailableComponentInteraction } from "./agent-components-context.js";
+import { resolveInteractionCustomId } from "./agent-components-data.js";
+import { resolveAuthorizedComponentInteraction } from "./agent-components-guild-auth.js";
+import { dispatchDiscordComponentEvent } from "./agent-components.dispatch.js";
+import { dispatchPluginDiscordInteractiveEvent } from "./agent-components.plugin-interactive.js";
+import type {
+  AgentComponentContext,
+  AgentComponentMessageInteraction,
+} from "./agent-components.types.js";
 
-export class AgentComponentButton extends Button {
-  override label = AGENT_BUTTON_KEY;
-  customId = `${AGENT_BUTTON_KEY}:seed=1`;
-  override style = ButtonStyle.Primary;
-  private ctx: AgentComponentContext;
+const AGENT_BUTTON_KEY = "agent";
+const AGENT_SELECT_KEY = "agentsel";
 
-  constructor(ctx: AgentComponentContext) {
-    super();
-    this.ctx = ctx;
-  }
+type MessageComponent =
+  | APIMessageTopLevelComponent
+  | APIComponentInContainer
+  | APIComponentInMessageActionRow;
 
-  override async run(interaction: ButtonInteraction, data: ComponentData): Promise<void> {
-    const parsed = parseAgentComponentData(data);
-    if (!parsed) {
-      logError("agent button: failed to parse component data");
-      try {
-        await interaction.reply({
-          content: "This button is no longer valid.",
-          ephemeral: true,
-        });
-      } catch {
-        // Interaction may have expired
+// The tap consumes the agent's controls by disabling them; text, media, links and other
+// controls stay, and the message never becomes empty.
+function withAgentControlsDisabled<T extends MessageComponent>(components: readonly T[]): T[] {
+  return components.map((component): T => {
+    if ("custom_id" in component && isDiscordAgentControlCustomId(component.custom_id)) {
+      return { ...component, disabled: true };
+    }
+    if (component.type === ComponentType.ActionRow) {
+      return { ...component, components: withAgentControlsDisabled(component.components) };
+    }
+    if (component.type === ComponentType.Container) {
+      return { ...component, components: withAgentControlsDisabled(component.components) };
+    }
+    return component;
+  });
+}
+
+// Plugin handlers get the selected option labels, as for registry selects.
+function selectedOptionLabels(
+  components: readonly MessageComponent[],
+  customId: string,
+  values: readonly string[],
+): string[] | undefined {
+  for (const component of components) {
+    if (component.type === ComponentType.StringSelect && component.custom_id === customId) {
+      const labels = new Map(component.options.map((option) => [option.value, option.label]));
+      return values.map((value) => labels.get(value) ?? value);
+    }
+    if (component.type === ComponentType.ActionRow || component.type === ComponentType.Container) {
+      const found = selectedOptionLabels(component.components, customId, values);
+      if (found) {
+        return found;
       }
-      return;
     }
-
-    const { componentId } = parsed;
-
-    const interactionCtx = await resolveInteractionContextWithDmAuth({
-      ctx: this.ctx,
-      interaction,
-      label: "agent button",
-      componentLabel: "button",
-      defer: false,
-    });
-    if (!interactionCtx) {
-      return;
-    }
-    const {
-      channelId,
-      user,
-      username,
-      userId,
-      replyOpts,
-      rawGuildId,
-      isDirectMessage,
-      isGroupDm,
-      memberRoleIds,
-    } = interactionCtx;
-
-    const allowed = await ensureAgentComponentInteractionAllowed({
-      ctx: this.ctx,
-      interaction,
-      channelId,
-      rawGuildId,
-      memberRoleIds,
-      user,
-      replyOpts,
-      componentLabel: "button",
-      unauthorizedReply: "You are not authorized to use this button.",
-    });
-    if (!allowed) {
-      return;
-    }
-    const { parentId } = allowed;
-
-    const route = resolveAgentComponentRoute({
-      ctx: this.ctx,
-      rawGuildId,
-      memberRoleIds,
-      isDirectMessage,
-      isGroupDm,
-      userId,
-      channelId,
-      parentId,
-    });
-
-    const eventText = `[Discord component: ${componentId} clicked by ${username} (${userId})]`;
-
-    logDebug(`agent button: enqueuing event for channel ${channelId}: ${eventText}`);
-
-    enqueueSystemEvent(eventText, {
-      sessionKey: route.sessionKey,
-      contextKey: `discord:agent-button:${channelId}:${componentId}:${userId}`,
-      forceSenderIsOwnerFalse: true,
-      trusted: false,
-    });
-
-    await ackComponentInteraction({ interaction, replyOpts, label: "agent button" });
   }
+  return undefined;
 }
 
-export class AgentSelectMenu extends StringSelectMenu {
-  customId = `${AGENT_SELECT_KEY}:seed=1`;
-  options: APIStringSelectComponent["options"] = [];
-  private ctx: AgentComponentContext;
-
-  constructor(ctx: AgentComponentContext) {
-    super();
-    this.ctx = ctx;
-  }
-
-  override async run(interaction: StringSelectMenuInteraction, data: ComponentData): Promise<void> {
-    const parsed = parseAgentComponentData(data);
-    if (!parsed) {
-      logError("agent select: failed to parse component data");
-      try {
-        await interaction.reply({
-          content: "This select menu is no longer valid.",
-          ephemeral: true,
-        });
-      } catch {
-        // Interaction may have expired
-      }
-      return;
-    }
-
-    const { componentId } = parsed;
-
-    const interactionCtx = await resolveInteractionContextWithDmAuth({
-      ctx: this.ctx,
+/** A stateless agent control: the marked value travels with the tap, so it never expires. */
+async function runAgentControlInteraction(params: {
+  ctx: AgentComponentContext;
+  interaction: AgentComponentMessageInteraction;
+  kind: "button" | "select";
+  value: string | undefined;
+  reusable?: boolean;
+}): Promise<void> {
+  const { interaction, kind, value } = params;
+  const label = `discord agent ${kind}`;
+  const componentLabel = kind === "button" ? "button" : "select menu";
+  const eventText = agentControlText(value);
+  if (!value || !eventText) {
+    logError(`${label}: failed to parse component data`);
+    await replyUnavailableComponentInteraction(
       interaction,
-      label: "agent select",
-      componentLabel: "select menu",
-      defer: false,
-    });
-    if (!interactionCtx) {
-      return;
-    }
-    const {
-      channelId,
-      user,
-      username,
-      userId,
-      replyOpts,
-      rawGuildId,
-      isDirectMessage,
-      isGroupDm,
-      memberRoleIds,
-    } = interactionCtx;
-
-    const allowed = await ensureAgentComponentInteractionAllowed({
-      ctx: this.ctx,
-      interaction,
-      channelId,
-      rawGuildId,
-      memberRoleIds,
-      user,
-      replyOpts,
-      componentLabel: "select",
-      unauthorizedReply: "You are not authorized to use this select menu.",
-    });
-    if (!allowed) {
-      return;
-    }
-    const { parentId } = allowed;
-
-    const values = interaction.values ?? [];
-    const valuesText = values.length > 0 ? ` (selected: ${values.join(", ")})` : "";
-
-    const route = resolveAgentComponentRoute({
-      ctx: this.ctx,
-      rawGuildId,
-      memberRoleIds,
-      isDirectMessage,
-      isGroupDm,
-      userId,
-      channelId,
-      parentId,
-    });
-
-    const eventText = `[Discord select menu: ${componentId} interacted by ${username} (${userId})${valuesText}]`;
-
-    logDebug(`agent select: enqueuing event for channel ${channelId}: ${eventText}`);
-
-    enqueueSystemEvent(eventText, {
-      sessionKey: route.sessionKey,
-      contextKey: `discord:agent-select:${channelId}:${componentId}:${userId}`,
-      forceSenderIsOwnerFalse: true,
-      trusted: false,
-    });
-
-    await ackComponentInteraction({ interaction, replyOpts, label: "agent select" });
+      `This ${componentLabel} is no longer valid.`,
+    );
+    return;
   }
+  const authorized = await resolveAuthorizedComponentInteraction({
+    ctx: params.ctx,
+    interaction,
+    label,
+    componentLabel,
+    unauthorizedReply: `You are not authorized to use this ${componentLabel}.`,
+  });
+  if (!authorized) {
+    return;
+  }
+  const messageId = interaction.message?.id;
+  const components = interaction.rawData.message?.components ?? [];
+  // Consume before any handler runs, so a plugin-handled tap is single use too.
+  let consumed = false;
+  if (!params.reusable) {
+    try {
+      await interaction.update({ components: withAgentControlsDisabled(components) });
+      consumed = true;
+    } catch (err) {
+      logError(`${label}: failed to consume the controls: ${String(err)}`);
+    }
+  }
+  const pluginDispatch = await dispatchPluginDiscordInteractiveEvent({
+    ...authorized,
+    interaction,
+    isAuthorizedSender: authorized.commandAuthorized,
+    data: value,
+    kind,
+    values:
+      kind === "select"
+        ? selectedOptionLabels(
+            components,
+            resolveInteractionCustomId(interaction) ?? "",
+            interaction.values,
+          )
+        : undefined,
+    messageId,
+    sourceAnswered: consumed,
+  });
+  if (pluginDispatch === "handled") {
+    return;
+  }
+  if (!consumed) {
+    try {
+      await interaction.acknowledge();
+    } catch (err) {
+      logError(`${label}: failed to answer the interaction: ${String(err)}`);
+    }
+  }
+  // The conversation's session owns the tap, as if the user had typed the value.
+  await dispatchDiscordComponentEvent({
+    ...authorized,
+    interaction,
+    eventText,
+    replyToId: messageId,
+  });
 }
 
-export function createAgentComponentButton(ctx: AgentComponentContext): Button {
-  return new AgentComponentButton(ctx);
+export function createAgentComponentButton(
+  ctx: AgentComponentContext,
+): BaseMessageInteractiveComponent {
+  return {
+    type: ComponentType.Button,
+    customId: `${AGENT_BUTTON_KEY}:seed=1`,
+
+    async run(interaction: BaseComponentInteraction): Promise<void> {
+      const parsed = parseDiscordAgentButtonCustomId(resolveInteractionCustomId(interaction));
+      await runAgentControlInteraction({
+        ctx,
+        interaction,
+        kind: "button",
+        value: parsed?.value,
+        reusable: parsed?.reusable,
+      });
+    },
+  };
 }
 
-export function createAgentSelectMenu(ctx: AgentComponentContext): StringSelectMenu {
-  return new AgentSelectMenu(ctx);
+export function createAgentSelectMenu(ctx: AgentComponentContext): BaseMessageInteractiveComponent {
+  return {
+    type: ComponentType.StringSelect,
+    customId: `${AGENT_SELECT_KEY}:seed=1`,
+
+    async run(interaction: BaseComponentInteraction): Promise<void> {
+      await runAgentControlInteraction({
+        ctx,
+        interaction,
+        kind: "select",
+        value: interaction.values.length === 1 ? interaction.values[0] : undefined,
+      });
+    },
+  };
 }

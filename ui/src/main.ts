@@ -1,25 +1,38 @@
 import "./styles.css";
-import "./ui/app.ts";
+import "./styles/settings-native-controls.css";
+import "./styles/checkbox.css";
+import { unsupportedControlUiBrowser } from "./app/boot-capabilities.ts";
+import { prepareApplicationStartup } from "./app/bootstrap-connection.ts";
+import { initializeControlUiDocumentHead } from "./app/control-ui-document-head.ts";
+import { startEarlyApplicationGateway } from "./app/early-gateway.ts";
+import { openClawIdDocumentConfig } from "./app/openclaw-id-document.ts";
+import { OPENCLAW_ID_CALLBACK_PATH } from "./lib/openclaw-id/callback-contract.ts";
 
-type ViteImportMeta = ImportMeta & {
-  readonly env?: {
-    readonly PROD?: boolean;
-  };
-};
-
-declare const __OPENCLAW_CONTROL_UI_BUILD_ID__: string | undefined;
-
-const isProd = (import.meta as ViteImportMeta).env?.PROD === true;
-
-if (isProd && "serviceWorker" in navigator) {
-  const swUrl = new URL("./sw.js", window.location.href);
-  swUrl.searchParams.set("v", __OPENCLAW_CONTROL_UI_BUILD_ID__ || "dev");
-  void navigator.serviceWorker.register(swUrl, { updateViaCache: "none" });
-} else if (!isProd && "serviceWorker" in navigator) {
-  // Unregister any leftover dev SW to avoid stale cache issues.
-  void navigator.serviceWorker.getRegistrations().then((registrations) => {
-    for (const r of registrations) {
-      void r.unregister();
-    }
-  });
+// The OpenClaw ID sign-in popup returns to the SPA document; it only hands the
+// code back to the tab that opened it and never starts the application.
+const openclawIdDocument = openClawIdDocumentConfig();
+if (
+  openclawIdDocument &&
+  window.location.pathname.replace(/\/+$/, "") ===
+    `${openclawIdDocument.basePath.replace(/\/+$/, "")}${OPENCLAW_ID_CALLBACK_PATH}`
+) {
+  void import("./lib/openclaw-id/sign-in-callback.ts").then((callback) =>
+    callback.finishOpenClawIdCallback(),
+  );
+} else if (!unsupportedControlUiBrowser) {
+  const initial = prepareApplicationStartup();
+  initializeControlUiDocumentHead();
+  const early = startEarlyApplicationGateway(initial);
+  // Keep transport first; the scoped read and validation overlap the application graph.
+  initial.prewarmChatSnapshot();
+  // Route hints fetch the renderer while the challenge/signature is pending.
+  // Cold chat evaluation overlaps the reply; New and admitted cached views
+  // must not wait for a challenge from an unreachable Gateway.
+  void (
+    early?.credentials && !early.credentials.hasWarmBoot
+      ? early.transport.client.initialConnectSent
+      : Promise.resolve()
+  )
+    .then(() => import("./main.runtime.ts"))
+    .then(({ startControlUi }) => startControlUi(initial, early));
 }

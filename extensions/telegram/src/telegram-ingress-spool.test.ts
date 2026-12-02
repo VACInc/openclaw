@@ -1,262 +1,335 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { createPluginRuntimeMock } from "openclaw/plugin-sdk/channel-test-helpers";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
 import {
-  claimTelegramSpooledUpdate,
-  deleteTelegramSpooledUpdate,
-  failTelegramSpooledUpdateClaim,
-  isTelegramSpooledUpdateClaimOwnedByOtherLiveProcess,
-  listTelegramSpooledUpdateClaims,
-  listTelegramSpooledUpdates,
-  recoverStaleTelegramSpooledUpdateClaims,
-  releaseTelegramSpooledUpdateClaim,
-  TELEGRAM_SPOOLED_UPDATE_PROCESSING_STALE_MS,
-  writeTelegramSpooledUpdate,
-} from "./telegram-ingress-spool.js";
+  closeOpenClawStateDatabaseForTest,
+  createChannelIngressQueueForTests as createChannelIngressQueue,
+  createPluginStateKeyedStoreForTests,
+  createPluginStateSyncKeyedStoreForTests,
+} from "openclaw/plugin-sdk/plugin-state-test-runtime";
+import { closeOpenClawStateDatabaseAsync } from "openclaw/plugin-sdk/sqlite-runtime-testing";
+import { describe, expect, it, vi } from "vitest";
+import { beginTelegramPollRegistration } from "./poll-answer-context.js";
+import { recordTelegramPollRegistryEntry } from "./poll-registry.js";
+import { setTelegramRuntime } from "./runtime.js";
+import { clearTelegramRuntimeForTest } from "./runtime.test-support.js";
+import { createTelegramIngressMonitor } from "./telegram-ingress-drain.js";
+import { openTelegramIngressQueue, resolveTelegramUpdateId } from "./telegram-ingress-spool.js";
+import { getPreparedTelegramWidgetQuery } from "./widgets/widget-query-context.js";
+import { recordTelegramSentWidget } from "./widgets/widget-store.js";
 
-async function withTempSpool<T>(fn: (spoolDir: string) => Promise<T>): Promise<T> {
-  const spoolDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
+async function withTempState<T>(fn: (stateDir: string) => Promise<T>): Promise<T> {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-tg-spool-"));
+  setTelegramRuntime({
+    channel: { inbound: { ingress: createPluginRuntimeMock().channel.inbound.ingress } },
+    state: {
+      resolveStateDir: () => stateDir,
+      openKeyedStoreV2: <StoreValue>(
+        options: Parameters<typeof createPluginStateKeyedStoreForTests<StoreValue>>[1],
+      ) =>
+        createPluginStateKeyedStoreForTests<StoreValue>("telegram", options).withCurrent({
+          assertCurrent: () => {},
+        }),
+      openSyncKeyedStore: <StoreValue>(
+        options: Parameters<typeof createPluginStateSyncKeyedStoreForTests<StoreValue>>[1],
+      ) => createPluginStateSyncKeyedStoreForTests<StoreValue>("telegram", options),
+      openChannelIngressQueue: (
+        options?: Omit<Parameters<typeof createChannelIngressQueue>[0], "channelId">,
+      ) => createChannelIngressQueue({ ...options, channelId: "telegram" }),
+    },
+  } as never);
   try {
-    return await fn(spoolDir);
+    return await fn(stateDir);
   } finally {
-    await fs.rm(spoolDir, { recursive: true, force: true });
+    clearTelegramRuntimeForTest();
+    await closeOpenClawStateDatabaseAsync();
+    closeOpenClawStateDatabaseForTest();
+    await fs.rm(stateDir, { recursive: true, force: true });
   }
 }
 
-describe("Telegram ingress spool", () => {
-  it("persists updates durably in update_id order and deletes handled entries", async () => {
-    await withTempSpool(async (spoolDir) => {
-      await writeTelegramSpooledUpdate({
-        spoolDir,
-        update: { update_id: 11, message: { text: "second" } },
-        now: 2,
-      });
-      await writeTelegramSpooledUpdate({
-        spoolDir,
-        update: { update_id: 10, message: { text: "first" } },
-        now: 1,
-      });
-
-      const updates = await listTelegramSpooledUpdates({ spoolDir });
-
-      expect(updates.map((update) => update.updateId)).toEqual([10, 11]);
-      expect(updates.map((update) => update.receivedAt)).toEqual([1, 2]);
-      expect(updates[0]?.update).toEqual({ update_id: 10, message: { text: "first" } });
-
-      if (!updates[0]) {
-        throw new Error("Expected a spooled update");
+const chat = {
+  id: -100123,
+  type: "supergroup" as const,
+  title: "Reviewers",
+  is_forum: true as const,
+};
+const sender = { id: 111, first_name: "Ada" };
+function pollEntry(pollId: string) {
+  return {
+    pollId,
+    chat,
+    messageId: 40,
+    threadSpec: { scope: "forum" as const, id: 99 },
+    question: "Ready?",
+    options: ["Yes", "No"],
+  };
+}
+function vote(pollId: string) {
+  return { update_id: 9, poll_answer: { poll_id: pollId, option_ids: [0], user: sender } };
+}
+function message(updateId: number, topic: number) {
+  return {
+    update_id: updateId,
+    message: {
+      chat,
+      from: sender,
+      is_topic_message: true,
+      message_id: updateId + 31,
+      message_thread_id: topic,
+      text: "after vote",
+    },
+  };
+}
+function createMonitor(stateDir: string, voteReleased?: Promise<void>) {
+  const dispatchOrder: number[] = [];
+  const onError = vi.fn();
+  const queue = openTelegramIngressQueue({ accountId: "acct", stateDir });
+  const monitor = createTelegramIngressMonitor({
+    queue,
+    getConfig: () => ({ channels: { telegram: { groupPolicy: "open" } } }) as OpenClawConfig,
+    accountId: "acct",
+    ...(voteReleased ? { onError } : {}),
+    dispatch: async (update) => {
+      const updateId = resolveTelegramUpdateId(update);
+      if (updateId === null) {
+        throw new Error("Expected update id");
       }
-      await deleteTelegramSpooledUpdate(updates[0]);
+      dispatchOrder.push(updateId);
+      if (updateId === 9 && voteReleased) {
+        await voteReleased;
+      }
+      return { kind: "completed" };
+    },
+  });
+  return { dispatchOrder, onError, queue, monitor };
+}
 
-      expect(
-        (await listTelegramSpooledUpdates({ spoolDir })).map((update) => update.updateId),
-      ).toEqual([11]);
+describe("telegram ingress spool ordering", () => {
+  it("keeps a poll vote ahead of a later message from the same topic", async () => {
+    await withTempState(async (stateDir) => {
+      await recordTelegramPollRegistryEntry({
+        accountId: "acct",
+        ...pollEntry("poll-topic-order"),
+      });
+      const { promise: voteReleased, resolve: releaseVote } = createDeferred<void>();
+      const { dispatchOrder, onError, queue, monitor } = createMonitor(stateDir, voteReleased);
+
+      monitor.start();
+      try {
+        await monitor.waitForIdle();
+        const admissions = await Promise.all([
+          monitor.admit(vote("poll-topic-order")),
+          monitor.admit(message(10, 99)),
+        ]);
+        expect(admissions.map((result) => result.kind)).toEqual(["durable", "durable"]);
+        await monitor.waitForPumpIdle();
+        await vi.waitFor(() => expect(dispatchOrder).toEqual([9]));
+        expect(onError).not.toHaveBeenCalled();
+        expect(await queue.listClaims()).toEqual([
+          expect.objectContaining({
+            id: "0000000000000009",
+            laneKey: "telegram:-100123:topic:99",
+            payload: expect.objectContaining({
+              preparedPollAnswer: {
+                entry: expect.objectContaining({ threadSpec: { scope: "forum", id: 99 } }),
+              },
+            }),
+          }),
+        ]);
+        expect(await queue.listPending({ limit: "all" })).toMatchObject([
+          { id: "0000000000000010", laneKey: "telegram:-100123:topic:99" },
+        ]);
+        releaseVote();
+        await monitor.waitForIdle();
+        expect(dispatchOrder).toEqual([9, 10]);
+      } finally {
+        releaseVote();
+        await monitor.stop();
+      }
     });
   });
 
-  it("claims active updates so they are hidden from pending drain lists", async () => {
-    await withTempSpool(async (spoolDir) => {
-      await writeTelegramSpooledUpdate({
-        spoolDir,
-        update: { update_id: 20, message: { text: "active" } },
-      });
-      const update = (await listTelegramSpooledUpdates({ spoolDir }))[0];
-      if (!update) {
-        throw new Error("Expected a spooled update");
+  it("fences a pending poll vote to its topic without blocking unrelated admission", async () => {
+    await withTempState(async (stateDir) => {
+      const entry = pollEntry("poll-pending-topic");
+      const { dispatchOrder, queue, monitor } = createMonitor(stateDir);
+      const registration = beginTelegramPollRegistration({ accountId: "acct", entry });
+
+      try {
+        monitor.start();
+        await monitor.waitForIdle();
+        const admissions = await Promise.all([
+          monitor.admit(vote(entry.pollId)),
+          monitor.admit(message(10, 100)),
+          monitor.admit(message(11, 99)),
+        ]);
+        expect(admissions.map(({ kind }) => kind)).toEqual(["durable", "durable", "durable"]);
+        await vi.waitFor(() => expect(dispatchOrder).toEqual([10]));
+        expect(await queue.listClaims()).toMatchObject([{ laneKey: "telegram:-100123:topic:99" }]);
+
+        registration.complete(entry);
+        await monitor.waitForIdle();
+        expect(dispatchOrder).toContain(9);
+        expect(dispatchOrder.indexOf(9)).toBeLessThan(dispatchOrder.indexOf(11));
+      } finally {
+        // Release pending delivery before waiting for the monitor to stop.
+        registration.complete(null);
+        await monitor.stop();
       }
-
-      const claimed = await claimTelegramSpooledUpdate(update);
-
-      expect(claimed?.updateId).toBe(20);
-      expect(claimed?.path.endsWith(".json.processing")).toBe(true);
-      expect(await listTelegramSpooledUpdates({ spoolDir })).toEqual([]);
-      expect(
-        (await listTelegramSpooledUpdateClaims({ spoolDir })).map((claim) => claim.updateId),
-      ).toEqual([20]);
-
-      await writeTelegramSpooledUpdate({
-        spoolDir,
-        update: { update_id: 20, message: { text: "duplicate" } },
-      });
-      expect(await listTelegramSpooledUpdates({ spoolDir })).toEqual([]);
-
-      if (!claimed) {
-        throw new Error("Expected a claimed update");
-      }
-      await fs.writeFile(claimed.pendingPath, "duplicate pending race", { mode: 0o600 });
-      await deleteTelegramSpooledUpdate(claimed);
-      expect(await fs.readdir(spoolDir)).toEqual([]);
     });
   });
-
-  it("releases failed claims back to the pending spool", async () => {
-    await withTempSpool(async (spoolDir) => {
-      await writeTelegramSpooledUpdate({
-        spoolDir,
-        update: { update_id: 30, message: { text: "retry me" } },
+  it("keeps a widget tap ahead of a later message in the widget's private topic", async () => {
+    await withTempState(async (stateDir) => {
+      const dm = { id: 7, type: "private" as const, first_name: "Ada" };
+      await recordTelegramSentWidget({
+        accountId: "acct",
+        chatId: "7",
+        messageId: 50,
+        widget: { name: "vote", title: "Vote", sourceHash: "h", messageThreadId: 42 },
       });
-      const update = (await listTelegramSpooledUpdates({ spoolDir }))[0];
-      if (!update) {
-        throw new Error("Expected a spooled update");
-      }
-      const claimed = await claimTelegramSpooledUpdate(update);
-      if (!claimed) {
-        throw new Error("Expected a claimed update");
-      }
-
-      await releaseTelegramSpooledUpdateClaim(claimed);
-
-      const updates = await listTelegramSpooledUpdates({ spoolDir });
-      expect(updates.map((entry) => entry.updateId)).toEqual([30]);
-      expect(updates[0]?.path.endsWith(".json")).toBe(true);
-    });
-  });
-
-  it("marks timed out claims failed without requeueing them", async () => {
-    await withTempSpool(async (spoolDir) => {
-      await writeTelegramSpooledUpdate({
-        spoolDir,
-        update: { update_id: 32, message: { text: "poison" } },
-      });
-      const update = (await listTelegramSpooledUpdates({ spoolDir }))[0];
-      if (!update) {
-        throw new Error("Expected a spooled update");
-      }
-      const claimed = await claimTelegramSpooledUpdate(update);
-      if (!claimed) {
-        throw new Error("Expected a claimed update");
-      }
-
-      await expect(
-        failTelegramSpooledUpdateClaim({
-          update: claimed,
-          reason: "handler-timeout",
-          message: "timed out",
-          now: 123,
-        }),
-      ).resolves.toBe(true);
-
-      expect(await listTelegramSpooledUpdates({ spoolDir })).toEqual([]);
-      expect(await listTelegramSpooledUpdateClaims({ spoolDir })).toEqual([]);
-      const entries = await fs.readdir(spoolDir);
-      expect(entries).toEqual(["0000000000000032.json.failed"]);
-      const failed = JSON.parse(
-        await fs.readFile(path.join(spoolDir, "0000000000000032.json.failed"), "utf8"),
-      ) as {
-        update?: unknown;
-        claim?: unknown;
-        failure?: { reason?: string; message?: string; failedAt?: number };
-      };
-      expect(failed.update).toBeUndefined();
-      expect(failed.claim).toBeUndefined();
-      expect(failed.failure).toEqual({
-        reason: "handler-timeout",
-        message: "timed out",
-        failedAt: 123,
-      });
-
-      await writeTelegramSpooledUpdate({
-        spoolDir,
-        update: { update_id: 32, message: { text: "redelivered poison" } },
-      });
-      expect(await listTelegramSpooledUpdates({ spoolDir })).toEqual([]);
-      expect(await fs.readdir(spoolDir)).toEqual(["0000000000000032.json.failed"]);
-
-      const leakedProcessingPath = path.join(spoolDir, "0000000000000032.json.processing");
-      await fs.writeFile(
-        leakedProcessingPath,
-        `${JSON.stringify({
-          version: 1,
-          updateId: 32,
-          receivedAt: 100,
-          update: { update_id: 32, message: { text: "crashed poison claim" } },
-        })}\n`,
-        { mode: 0o600 },
-      );
-      const staleTime = new Date(Date.now() - TELEGRAM_SPOOLED_UPDATE_PROCESSING_STALE_MS - 1);
-      await fs.utimes(leakedProcessingPath, staleTime, staleTime);
-
-      await expect(recoverStaleTelegramSpooledUpdateClaims({ spoolDir })).resolves.toBe(0);
-      expect(await listTelegramSpooledUpdates({ spoolDir })).toEqual([]);
-      expect(await listTelegramSpooledUpdateClaims({ spoolDir })).toEqual([]);
-      expect(await fs.readdir(spoolDir)).toEqual(["0000000000000032.json.failed"]);
-    });
-  });
-
-  it("does not claim an update after the pending file is gone", async () => {
-    await withTempSpool(async (spoolDir) => {
-      await writeTelegramSpooledUpdate({
-        spoolDir,
-        update: { update_id: 35, message: { text: "already handled" } },
-      });
-      const update = (await listTelegramSpooledUpdates({ spoolDir }))[0];
-      if (!update) {
-        throw new Error("Expected a spooled update");
-      }
-      await deleteTelegramSpooledUpdate(update);
-
-      await expect(claimTelegramSpooledUpdate(update)).resolves.toBeNull();
-      expect(await fs.readdir(spoolDir)).toEqual([]);
-    });
-  });
-
-  it("recovers stale processing claims without replaying fresh claims", async () => {
-    await withTempSpool(async (spoolDir) => {
-      await writeTelegramSpooledUpdate({
-        spoolDir,
-        update: { update_id: 40, message: { text: "fresh" } },
-      });
-      await writeTelegramSpooledUpdate({
-        spoolDir,
-        update: { update_id: 41, message: { text: "stale" } },
-      });
-      const updates = await listTelegramSpooledUpdates({ spoolDir });
-      const fresh = updates.find((update) => update.updateId === 40);
-      const stale = updates.find((update) => update.updateId === 41);
-      if (!fresh || !stale) {
-        throw new Error("Expected spooled updates");
-      }
-      const claimedFresh = await claimTelegramSpooledUpdate(fresh);
-      const claimedStale = await claimTelegramSpooledUpdate(stale);
-      if (!claimedFresh || !claimedStale) {
-        throw new Error("Expected claimed updates");
-      }
-      const now = Date.now();
-      const oldClaimTime = new Date(now - TELEGRAM_SPOOLED_UPDATE_PROCESSING_STALE_MS - 1);
-      await fs.utimes(claimedStale.path, oldClaimTime, oldClaimTime);
-
-      const recovered = await recoverStaleTelegramSpooledUpdateClaims({
-        spoolDir,
-        now,
-      });
-
-      expect(recovered).toBe(1);
-      expect(
-        (await listTelegramSpooledUpdates({ spoolDir })).map((update) => update.updateId),
-      ).toEqual([41]);
-      expect((await fs.readdir(spoolDir)).toSorted()).toEqual([
-        "0000000000000040.json.processing",
-        "0000000000000041.json",
-      ]);
-    });
-  });
-
-  it("does not treat stale claims with reused pids as live-owned", () => {
-    const now = Date.now();
-    expect(
-      isTelegramSpooledUpdateClaimOwnedByOtherLiveProcess({
-        updateId: 50,
-        path: path.join(os.tmpdir(), "50.json.processing"),
-        pendingPath: path.join(os.tmpdir(), "50.json"),
-        update: { update_id: 50 },
-        receivedAt: now,
-        claim: {
-          processId: "other-process",
-          processPid: process.pid,
-          claimedAt: now - TELEGRAM_SPOOLED_UPDATE_PROCESSING_STALE_MS - 1,
+      const { promise: tapReleased, resolve: releaseTap } = createDeferred<void>();
+      const dispatchOrder: number[] = [];
+      const queue = openTelegramIngressQueue({ accountId: "acct", stateDir });
+      const monitor = createTelegramIngressMonitor({
+        queue,
+        getConfig: () => ({}) as OpenClawConfig,
+        accountId: "acct",
+        botInfo: { id: 1, is_bot: true, first_name: "Bot", has_topics_enabled: true } as never,
+        dispatch: async (update) => {
+          const updateId = resolveTelegramUpdateId(update);
+          dispatchOrder.push(updateId ?? -1);
+          if (updateId === 20) {
+            await tapReleased;
+          }
+          return { kind: "completed" };
         },
-      }),
-    ).toBe(false);
+      });
+      monitor.start();
+      try {
+        await monitor.waitForIdle();
+        await monitor.admit({
+          update_id: 20,
+          widget_query: {
+            id: "q20",
+            from: sender,
+            chat: dm,
+            message_id: 50,
+            chat_instance: "1",
+            data: "vote:v",
+          },
+        });
+        await monitor.admit({
+          update_id: 21,
+          message: {
+            chat: dm,
+            from: sender,
+            message_id: 60,
+            message_thread_id: 42,
+            is_topic_message: true,
+            date: 0,
+            text: "/new",
+          },
+        });
+        await vi.waitFor(() => expect(dispatchOrder).toEqual([20]));
+        expect(await queue.listClaims()).toEqual([
+          expect.objectContaining({
+            laneKey: "telegram:7:topic:42",
+            payload: expect.objectContaining({ preparedWidgetQuery: { messageThreadId: 42 } }),
+          }),
+        ]);
+        expect(await queue.listPending({ limit: "all" })).toMatchObject([
+          { id: "0000000000000021", laneKey: "telegram:7:topic:42" },
+        ]);
+        releaseTap();
+        await monitor.waitForIdle();
+        expect(dispatchOrder).toEqual([20, 21]);
+      } finally {
+        releaseTap();
+        await monitor.stop();
+      }
+    });
+  });
+  it("restores a queued widget tap's topic from the spool after a restart", async () => {
+    await withTempState(async (stateDir) => {
+      const dm = { id: 7, type: "private" as const, first_name: "Ada" };
+      const widget = { name: "vote", title: "Vote", sourceHash: "h" };
+      await recordTelegramSentWidget({
+        accountId: "acct",
+        chatId: "7",
+        messageId: 50,
+        widget: { ...widget, messageThreadId: 42 },
+      });
+      const botInfo = { id: 1, is_bot: true, first_name: "Bot", has_topics_enabled: true } as never;
+      const startMonitor = (
+        dispatch: Parameters<typeof createTelegramIngressMonitor>[0]["dispatch"],
+      ) =>
+        createTelegramIngressMonitor({
+          queue: openTelegramIngressQueue({ accountId: "acct", stateDir }),
+          getConfig: () => ({}) as OpenClawConfig,
+          accountId: "acct",
+          botInfo,
+          dispatch,
+        });
+      // The first process admits the tap and a later topic message, then stops mid-dispatch.
+      const firstDispatched: (number | null)[] = [];
+      const { promise: interrupted, resolve: interrupt } = createDeferred<void>();
+      const first = startMonitor(async (update) => {
+        firstDispatched.push(resolveTelegramUpdateId(update));
+        await interrupted;
+        return { kind: "failed-retryable", error: new Error("stopped before the tap turn") };
+      });
+      first.start();
+      await first.waitForIdle();
+      await first.admit({
+        update_id: 20,
+        widget_query: { id: "q20", from: sender, chat: dm, message_id: 50, data: "vote:v" },
+      });
+      await first.admit({
+        update_id: 21,
+        message: {
+          chat: dm,
+          from: sender,
+          message_id: 60,
+          message_thread_id: 42,
+          is_topic_message: true,
+          date: 0,
+          text: "/new",
+        },
+      });
+      await vi.waitFor(() => expect(firstDispatched).toEqual([20]));
+      const stopped = first.stop();
+      interrupt();
+      await stopped;
+      // A later record change must not move the queued tap: its topic comes from the spool.
+      await recordTelegramSentWidget({
+        accountId: "acct",
+        chatId: "7",
+        messageId: 50,
+        widget: { ...widget, messageThreadId: 99 },
+      });
+
+      const dispatched: { updateId: number | null; topic?: number }[] = [];
+      const restarted = startMonitor(async (update) => {
+        dispatched.push({
+          updateId: resolveTelegramUpdateId(update),
+          topic: getPreparedTelegramWidgetQuery(update as object)?.messageThreadId,
+        });
+        return { kind: "completed" };
+      });
+      restarted.start();
+      try {
+        await vi.waitFor(() => expect(dispatched).toHaveLength(2), { timeout: 15_000 });
+        expect(dispatched).toEqual([
+          { updateId: 20, topic: 42 },
+          { updateId: 21, topic: undefined },
+        ]);
+      } finally {
+        await restarted.stop();
+      }
+    });
   });
 });

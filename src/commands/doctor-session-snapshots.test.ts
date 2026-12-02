@@ -1,45 +1,59 @@
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  loadExactSessionEntry as loadEntry,
+  upsertSessionEntryCore as upsertEntry,
+} from "../config/sessions/session-accessor.sqlite-entry.js";
+import { assertSessionStoreMigrationComplete as assertMigrated } from "../config/sessions/startup-migration.js";
+import { clearSessionStoreCacheForTest } from "../config/sessions/store-writer-state.js";
 import type { SessionEntry } from "../config/sessions/types.js";
-import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { initialDoctorHealthContribution } from "../flows/doctor-health-contributions-selection.test-support.js";
+import * as packageRoots from "../infra/openclaw-root.js";
+import { readMigrationArtifactIdentity } from "../infra/session-sqlite-migration-artifact.js";
+import * as bundledSkills from "../skills/loading/bundled-dir.js";
+import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
+import { createDoctorPrompter } from "./doctor-prompter.js";
+import { seedDeferredPluginSessionSource } from "./doctor-session-sqlite.deferred-plugin.test-support.js";
+import { runDoctorSessionSqlite } from "./doctor-session-sqlite.js";
 
 const note = vi.hoisted(() => vi.fn());
-
-vi.mock("../terminal/note.js", () => ({
+vi.mock("../../packages/terminal-core/src/note.js", () => ({
   note,
 }));
 
 import {
-  noteSessionSnapshotHealth,
-  scanSessionStoreForStaleRuntimeSnapshotPaths,
+  detectSessionSnapshotHealthIssues as detectIssues,
+  noteSessionSnapshotHealth as noteHealth,
+  sessionSnapshotIssueToHealthFinding as toHealthFinding,
 } from "./doctor-session-snapshots.js";
 
+function expectNote(...parts: string[]) {
+  expect(note).toHaveBeenCalledTimes(1);
+  for (const part of parts) {
+    expect(note.mock.calls[0]?.[0]).toContain(part);
+  }
+}
+
 function sessionEntry(patch: Partial<SessionEntry>): SessionEntry {
-  return {
-    sessionId: "session-1",
-    updatedAt: Date.now(),
-    ...patch,
-  };
+  return { sessionId: "session-1", updatedAt: Date.now(), ...patch };
 }
 
 function skillPrompt(location: string): string {
-  return [
-    "<available_skills>",
-    "  <skill>",
-    "    <name>doctor</name>",
-    "    <description>Doctor skill</description>",
-    `    <location>${location}</location>`,
-    "  </skill>",
-    "</available_skills>",
-  ].join("\n");
+  return `<available_skills>\n  <skill>\n    <name>doctor</name>\n    <description>Doctor skill</description>\n    <location>${location}</location>\n  </skill>\n</available_skills>`;
 }
 
-async function writeSessionStore(
-  storePath: string,
-  store: Record<string, SessionEntry>,
-): Promise<void> {
+function skillSession(location: string, name = "doctor") {
+  return sessionEntry({ skillsSnapshot: { prompt: skillPrompt(location), skills: [{ name }] } });
+}
+
+function expectedIssue(sessionKey: string, cachedPath: string, expectedPath: string) {
+  return { sessionKey, field: "skillsSnapshot.prompt", cachedPath, expectedPath };
+}
+
+async function writeSessionStore(storePath: string, store: Record<string, unknown>): Promise<void> {
   await fs.mkdir(path.dirname(storePath), { recursive: true });
   await fs.writeFile(storePath, JSON.stringify(store, null, 2));
 }
@@ -47,325 +61,207 @@ async function writeSessionStore(
 describe("doctor session snapshot stale runtime metadata", () => {
   let root = "";
   let bundledSkillsDir = "";
+  let stalePath = "";
+  let storePath = "";
+  let currentSkillPath = "";
 
   beforeEach(async () => {
     note.mockClear();
     root = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-doctor-session-snapshots-"));
     bundledSkillsDir = path.join(root, "current", "skills");
-    await fs.mkdir(path.join(bundledSkillsDir, "doctor"), { recursive: true });
-    await fs.writeFile(path.join(bundledSkillsDir, "doctor", "SKILL.md"), "# Doctor\n");
+    currentSkillPath = path.join(bundledSkillsDir, "doctor", "SKILL.md");
+    stalePath = path.join(root, "old-runtime/node_modules/openclaw/skills/doctor/SKILL.md");
+    storePath = path.join(root, "configured-sessions.json");
+    vi.stubEnv("OPENCLAW_STATE_DIR", path.join(root, "state"));
+    vi.stubEnv("OPENCLAW_BUNDLED_SKILLS_DIR", bundledSkillsDir);
+    await fs.mkdir(path.dirname(currentSkillPath), { recursive: true });
+    await fs.writeFile(currentSkillPath, "# Doctor\n");
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    clearSessionStoreCacheForTest();
     await fs.rm(root, { recursive: true, force: true });
   });
 
-  it("flags cached bundled skill locations from inactive and temp-backed runtime roots", () => {
-    const stalePath = path.join(
-      root,
-      "old-runtime",
-      "node_modules",
-      "openclaw",
-      "skills",
-      "doctor",
-      "SKILL.md",
-    );
-    const tempBackedPath = path.join(
-      path.sep,
-      "private",
-      "tmp",
-      "openclaw",
-      "skills",
-      "doctor",
-      "SKILL.md",
-    );
-    const findings = scanSessionStoreForStaleRuntimeSnapshotPaths({
-      bundledSkillsDir,
-      store: {
-        "agent:main": sessionEntry({
-          skillsSnapshot: {
-            prompt: skillPrompt(stalePath),
-            skills: [{ name: "doctor" }],
-          },
-        }),
-        "agent:temp": sessionEntry({
-          skillsSnapshot: {
-            prompt: skillPrompt(tempBackedPath),
-            skills: [{ name: "doctor" }],
-          },
-        }),
-      },
+  async function scanStore(store: Record<string, SessionEntry>) {
+    await writeSessionStore(storePath, store);
+    return detectIssues({ cfg: { session: { store: storePath } } });
+  }
+
+  it("flags cached bundled skill locations from inactive and temp-backed runtime roots", async () => {
+    const tempBackedPath = path.join(path.sep, "private/tmp/openclaw/skills/doctor/SKILL.md");
+    const findings = await scanStore({
+      "agent:main": skillSession(stalePath),
+      "agent:temp": skillSession(tempBackedPath),
     });
 
     expect(findings).toEqual([
-      {
-        sessionKey: "agent:main",
-        field: "skillsSnapshot.prompt",
-        cachedPath: stalePath,
-        expectedPath: path.join(bundledSkillsDir, "doctor", "SKILL.md"),
-      },
-      {
-        sessionKey: "agent:temp",
-        field: "skillsSnapshot.prompt",
-        cachedPath: tempBackedPath,
-        expectedPath: path.join(bundledSkillsDir, "doctor", "SKILL.md"),
-      },
+      { storePath, ...expectedIssue("agent:main", stalePath, currentSkillPath) },
+      { storePath, ...expectedIssue("agent:temp", tempBackedPath, currentSkillPath) },
     ]);
-  });
-
-  it("expands home-relative cached bundled skill locations before classifying them", () => {
-    const homeDir = path.join(root, "home");
-    const stalePath = "~/old-runtime/node_modules/openclaw/skills/doctor/SKILL.md";
-
-    const findings = scanSessionStoreForStaleRuntimeSnapshotPaths({
-      bundledSkillsDir,
-      env: { HOME: homeDir },
-      store: {
-        "agent:home": sessionEntry({
-          skillsSnapshot: {
-            prompt: skillPrompt(stalePath),
-            skills: [{ name: "doctor" }],
-          },
-        }),
-      },
+    expect(toHealthFinding(findings[0]!)).toMatchObject({
+      checkId: "core/doctor/session-snapshots",
+      severity: "info",
+      path: storePath,
+      target: stalePath,
+      requirement: expect.stringContaining(bundledSkillsDir),
+      fixHint: expect.stringContaining("No repair is needed"),
     });
-
-    expect(findings).toEqual([
-      {
-        sessionKey: "agent:home",
-        field: "skillsSnapshot.prompt",
-        cachedPath: stalePath,
-        expectedPath: path.join(bundledSkillsDir, "doctor", "SKILL.md"),
-      },
-    ]);
   });
 
-  it("ignores current bundled locations and unrelated workspace skill locations", () => {
-    const currentPath = path.join(bundledSkillsDir, "doctor", "SKILL.md");
-    const workspacePath = path.join(root, "workspace", "skills", "doctor", "SKILL.md");
-    const openClawWorkspacePath = path.join(
-      root,
-      "projects",
-      "openclaw",
-      "skills",
-      "doctor",
-      "SKILL.md",
-    );
-    const findings = scanSessionStoreForStaleRuntimeSnapshotPaths({
-      bundledSkillsDir,
-      store: {
-        "agent:current": sessionEntry({
-          skillsSnapshot: { prompt: skillPrompt(currentPath), skills: [{ name: "doctor" }] },
-        }),
-        "agent:workspace": sessionEntry({
-          skillsSnapshot: { prompt: skillPrompt(workspacePath), skills: [{ name: "doctor" }] },
-        }),
-        "agent:openclaw-workspace": sessionEntry({
-          skillsSnapshot: {
-            prompt: skillPrompt(openClawWorkspacePath),
-            skills: [{ name: "doctor" }],
-          },
-        }),
-      },
-      pathExists: (filePath) => filePath === currentPath,
+  it("resolves the retired package skills root for moved-skill snapshot inspection", async () => {
+    const packageRoot = path.join(root, "package");
+    const stateDir = path.join(root, "state");
+    const expectedPath = path.join(stateDir, "plugin-skills", "imsg", "SKILL.md");
+    await fs.mkdir(path.dirname(expectedPath), { recursive: true });
+    await fs.writeFile(expectedPath, "# imsg\n");
+    const movedStorePath = path.join(root, "snapshot-scan.json");
+    await writeSessionStore(movedStorePath, {
+      "agent:main": skillSession(
+        path.join(root, "node_modules/openclaw/skills/imsg/SKILL.md"),
+        "imsg",
+      ),
     });
+    vi.spyOn(bundledSkills, "resolveBundledSkillsDir").mockReturnValue(undefined);
+    vi.spyOn(packageRoots, "resolveOpenClawPackageRootSync").mockReturnValue(packageRoot);
 
-    expect(findings).toEqual([]);
+    expect(
+      await detectIssues({
+        cfg: { session: { store: movedStorePath } },
+        env: { OPENCLAW_STATE_DIR: stateDir },
+      }),
+    ).toEqual([expect.objectContaining({ expectedPath })]);
   });
 
-  it("handles Windows current and stale bundled skill paths without false positives", () => {
+  it("handles Windows current and stale bundled skill paths without false positives", async () => {
     const windowsBundledSkillsDir = path.win32.join(
       "C:\\",
-      "Users",
-      "alice",
-      ".openclaw",
-      "lib",
-      "node_modules",
-      "openclaw",
-      "skills",
+      "Users/alice/.openclaw/lib/node_modules/openclaw/skills",
     );
     const currentPath = path.win32.join(windowsBundledSkillsDir, "doctor", "SKILL.md");
-    const stalePath = path.win32.join(
+    const windowsStalePath = path.win32.join(
       "C:\\",
-      "opt",
-      "node_modules",
-      "openclaw",
-      "skills",
-      "doctor",
-      "SKILL.md",
+      "opt/node_modules/openclaw/skills/doctor/SKILL.md",
     );
 
-    const findings = scanSessionStoreForStaleRuntimeSnapshotPaths({
-      bundledSkillsDir: windowsBundledSkillsDir,
-      store: {
-        "agent:current": sessionEntry({
-          skillsSnapshot: { prompt: skillPrompt(currentPath), skills: [{ name: "doctor" }] },
-        }),
-        "agent:stale": sessionEntry({
-          skillsSnapshot: { prompt: skillPrompt(stalePath), skills: [{ name: "doctor" }] },
-        }),
-      },
-      pathExists: (filePath) => filePath === currentPath,
+    vi.stubEnv("OPENCLAW_BUNDLED_SKILLS_DIR", windowsBundledSkillsDir);
+    vi.spyOn(fsSync, "existsSync").mockImplementation(
+      (file) => String(file) === storePath || String(file) === currentPath,
+    );
+    const findings = await scanStore({
+      "agent:current": skillSession(currentPath),
+      "agent:stale": skillSession(windowsStalePath),
     });
 
     expect(findings).toEqual([
-      {
-        sessionKey: "agent:stale",
-        field: "skillsSnapshot.prompt",
-        cachedPath: stalePath,
-        expectedPath: currentPath,
-      },
+      { storePath, ...expectedIssue("agent:stale", windowsStalePath, currentPath) },
     ]);
   });
 
-  it("reports stale cached metadata while distinguishing the live runtime root", async () => {
-    const stalePath = path.join(
-      root,
-      "old-runtime",
-      "node_modules",
-      "openclaw",
-      "skills",
-      "doctor",
-      "SKILL.md",
-    );
-    const storePath = path.join(root, "state", "agents", "main", "sessions", "sessions.json");
+  it("scans resolvedSkills sourceInfo before normalization strips it", async () => {
     await writeSessionStore(storePath, {
-      "agent:main": sessionEntry({
-        skillsSnapshot: {
-          prompt: skillPrompt(stalePath),
-          skills: [{ name: "doctor" }],
-        },
-      }),
-    });
-
-    await noteSessionSnapshotHealth({ storePaths: [storePath], bundledSkillsDir });
-
-    expect(note).toHaveBeenCalledTimes(1);
-    const [message, title] = note.mock.calls[0] as [string, string];
-    expect(title).toBe("Session snapshots");
-    expect(message).toContain("stale cached session metadata paths");
-    expect(message).toContain("Live bundled skills root is healthy");
-    expect(message).toContain("inactive runtime root");
-    expect(message).toContain(stalePath);
-    expect(message).toContain(path.join(bundledSkillsDir, "doctor", "SKILL.md"));
-  });
-
-  it("scans resolvedSkills before session store normalization strips them", async () => {
-    const stalePath = path.join(
-      root,
-      "old-runtime",
-      "node_modules",
-      "openclaw",
-      "skills",
-      "doctor",
-      "SKILL.md",
-    );
-    const storePath = path.join(root, "state", "agents", "main", "sessions", "sessions.json");
-    await writeSessionStore(storePath, {
-      "agent:main": sessionEntry({
+      "agent:main": {
+        sessionId: "session-1",
+        updatedAt: 1,
         skillsSnapshot: {
           prompt: "",
           skills: [{ name: "doctor" }],
           resolvedSkills: [
             {
-              name: "doctor",
-              description: "Doctor skill",
-              source: "bundled",
-              filePath: stalePath,
-              baseDir: path.dirname(stalePath),
-              sourceInfo: {
-                path: stalePath,
-                source: "bundled",
-                scope: "user",
-                origin: "top-level",
-                baseDir: path.dirname(stalePath),
-              },
-              disableModelInvocation: false,
+              filePath: currentSkillPath,
+              baseDir: path.dirname(currentSkillPath),
+              sourceInfo: { path: stalePath, baseDir: path.dirname(stalePath) },
             },
           ],
         },
-      }),
+      },
     });
 
-    await noteSessionSnapshotHealth({ storePaths: [storePath], bundledSkillsDir });
+    await noteHealth({ cfg: { session: { store: storePath } } });
 
-    expect(note).toHaveBeenCalledTimes(1);
-    const [message] = note.mock.calls[0] as [string, string];
-    expect(message).toContain("agent:main");
-    expect(message).toContain("skillsSnapshot.resolvedSkills");
-    expect(message).toContain(stalePath);
+    expectNote(storePath, "agent:main", "skillsSnapshot.resolvedSkills", stalePath);
   });
 
-  it("reports stale cached metadata from configured session stores", async () => {
-    const stalePath = path.join(
-      root,
-      "old-runtime",
-      "node_modules",
-      "openclaw",
-      "skills",
-      "doctor",
-      "SKILL.md",
-    );
-    const stateDir = path.join(root, "state");
-    const defaultStorePath = path.join(stateDir, "agents", "main", "sessions", "sessions.json");
-    const configuredStorePath = path.join(root, "configured-sessions.json");
-    await writeSessionStore(defaultStorePath, {});
-    await writeSessionStore(configuredStorePath, {
-      "agent:configured": sessionEntry({
+  it("preserves a missing prompt blob without reporting false findings", async () => {
+    const missingStorePath = path.join(root, "sessions", "sessions.json");
+    await writeSessionStore(missingStorePath, {
+      "agent:main": sessionEntry({
         skillsSnapshot: {
-          prompt: skillPrompt(stalePath),
+          prompt: "",
+          promptRef: { version: 1, algorithm: "sha256", hash: "a".repeat(64), bytes: 100 },
           skills: [{ name: "doctor" }],
         },
       }),
     });
+    const original = await fs.readFile(missingStorePath);
 
-    await noteSessionSnapshotHealth({
-      cfg: { session: { store: configuredStorePath } } as OpenClawConfig,
-      bundledSkillsDir,
-      env: { OPENCLAW_STATE_DIR: stateDir },
-    });
+    await noteHealth({ cfg: { session: { store: missingStorePath } } });
 
-    expect(note).toHaveBeenCalledTimes(1);
-    const [message] = note.mock.calls[0] as [string, string];
-    expect(message).toContain(configuredStorePath);
-    expect(message).toContain("agent:configured");
-    expect(message).toContain(stalePath);
+    expect(note).not.toHaveBeenCalled();
+    expect(await fs.readFile(missingStorePath)).toEqual(original);
   });
 
-  it("reports stale cached metadata from templated configured session stores", async () => {
-    const stalePath = path.join(
-      root,
-      "old-runtime",
-      "node_modules",
-      "openclaw",
-      "skills",
-      "doctor",
-      "SKILL.md",
-    );
-    const templatedStore = path.join(root, "stores", "{agentId}", "sessions.json");
-    const opsStorePath = path.join(root, "stores", "ops", "sessions.json");
-    await writeSessionStore(opsStorePath, {
-      "agent:ops": sessionEntry({
-        skillsSnapshot: {
-          prompt: skillPrompt(stalePath),
+  it("preserves imported plugin source bytes and canonical sessions during Doctor repair", async () => {
+    await withOpenClawTestState(
+      { label: "retained-snapshot-source", env: { OPENCLAW_BUNDLED_SKILLS_DIR: bundledSkillsDir } },
+      async (state) => {
+        const {
+          cfg,
+          storePath: retainedStorePath,
+          scope,
+        } = await seedDeferredPluginSessionSource(state, "default");
+        const store = JSON.parse(await fs.readFile(retainedStorePath, "utf8"));
+        const prompt = skillPrompt(
+          path.join(root, "old", "node_modules", "openclaw", "skills", "doctor", "SKILL.md"),
+        );
+        store["agent:main:kept"].skillsSnapshot = {
+          prompt,
           skills: [{ name: "doctor" }],
-        },
-      }),
-    });
+        };
+        await fs.writeFile(retainedStorePath, JSON.stringify(store));
+        const imported = await runDoctorSessionSqlite({
+          cfg,
+          env: state.env,
+          allAgents: true,
+          mode: "import",
+        });
+        expect(imported.totals.importedEntries).toBe(2);
+        await upsertEntry({ ...scope, sessionKey: "agent:main:kept" }, { label: "current" });
+        const original = await fs.readFile(retainedStorePath);
+        const identity = readMigrationArtifactIdentity(retainedStorePath);
+        note.mockClear();
+        const options = { repair: true, nonInteractive: true };
+        const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
 
-    await noteSessionSnapshotHealth({
-      cfg: {
-        session: { store: templatedStore },
-        agents: { list: [{ id: "main" }, { id: "ops" }] },
-      } as OpenClawConfig,
-      bundledSkillsDir,
-      env: { OPENCLAW_STATE_DIR: path.join(root, "state") },
-    });
+        await initialDoctorHealthContribution("doctor:session-snapshots").run({
+          cfg,
+          cfgForPersistence: cfg,
+          configResult: { cfg },
+          configPath: state.configPath,
+          sourceConfigValid: true,
+          env: state.env,
+          options,
+          runtime,
+          prompter: createDoctorPrompter({ runtime, options }),
+        });
 
-    expect(note).toHaveBeenCalledTimes(1);
-    const [message] = note.mock.calls[0] as [string, string];
-    expect(message).toContain(opsStorePath);
-    expect(message).toContain("agent:ops");
-    expect(message).toContain(stalePath);
+        expect(await fs.readFile(retainedStorePath)).toEqual(original);
+        expect(readMigrationArtifactIdentity(retainedStorePath)).toEqual(identity);
+        expect(
+          (await fs.readdir(path.dirname(retainedStorePath))).some((file) =>
+            file.startsWith("sessions.json.bak."),
+          ),
+        ).toBe(false);
+        expect(loadEntry({ ...scope, sessionKey: "agent:main:kept" })?.entry).toMatchObject({
+          sessionId: "legacy-kept",
+          label: "current",
+          skillsSnapshot: { prompt },
+        });
+        expectNote("No cleanup or session reset is needed");
+        expect(() => assertMigrated({ cfg, env: state.env })).not.toThrow();
+      },
+    );
   });
 });

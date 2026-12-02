@@ -1,82 +1,62 @@
 {
   "id": "skill-workshop",
-  "activation": {
-    "onStartup": true
-  },
+  "categories": [
+    "agent-orchestration"
+  ],
+  "enabledByDefault": true,
   "name": "Skill Workshop",
-  "description": "Captures repeatable workflows as workspace skills, with pending review, safe writes, and skill prompt refresh.",
+  "description": "Learned skills each agent saves from its own work.",
+  "agentSkillsDir": "workshop-skills",
+  "activation": {
+    "onStartup": true,
+    "onCommands": [
+      "skills"
+    ]
+  },
   "contracts": {
-    "tools": ["skill_workshop"]
+    "tools": [
+      "skill_workshop"
+    ]
   },
   "uiHints": {
-    "autoCapture": {
-      "label": "Auto Capture",
-      "help": "Detect user corrections and reusable workflow instructions after agent turns."
+    "autonomous.mode": {
+      "label": "Skill Workshop Autonomous Mode",
+      "help": "Controls background learning: \"auto\" lets agents save and update Workshop skills after substantial work, and archives learned skills unused for 30 days. Every change is recorded and undoable. \"propose\" saves what background reviews would change as drafts instead; review them with /learn drafts. \"off\" disables background learning. Default: \"auto\"."
     },
-    "approvalPolicy": {
-      "label": "Approval Policy",
-      "help": "Store learned skill changes as pending suggestions, or write them automatically."
+    "autonomous.channelNotices": {
+      "label": "Skill Workshop Channel Notices",
+      "help": "Post background review notices to channel conversations, except Slack, with an Undo button (default: false); the web app shows that message as plain text. When disabled, notices appear only as the Learned row in the web app chat. Saying \"undo\" works either way."
     },
-    "reviewMode": {
-      "label": "Review Mode",
-      "help": "Choose heuristic capture, threshold LLM review, both, or no automatic capture."
-    },
-    "maxPending": {
-      "label": "Max Pending",
-      "help": "Maximum pending skill suggestions to keep per workspace."
+    "maxSkillBytes": {
+      "label": "Maximum Workshop Skill Size",
+      "help": "Largest Workshop SKILL.md in bytes, from 1024 to 200000. Default: 40000.",
+      "advanced": true
     }
   },
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
     "properties": {
-      "enabled": {
-        "type": "boolean",
-        "default": true
-      },
-      "autoCapture": {
-        "type": "boolean",
-        "default": true
-      },
-      "approvalPolicy": {
-        "type": "string",
-        "enum": ["pending", "auto"],
-        "default": "pending"
-      },
-      "reviewMode": {
-        "type": "string",
-        "enum": ["off", "heuristic", "llm", "hybrid"],
-        "default": "hybrid"
-      },
-      "reviewInterval": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 200,
-        "default": 15
-      },
-      "reviewMinToolCalls": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 500,
-        "default": 8
-      },
-      "reviewTimeoutMs": {
-        "type": "integer",
-        "minimum": 5000,
-        "maximum": 180000,
-        "default": 45000
-      },
-      "maxPending": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 200,
-        "default": 50
+      "autonomous": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "off",
+              "propose",
+              "auto"
+            ]
+          },
+          "channelNotices": {
+            "type": "boolean"
+          }
+        }
       },
       "maxSkillBytes": {
         "type": "integer",
-        "minimum": 1024,
-        "maximum": 200000,
-        "default": 40000
+        "minimum": 1
       }
     }
   }

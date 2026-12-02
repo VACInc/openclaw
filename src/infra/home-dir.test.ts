@@ -1,12 +1,18 @@
+// Tests OpenClaw home directory resolution.
+import fs from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
 import {
   expandHomePrefix,
   resolveEffectiveHomeDir,
+  resolveFilesystemPath,
   resolveHomeRelativePath,
   resolveOsHomeDir,
   resolveOsHomeRelativePath,
   resolveRequiredHomeDir,
+  resolveRequiredOsHomeDir,
+  resolveUserPath,
 } from "./home-dir.js";
 
 describe("resolveEffectiveHomeDir", () => {
@@ -79,34 +85,92 @@ describe("resolveEffectiveHomeDir", () => {
   ])("$name", ({ env, expected }) => {
     expect(resolveEffectiveHomeDir(env)).toBe(path.resolve(expected));
   });
+
+  it("derives home from PREFIX on Android/Termux when HOME is unset", () => {
+    const env = {
+      PREFIX: "/data/data/com.termux/files/usr",
+      ANDROID_DATA: "/data",
+    } as NodeJS.ProcessEnv;
+    expect(resolveEffectiveHomeDir(env, () => "/home")).toBe(
+      path.resolve("/data/data/com.termux/files/home"),
+    );
+  });
+
+  it("prefers HOME over PREFIX-derived path on Termux", () => {
+    const env = {
+      HOME: "/data/data/com.termux/files/home",
+      PREFIX: "/data/data/com.termux/files/usr",
+      ANDROID_DATA: "/data",
+    } as NodeJS.ProcessEnv;
+    expect(resolveEffectiveHomeDir(env)).toBe(path.resolve("/data/data/com.termux/files/home"));
+  });
+
+  it("ignores PREFIX without com.termux to avoid false positives in generic chroots", () => {
+    const env = {
+      PREFIX: "/usr",
+      ANDROID_DATA: "/data",
+    } as NodeJS.ProcessEnv;
+    expect(resolveEffectiveHomeDir(env, () => "/fallback")).toBe(path.resolve("/fallback"));
+  });
+
+  it("ignores PREFIX values that only mention com.termux outside the Termux app root", () => {
+    const env = {
+      PREFIX: "/tmp/com.termux/usr",
+      ANDROID_DATA: "/data",
+    } as NodeJS.ProcessEnv;
+    expect(resolveEffectiveHomeDir(env, () => "/fallback")).toBe(path.resolve("/fallback"));
+  });
+
+  it("uses Termux PREFIX for tilde expansion when HOME is unset", () => {
+    const env = {
+      OPENCLAW_HOME: "~/workspace",
+      PREFIX: "/data/data/com.termux/files/usr",
+      ANDROID_DATA: "/data",
+    } as NodeJS.ProcessEnv;
+    expect(
+      resolveEffectiveHomeDir(env, () => {
+        throw new Error("no homedir");
+      }),
+    ).toBe(path.resolve("/data/data/com.termux/files/home/workspace"));
+  });
+
+  it("does not interpret $ patterns in HOME when expanding OPENCLAW_HOME tilde", () => {
+    const env = {
+      OPENCLAW_HOME: "~/state",
+      HOME: "/home/$&user",
+    } as NodeJS.ProcessEnv;
+
+    expect(resolveEffectiveHomeDir(env)).toBe(path.resolve("/home/$&user/state"));
+  });
 });
 
 describe("resolveRequiredHomeDir", () => {
   it.each([
-    {
-      name: "returns cwd when no home source is available",
-      env: {} as NodeJS.ProcessEnv,
-      homedir: () => {
+    ["no home source", {}, process.cwd()],
+    ["an explicit home", { OPENCLAW_HOME: "/custom/home" }, path.resolve("/custom/home")],
+    ["tilde without a fallback home", { OPENCLAW_HOME: "~" }, process.cwd()],
+  ] as const)("resolves required home with %s", (_name, env, expected) => {
+    expect(
+      resolveRequiredHomeDir(env, () => {
         throw new Error("no home");
-      },
-      expected: process.cwd(),
-    },
-    {
-      name: "returns a fully resolved path for OPENCLAW_HOME",
-      env: { OPENCLAW_HOME: "/custom/home" } as NodeJS.ProcessEnv,
-      homedir: () => "/fallback",
-      expected: path.resolve("/custom/home"),
-    },
-    {
-      name: "returns cwd when OPENCLAW_HOME is tilde-only and no fallback home exists",
-      env: { OPENCLAW_HOME: "~" } as NodeJS.ProcessEnv,
-      homedir: () => {
-        throw new Error("no home");
-      },
-      expected: process.cwd(),
-    },
-  ])("$name", ({ env, homedir, expected }) => {
-    expect(resolveRequiredHomeDir(env, homedir)).toBe(expected);
+      }),
+    ).toBe(expected);
+  });
+
+  it("fails clearly when both home and cwd are unavailable", () => {
+    const cwdSpy = vi.spyOn(process, "cwd").mockImplementation(() => {
+      throw new Error("ENOENT: uv_cwd");
+    });
+    const noHome = () => {
+      throw new Error("no home");
+    };
+
+    try {
+      expect(() => resolveRequiredHomeDir({}, noHome)).toThrow(/set OPENCLAW_HOME/i);
+      expect(() => resolveRequiredOsHomeDir({}, noHome)).toThrow(/set HOME/i);
+    } finally {
+      cwdSpy.mockRestore();
+    }
   });
 });
 
@@ -154,6 +218,12 @@ describe("expandHomePrefix", () => {
       input: "/tmp/x",
       expected: "/tmp/x",
     },
+    {
+      name: "does not interpret $ patterns in home when expanding tilde",
+      input: "~/x",
+      opts: { home: "/home/$&user" },
+      expected: "/home/$&user/x",
+    },
   ])("$name", ({ input, opts, expected }) => {
     expect(expandHomePrefix(input, opts)).toBe(expected);
   });
@@ -200,6 +270,13 @@ describe("resolveHomeRelativePath", () => {
   });
 });
 
+describe("resolveUserPath", () => {
+  it("preserves the historical falsy-input contract", () => {
+    expect(resolveUserPath(undefined as unknown as string)).toBe("");
+    expect(resolveUserPath(null as unknown as string)).toBe("");
+  });
+});
+
 describe("resolveOsHomeRelativePath", () => {
   it("expands tilde paths using the OS home instead of OPENCLAW_HOME", () => {
     expect(
@@ -210,5 +287,28 @@ describe("resolveOsHomeRelativePath", () => {
         } as NodeJS.ProcessEnv,
       }),
     ).toBe(path.resolve("/home/alice/docs"));
+  });
+});
+
+describe.skipIf(process.platform === "win32")("resolveFilesystemPath", () => {
+  const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+
+  it("follows a symlink before `..` like the OS and keeps every other segment as typed", () => {
+    const root = fs.realpathSync(tempDirs.make("filesystem-path-"));
+    fs.mkdirSync(path.join(root, "physical", "nested"), { recursive: true });
+    fs.symlinkSync(path.join(root, "physical", "nested"), path.join(root, "selected"));
+    fs.symlinkSync("plugin-real", path.join(root, "physical", "plugin-link"));
+
+    expect(resolveFilesystemPath(`${root}/selected/../plugin-link`)).toBe(
+      path.join(root, "physical", "plugin-link"),
+    );
+    expect(resolveFilesystemPath(`${root}/selected/nested-file`)).toBe(
+      path.join(root, "selected", "nested-file"),
+    );
+    // The OS cannot apply `..` to a missing directory or a file, so no neighbor is offered.
+    fs.writeFileSync(path.join(root, "physical", "nested", "file"), "");
+    fs.symlinkSync(path.join(root, "physical", "nested", "file"), path.join(root, "file-link"));
+    expect(() => resolveFilesystemPath(`${root}/missing/../plugin-link`)).toThrow("ENOENT");
+    expect(() => resolveFilesystemPath(`${root}/file-link/../plugin-link`)).toThrow("ENOTDIR");
   });
 });

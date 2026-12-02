@@ -1,3 +1,2 @@
-export { definePluginEntry, jsonResult, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
-export { resolveDefaultAgentId } from "openclaw/plugin-sdk/agent-runtime";
-export { bumpSkillsSnapshotVersion } from "openclaw/plugin-sdk/skills-runtime";
+// Public barrel for core tests that drive Workshop behavior through the loaded plugin.
+export { runSkillExperienceReview } from "./src/experience-review.js";

@@ -31,22 +31,32 @@ export interface HealthFinding {
   readonly checkId: string;
   readonly severity: HealthFindingSeverity;
   readonly message: string;
+  /** Operator urgency is independent of diagnostic severity. */
+  readonly category?: "fix-now" | "recommended" | "historical";
+  readonly docsUrl?: string;
   readonly source?: string;
+  readonly errorCode?: string;
   readonly path?: string;
   readonly line?: number;
   readonly column?: number;
   readonly ocPath?: string;
+  readonly target?: string;
+  readonly requirement?: string;
   readonly fixHint?: string;
+  /** Structured, secret-free observations for operator JSON reports. */
+  readonly details?: Record<string, unknown>;
 }
 
-export type HealthCheckMode = "doctor" | "lint" | "fix";
+type HealthCheckMode = "doctor" | "lint" | "fix";
 
 export interface HealthCheckContext {
   readonly mode: HealthCheckMode;
   readonly runtime: RuntimeEnv;
   readonly cfg: OpenClawConfig;
+  readonly env?: NodeJS.ProcessEnv;
   readonly cwd?: string;
   readonly configPath?: string;
+  readonly allowExecSecretRefs?: boolean;
 }
 
 export interface HealthRepairContext extends Omit<HealthCheckContext, "mode"> {
@@ -80,6 +90,7 @@ export interface HealthRepairResult {
   readonly effects?: readonly HealthRepairEffect[];
 }
 
+/** Narrow validation scope built from previous findings after a repair runs. */
 export interface HealthCheckScope {
   readonly findings?: readonly HealthFinding[];
   readonly paths?: readonly string[];
@@ -96,4 +107,9 @@ export interface HealthCheck {
     ctx: HealthRepairContext,
     findings: readonly HealthFinding[],
   ): Promise<HealthRepairResult>;
+}
+
+/** Opt-in diagnostics stay out of routine lint and repair passes. */
+export function isHealthCheckEnabledByDefault(check: HealthCheck): boolean {
+  return !("defaultEnabled" in check && check.defaultEnabled === false);
 }

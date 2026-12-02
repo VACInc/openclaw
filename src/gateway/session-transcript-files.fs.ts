@@ -1,71 +1,81 @@
+// Resolves, archives, and cleans up transcript files owned by Gateway sessions.
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { uniqueStrings } from "@openclaw/normalization-core/string-normalization";
+import { readSessionArchivePrefix } from "../config/sessions/archive-compression.js";
 import {
   formatSessionArchiveTimestamp,
   parseSessionArchiveTimestamp,
   type SessionArchiveReason,
 } from "../config/sessions/artifacts.js";
+import { extractGeneratedTranscriptSessionId } from "../config/sessions/generated-transcript-session-id.js";
+import { resolveSessionFilePathCoreAsync } from "../config/sessions/paths-async.js";
 import {
-  resolveSessionFilePath,
-  resolveSessionTranscriptPath,
-  resolveSessionTranscriptPathInDir,
+  resolveSessionArtifactDirectory,
+  resolveSessionFilePathCore,
 } from "../config/sessions/paths.js";
-import { resolveRequiredHomeDir } from "../infra/home-dir.js";
+import { resolveRealpathOrAbsolute as canonicalizePathForComparison } from "../infra/boundary-path.js";
+import { hasErrnoCode } from "../infra/errno.js";
+import { pruneMapToMaxSize } from "../infra/map-size.js";
 import { emitSessionTranscriptUpdate } from "../sessions/transcript-events.js";
 
-type ArchiveFileReason = SessionArchiveReason;
+type ResetArchiveCandidate = { archivePath: string; name: string; timestamp: number };
 export type ArchivedSessionTranscript = {
   sourcePath: string;
   archivedPath: string;
 };
 
-function classifySessionTranscriptCandidate(
+const MAX_RESET_ARCHIVE_DISCOVERY_CACHE_ENTRIES = 2048;
+const MAX_RESET_ARCHIVE_CANDIDATES_PER_TRANSCRIPT = 128;
+
+const resetArchiveDiscoveryCache = new Map<
+  string,
+  {
+    dirMtimeMs: number;
+    dirSize: number;
+    archives: ResetArchiveCandidate[];
+  }
+>();
+
+type TranscriptCandidate =
+  | string
+  | { sessionsDir?: string; agentId?: string; sessionFile?: string };
+
+function planSessionTranscriptCandidates(
   sessionId: string,
+  storePath: string | undefined,
   sessionFile?: string,
-): "current" | "stale" | "custom" {
+  agentId?: string,
+): TranscriptCandidate[] {
+  const candidates: TranscriptCandidate[] = [];
   const transcriptSessionId = extractGeneratedTranscriptSessionId(sessionFile);
-  if (!transcriptSessionId) {
-    return "custom";
+  const staleSessionFile = Boolean(transcriptSessionId && transcriptSessionId !== sessionId);
+  if (storePath) {
+    const sessionsDir = resolveSessionArtifactDirectory(storePath);
+    if (sessionFile && !staleSessionFile) {
+      candidates.push({ sessionsDir, agentId, sessionFile });
+    }
+    candidates.push({ sessionsDir });
+    if (sessionFile && staleSessionFile) {
+      candidates.push({ sessionsDir, agentId, sessionFile });
+    }
+  } else if (sessionFile) {
+    if (agentId) {
+      if (!staleSessionFile) {
+        candidates.push({ agentId, sessionFile });
+      }
+    } else if (sessionFile.trim()) {
+      candidates.push(path.resolve(sessionFile.trim()));
+    }
   }
-  return transcriptSessionId === sessionId ? "current" : "stale";
-}
-
-function extractGeneratedTranscriptSessionId(sessionFile?: string): string | undefined {
-  const trimmed = sessionFile?.trim();
-  if (!trimmed) {
-    return undefined;
+  if (agentId) {
+    candidates.push({ agentId });
+    if (sessionFile && staleSessionFile) {
+      candidates.push({ agentId, sessionFile });
+    }
   }
-  const base = path.basename(trimmed);
-  if (!base.endsWith(".jsonl")) {
-    return undefined;
-  }
-  const withoutExt = base.slice(0, -".jsonl".length);
-  const topicIndex = withoutExt.indexOf("-topic-");
-  if (topicIndex > 0) {
-    const topicSessionId = withoutExt.slice(0, topicIndex);
-    return looksLikeGeneratedSessionId(topicSessionId) ? topicSessionId : undefined;
-  }
-  const forkMatch = withoutExt.match(
-    /^(\d{4}-\d{2}-\d{2}T[\w-]+(?:Z|[+-]\d{2}(?:-\d{2})?)?)_(.+)$/,
-  );
-  if (forkMatch?.[2]) {
-    return looksLikeGeneratedSessionId(forkMatch[2]) ? forkMatch[2] : undefined;
-  }
-  return looksLikeGeneratedSessionId(withoutExt) ? withoutExt : undefined;
-}
-
-function looksLikeGeneratedSessionId(value: string): boolean {
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
-}
-
-function canonicalizePathForComparison(filePath: string): string {
-  const resolved = path.resolve(filePath);
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
-    return resolved;
-  }
+  return candidates;
 }
 
 export function resolveSessionTranscriptCandidates(
@@ -75,100 +85,225 @@ export function resolveSessionTranscriptCandidates(
   agentId?: string,
 ): string[] {
   const candidates: string[] = [];
-  const sessionFileState = classifySessionTranscriptCandidate(sessionId, sessionFile);
-  const pushCandidate = (resolve: () => string): void => {
+  for (const candidate of planSessionTranscriptCandidates(
+    sessionId,
+    storePath,
+    sessionFile,
+    agentId,
+  )) {
     try {
-      candidates.push(resolve());
+      candidates.push(
+        typeof candidate === "string"
+          ? candidate
+          : resolveSessionFilePathCore(sessionId, candidate, candidate),
+      );
     } catch {
       // Ignore invalid paths/IDs and keep scanning other safe candidates.
     }
-  };
-
-  if (storePath) {
-    const sessionsDir = path.dirname(storePath);
-    if (sessionFile && sessionFileState !== "stale") {
-      pushCandidate(() =>
-        resolveSessionFilePath(sessionId, { sessionFile }, { sessionsDir, agentId }),
-      );
-    }
-    pushCandidate(() => resolveSessionTranscriptPathInDir(sessionId, sessionsDir));
-    if (sessionFile && sessionFileState === "stale") {
-      pushCandidate(() =>
-        resolveSessionFilePath(sessionId, { sessionFile }, { sessionsDir, agentId }),
-      );
-    }
-  } else if (sessionFile) {
-    if (agentId) {
-      if (sessionFileState !== "stale") {
-        pushCandidate(() => resolveSessionFilePath(sessionId, { sessionFile }, { agentId }));
-      }
-    } else {
-      const trimmed = sessionFile.trim();
-      if (trimmed) {
-        candidates.push(path.resolve(trimmed));
-      }
-    }
   }
-
-  if (agentId) {
-    pushCandidate(() => resolveSessionTranscriptPath(sessionId, agentId));
-    if (sessionFile && sessionFileState === "stale") {
-      pushCandidate(() => resolveSessionFilePath(sessionId, { sessionFile }, { agentId }));
-    }
-  }
-
-  const home = resolveRequiredHomeDir(process.env, os.homedir);
-  const legacyDir = path.join(home, ".openclaw", "sessions");
-  pushCandidate(() => resolveSessionTranscriptPathInDir(sessionId, legacyDir));
-
-  return Array.from(new Set(candidates));
+  return uniqueStrings(candidates);
 }
 
-export function archiveFileOnDisk(filePath: string, reason: ArchiveFileReason): string {
+export async function resolveSessionTranscriptCandidatesAsync(
+  sessionId: string,
+  storePath: string | undefined,
+  sessionFile?: string,
+  agentId?: string,
+): Promise<string[]> {
+  const candidates: string[] = [];
+  for (const candidate of planSessionTranscriptCandidates(
+    sessionId,
+    storePath,
+    sessionFile,
+    agentId,
+  )) {
+    try {
+      candidates.push(
+        typeof candidate === "string"
+          ? candidate
+          : await resolveSessionFilePathCoreAsync(sessionId, candidate, candidate),
+      );
+    } catch {
+      // Ignore invalid paths/IDs and keep scanning other safe candidates.
+    }
+  }
+  return uniqueStrings(candidates);
+}
+
+async function resetArchiveHeaderMatchesSessionId(
+  sessionId: string,
+  archivePath: string,
+): Promise<boolean> {
+  // Discovery needs only the header, not a plaintext copy of every candidate.
+  try {
+    const buffer = await readSessionArchivePrefix(archivePath, 64 * 1024);
+    const lines = buffer.toString("utf-8").split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) {
+        continue;
+      }
+      const record = JSON.parse(trimmed) as unknown;
+      return isRecord(record) && record.type === "session" && record.id === sessionId;
+    }
+    return false;
+  } catch (error) {
+    if (hasErrnoCode(error, "ERR_BUFFER_TOO_LARGE")) {
+      throw error;
+    }
+    return false;
+  }
+}
+
+async function listResetArchiveCandidatesForTranscriptAsync(
+  transcriptPath: string,
+): Promise<ResetArchiveCandidate[] | undefined> {
+  const base = path.basename(transcriptPath);
+  if (!base.endsWith(".jsonl")) {
+    return undefined;
+  }
+  const dir = path.dirname(transcriptPath);
+  const dirStat = await fs.promises.stat(dir).catch(() => null);
+  if (!dirStat?.isDirectory()) {
+    return undefined;
+  }
+  const cacheKey = `${dir}\0${base}`;
+  const cached = resetArchiveDiscoveryCache.get(cacheKey);
+  if (cached && cached.dirMtimeMs === dirStat.mtimeMs && cached.dirSize === dirStat.size) {
+    resetArchiveDiscoveryCache.delete(cacheKey);
+    resetArchiveDiscoveryCache.set(cacheKey, cached);
+    return cached.archives;
+  }
+
+  const archives: ResetArchiveCandidate[] = [];
+  try {
+    for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.startsWith(`${base}.reset.`)) {
+        continue;
+      }
+      const timestamp = parseSessionArchiveTimestamp(entry.name, "reset");
+      if (timestamp == null) {
+        continue;
+      }
+      archives.push({ archivePath: path.join(dir, entry.name), name: entry.name, timestamp });
+    }
+  } catch {
+    return undefined;
+  }
+  archives.sort(
+    (left, right) => right.timestamp - left.timestamp || right.name.localeCompare(left.name),
+  );
+  const boundedArchives = archives.slice(0, MAX_RESET_ARCHIVE_CANDIDATES_PER_TRANSCRIPT);
+  resetArchiveDiscoveryCache.set(cacheKey, {
+    dirMtimeMs: dirStat.mtimeMs,
+    dirSize: dirStat.size,
+    archives: boundedArchives,
+  });
+  pruneMapToMaxSize(resetArchiveDiscoveryCache, MAX_RESET_ARCHIVE_DISCOVERY_CACHE_ENTRIES);
+  return boundedArchives;
+}
+
+export async function resolveSessionTranscriptResetArchiveCandidatesAsync(
+  sessionId: string,
+  storePath: string | undefined,
+  sessionFile?: string,
+  agentId?: string,
+): Promise<string[]> {
+  const candidatesByIdentity = new Map<string, string[]>();
+  for (const candidate of resolveSessionTranscriptCandidates(
+    sessionId,
+    storePath,
+    sessionFile,
+    agentId,
+  )) {
+    const key = path.basename(candidate);
+    const candidates = candidatesByIdentity.get(key) ?? [];
+    candidates.push(candidate);
+    candidatesByIdentity.set(key, candidates);
+  }
+  const archives = (
+    await Promise.all(
+      Array.from(candidatesByIdentity.values(), async (candidates) => {
+        const matching = await Promise.all(
+          candidates.map(async (candidate) => {
+            const generations =
+              (await listResetArchiveCandidatesForTranscriptAsync(candidate)) ?? [];
+            if (extractGeneratedTranscriptSessionId(candidate) === sessionId) {
+              return generations;
+            }
+            const matches: ResetArchiveCandidate[] = [];
+            for (const archive of generations) {
+              if (await resetArchiveHeaderMatchesSessionId(sessionId, archive.archivePath)) {
+                matches.push(archive);
+              }
+            }
+            return matches;
+          }),
+        );
+        return matching
+          .flat()
+          .toSorted(
+            (left, right) =>
+              right.timestamp - left.timestamp || right.name.localeCompare(left.name),
+          );
+      }),
+    )
+  ).flat();
+  return uniqueStrings(archives.map((archive) => archive.archivePath));
+}
+
+function archiveFileOnDisk(filePath: string, reason: SessionArchiveReason): string {
   const ts = formatSessionArchiveTimestamp();
   const archived = `${filePath}.${reason}.${ts}`;
   fs.renameSync(filePath, archived);
-  // Notify the session transcript subscribers (memory index, sessions-history
-  // HTTP, etc.) that a mutation landed on a session-owned path. Without this
-  // emit the memory sync's incremental path never learns the new archive
-  // exists: chokidar does not watch the sessions directory, and the event bus
-  // is the only channel gateway code uses to signal session-file mutations.
-  // All other in-process mutations (append, compaction, tool-result rewrite,
-  // chat inject, command execution) already emit here; archive was the sole
-  // remaining gap, which is why `.jsonl.reset.<iso>` / `.jsonl.deleted.<iso>`
-  // files only surfaced in the index after a full reindex.
+  resetArchiveDiscoveryCache.clear();
+  // Memory observes session mutations through this bus, not filesystem watchers.
   emitSessionTranscriptUpdate({ sessionFile: archived });
   return archived;
 }
 
-export function archiveSessionTranscripts(opts: {
-  sessionId: string;
-  storePath: string | undefined;
-  sessionFile?: string;
-  agentId?: string;
-  reason: "reset" | "deleted";
-  /**
-   * When true, only archive files resolved under the session store directory.
-   * This prevents maintenance operations from mutating paths outside the agent sessions dir.
-   */
-  restrictToStoreDir?: boolean;
-}): string[] {
-  return archiveSessionTranscriptsDetailed(opts).map((entry) => entry.archivedPath);
+export function archiveSessionTranscriptPaths(opts: {
+  paths: Iterable<string>;
+  reason: SessionArchiveReason;
+  onArchiveError?: (err: unknown, sourcePath: string) => void;
+}): ArchivedSessionTranscript[] {
+  const archived: ArchivedSessionTranscript[] = [];
+  const paths = uniqueStrings(
+    Array.from(opts.paths, (candidate) => canonicalizePathForComparison(candidate)),
+  );
+  for (const sourcePath of paths) {
+    if (!fs.existsSync(sourcePath)) {
+      continue;
+    }
+    try {
+      archived.push({
+        sourcePath,
+        archivedPath: archiveFileOnDisk(sourcePath, opts.reason),
+      });
+    } catch (err) {
+      opts.onArchiveError?.(err, sourcePath);
+    }
+  }
+  return archived;
 }
 
 export function archiveSessionTranscriptsDetailed(opts: {
   sessionId: string;
   storePath: string | undefined;
   sessionFile?: string;
-  agentId?: string;
   reason: "reset" | "deleted";
   /**
    * When true, only archive files resolved under the session store directory.
    * This prevents maintenance operations from mutating paths outside the agent sessions dir.
    */
   restrictToStoreDir?: boolean;
+  /**
+   * Invoked when an individual transcript candidate fails to archive. The
+   * caller decides whether to log, warn-deliver, or escalate.
+   */
+  onArchiveError?: (err: unknown, sourcePath: string) => void;
 }): ArchivedSessionTranscript[] {
-  const archived: ArchivedSessionTranscript[] = [];
+  const candidatePaths: string[] = [];
   const storeDir =
     opts.restrictToStoreDir && opts.storePath
       ? canonicalizePathForComparison(path.dirname(opts.storePath))
@@ -177,7 +312,6 @@ export function archiveSessionTranscriptsDetailed(opts: {
     opts.sessionId,
     opts.storePath,
     opts.sessionFile,
-    opts.agentId,
   )) {
     const candidatePath = canonicalizePathForComparison(candidate);
     if (storeDir) {
@@ -186,19 +320,13 @@ export function archiveSessionTranscriptsDetailed(opts: {
         continue;
       }
     }
-    if (!fs.existsSync(candidatePath)) {
-      continue;
-    }
-    try {
-      archived.push({
-        sourcePath: candidatePath,
-        archivedPath: archiveFileOnDisk(candidatePath, opts.reason),
-      });
-    } catch {
-      // Best-effort.
-    }
+    candidatePaths.push(candidatePath);
   }
-  return archived;
+  return archiveSessionTranscriptPaths({
+    paths: candidatePaths,
+    reason: opts.reason,
+    onArchiveError: opts.onArchiveError,
+  });
 }
 
 export function resolveStableSessionEndTranscript(params: {
@@ -240,41 +368,61 @@ export function resolveStableSessionEndTranscript(params: {
   return {};
 }
 
+type SessionArchiveCleanupRule = {
+  reason: SessionArchiveReason;
+  olderThanMs: number;
+};
+
+async function ignoreMissingArchivePath<T>(operation: () => Promise<T>, fallback: T): Promise<T> {
+  try {
+    return await operation();
+  } catch (error) {
+    if (hasErrnoCode(error, "ENOENT")) {
+      return fallback;
+    }
+    throw error;
+  }
+}
+
+// Archive-retention sweeps share one directory listing across all rules. A
+// listing per reason would multiply READDIR load on networked filesystems.
 export async function cleanupArchivedSessionTranscripts(opts: {
   directories: string[];
-  olderThanMs: number;
-  reason?: ArchiveFileReason;
+  rules: readonly SessionArchiveCleanupRule[];
   nowMs?: number;
-}): Promise<{ removed: number; scanned: number }> {
-  if (!Number.isFinite(opts.olderThanMs) || opts.olderThanMs < 0) {
-    return { removed: 0, scanned: 0 };
+  removeFile?: (filePath: string) => Promise<void>;
+}): Promise<void> {
+  const rules = opts.rules.filter(
+    (rule) => Number.isFinite(rule.olderThanMs) && rule.olderThanMs >= 0,
+  );
+  if (rules.length === 0) {
+    return;
   }
   const now = opts.nowMs ?? Date.now();
-  const reason: ArchiveFileReason = opts.reason ?? "deleted";
-  const directories = Array.from(new Set(opts.directories.map((dir) => path.resolve(dir))));
-  let removed = 0;
-  let scanned = 0;
+  const directories = uniqueStrings(opts.directories.map((dir) => path.resolve(dir)));
 
   for (const dir of directories) {
-    const entries = await fs.promises.readdir(dir).catch(() => []);
+    const entries = await ignoreMissingArchivePath(() => fs.promises.readdir(dir), []);
     for (const entry of entries) {
-      const timestamp = parseSessionArchiveTimestamp(entry, reason);
-      if (timestamp == null) {
-        continue;
+      for (const rule of rules) {
+        const timestamp = parseSessionArchiveTimestamp(entry, rule.reason);
+        if (timestamp == null) {
+          continue;
+        }
+        if (now - timestamp > rule.olderThanMs) {
+          const fullPath = path.join(dir, entry);
+          const stat = await ignoreMissingArchivePath(() => fs.promises.stat(fullPath), null);
+          if (stat?.isFile()) {
+            await ignoreMissingArchivePath(
+              () => opts.removeFile?.(fullPath) ?? fs.promises.rm(fullPath),
+              undefined,
+            );
+          }
+        }
+        // An archive name carries exactly one `.{reason}.{timestamp}` suffix,
+        // so the first matching rule owns the entry.
+        break;
       }
-      scanned += 1;
-      if (now - timestamp <= opts.olderThanMs) {
-        continue;
-      }
-      const fullPath = path.join(dir, entry);
-      const stat = await fs.promises.stat(fullPath).catch(() => null);
-      if (!stat?.isFile()) {
-        continue;
-      }
-      await fs.promises.rm(fullPath).catch(() => undefined);
-      removed += 1;
     }
   }
-
-  return { removed, scanned };
 }

@@ -1,27 +1,12 @@
+// Vitest extension browser config wires the extension browser test shard.
 import { browserExtensionTestRoots } from "./vitest.extension-browser-paths.mjs";
-import { loadPatternListFromEnv } from "./vitest.pattern-file.ts";
-import { createScopedVitestConfig } from "./vitest.scoped-config.ts";
-
-export function loadIncludePatternsFromEnv(
-  env: Record<string, string | undefined> = process.env,
-): string[] | null {
-  return loadPatternListFromEnv("OPENCLAW_VITEST_INCLUDE_FILE", env);
-}
+import { createExtensionVitestConfig } from "./vitest.extension-config.ts";
 
 export function createExtensionBrowserVitestConfig(
   env: Record<string, string | undefined> = process.env,
 ) {
-  return createScopedVitestConfig(
-    loadIncludePatternsFromEnv(env) ??
-      browserExtensionTestRoots.map((root) => `${root}/**/*.test.ts`),
-    {
-      dir: "extensions",
-      env,
-      name: "extension-browser",
-      passWithNoTests: true,
-      setupFiles: ["test/setup.extensions.ts"],
-    },
-  );
+  // A child spawned by a sibling thread can inherit a closing browser listener until exec.
+  return createExtensionVitestConfig("browser", browserExtensionTestRoots, env, { pool: "forks" });
 }
 
 export default createExtensionBrowserVitestConfig();

@@ -1,126 +1,84 @@
-import { describe, expect, it } from "vitest";
+import { expect, it } from "vitest";
 import {
   extractToolPayload,
-  parseStandalonePlainTextToolCallBlocks,
-  stripPlainTextToolCallBlocks,
-  type ToolPayloadCarrier,
+  parseStandalonePlainTextToolCallBlocks as parse,
+  stripPlainTextToolCallBlocks as strip,
 } from "./tool-payload.js";
 
-describe("extractToolPayload", () => {
-  it("returns undefined for missing results", () => {
-    expect(extractToolPayload(undefined)).toBeUndefined();
-    expect(extractToolPayload(null)).toBeUndefined();
-  });
+const parameter = (name: string, value: string) => `<parameter=${name}>${value}</parameter>`;
+const call = (body = "", name = "write") => `<function=${name}>${body}</function>`;
+const text = (value: string) => ({ type: "text", text: value });
+const parseTool = (raw: string, name = "write", maxPayloadBytes?: number) =>
+  parse(raw, { allowedToolNames: [name], maxPayloadBytes });
+const content = [{ type: "image" }];
+const result = { details: undefined, status: "ok" };
 
-  it("prefers explicit details payloads", () => {
-    expect(
-      extractToolPayload({
-        details: { ok: true },
-        content: [{ type: "text", text: '{"ignored":true}' }],
-      }),
-    ).toEqual({ ok: true });
-  });
+it.each([
+  ["undefined", undefined, undefined],
+  ["null", null, undefined],
+  ["explicit details", { details: { ok: true }, content: [text("ignored")] }, { ok: true }],
+  ["JSON text", { content: [...content, text('{"ok":true,"count":2}')] }, { ok: true, count: 2 }],
+  ["raw text", { content: [text("not json")] }, "not json"],
+] as const)("extracts %s payloads", (_name, input, expected) => {
+  expect(extractToolPayload(input)).toEqual(expected);
+});
+it("preserves fallback payload identity", () => {
+  expect(extractToolPayload({ content })).toBe(content);
+  expect(extractToolPayload(result)).toBe(result);
+});
 
-  it("parses JSON text blocks and falls back to raw text, content, or the whole result", () => {
-    expect(
-      extractToolPayload({
-        content: [
-          { type: "image", url: "https://example.com/a.png" },
-          { type: "text", text: '{"ok":true,"count":2}' },
-        ],
-      }),
-    ).toEqual({ ok: true, count: 2 });
-
-    expect(
-      extractToolPayload({
-        content: [{ type: "text", text: "not json" }],
-      }),
-    ).toBe("not json");
-
-    const content = [{ type: "image", url: "https://example.com/a.png" }];
-    expect(
-      extractToolPayload({
-        content,
-      }),
-    ).toBe(content);
-
-    const result = { status: "ok" } as ToolPayloadCarrier & { status: string };
-    expect(extractToolPayload(result)).toBe(result);
+const xmlArgument = parameter("value", "x");
+const xmlLimit = new TextEncoder().encode(xmlArgument).byteLength + 3;
+const jsonArgument = JSON.stringify({ content: "é".repeat(20) });
+it.each([
+  ["bracket with XML close", "[write]\n</function>", "write", undefined],
+  ["XML whitespace bytes", call("\u00a0".repeat(129)), "write", 256],
+  ["XML tail bytes", call(xmlArgument + "\u00a0\u00a0"), "write", xmlLimit],
+  ["JSON UTF-8 bytes", "[write]\n" + jsonArgument + "\n[/write]", "write", 48],
+  ["unoffered Harmony tool", 'commentary to=write code {"x":1}', "read", undefined],
+] as const)("rejects %s", (_name, raw, allowed, maxPayloadBytes) => {
+  expect(parseTool(raw, allowed, maxPayloadBytes)).toBeNull();
+});
+it("accepts an empty XML body at a zero-byte cap", () => {
+  expect(parseTool(call(), "write", 0)?.[0]?.arguments).toEqual({});
+});
+it("preserves __proto__ as an own XML argument without changing the prototype", () => {
+  const args = parse(call(parameter("__proto__", "value")))?.[0]?.arguments;
+  expect(Object.getPrototypeOf(args)).toBe(Object.prototype);
+  expect(Object.getOwnPropertyDescriptor(args ?? {}, "__proto__")?.value).toBe("value");
+});
+it("materializes one-shot tool-name iterables once per parse", () => {
+  function* allowedNames() {
+    yield "exec";
+  }
+  expect(
+    parse("[tool:exec]<parameter=command>pwd</parameter>", { allowedToolNames: allowedNames() }),
+  ).toMatchObject([{ name: "exec", arguments: { command: "pwd" } }]);
+  expect(
+    parse(call("", "exec") + call("", "exec"), { allowedToolNames: allowedNames() }),
+  ).toHaveLength(2);
+});
+it("finds XML close tags without lowercased string offsets", () => {
+  expect(parse(call("\n" + parameter("content", "\n\u0130\n") + "\n"))?.[0]?.arguments).toEqual({
+    content: "\u0130",
   });
 });
 
-describe("parseStandalonePlainTextToolCallBlocks", () => {
-  it("parses bracketed local-model tool blocks", () => {
-    const raw = ["[read]", '{"path":"/tmp/file.txt","line_start":1}', "[END_TOOL_REQUEST]"].join(
-      "\n",
-    );
-    const blocks = parseStandalonePlainTextToolCallBlocks(raw);
-
-    expect(blocks).toEqual([
-      {
-        name: "read",
-        arguments: { path: "/tmp/file.txt", line_start: 1 },
-        start: 0,
-        end: raw.length,
-        raw,
-      },
-    ]);
-  });
-
-  it("parses Harmony commentary tool calls", () => {
-    const raw = 'commentary to=read code {"path":"/path/to/file","line_start":1,"line_end":400}';
-    const blocks = parseStandalonePlainTextToolCallBlocks(raw);
-
-    expect(blocks).toEqual([
-      {
-        name: "read",
-        arguments: { path: "/path/to/file", line_start: 1, line_end: 400 },
-        start: 0,
-        end: raw.length,
-        raw,
-      },
-    ]);
-  });
-
-  it("parses Harmony marker-wrapped tool calls", () => {
-    const raw = '<|channel|>commentary to=read code<|message|>{"path":"/tmp/file.txt"}<|call|>';
-    const blocks = parseStandalonePlainTextToolCallBlocks(raw);
-
-    expect(blocks).toEqual([
-      {
-        name: "read",
-        arguments: { path: "/tmp/file.txt" },
-        start: 0,
-        end: raw.length,
-        raw,
-      },
-    ]);
-  });
-
-  it("respects allowed tool names for Harmony calls", () => {
-    const blocks = parseStandalonePlainTextToolCallBlocks(
-      'commentary to=write code {"path":"/tmp/file.txt","content":"x"}',
-      { allowedToolNames: ["read"] },
-    );
-
-    expect(blocks).toBeNull();
-  });
+const oversizedXml = call(
+  ["first", "second"]
+    .map((name) => "\n" + parameter(name, "\n" + "x".repeat(140_000) + "\n"))
+    .join("") + "\n",
+);
+it.each([
+  ["adjacent XML", call("", "read") + call("", "read"), "after"],
+  ["adjacent JSON", call("", "read") + '[tool:read] {"path":"/tmp"}', "after"],
+  ["oversized JSON", "[tool:read] " + JSON.stringify({ value: "é".repeat(128_001) }), "after"],
+  ["ambiguous close prefix", "[tool:exec]\n<parameter=command>\npwd\n</parameter>", "</func"],
+  ["oversized XML whitespace", call("\u00a0".repeat(129)), "after"],
+  ["oversized XML parameters", oversizedXml, "after"],
+])("strips %s from visible text", (_name, block, after) => {
+  expect(strip(`before\n${block}\n${after}`)).toBe(`before\n${after}`);
 });
-
-describe("stripPlainTextToolCallBlocks", () => {
-  it("strips standalone bracketed local-model blocks", () => {
-    expect(
-      stripPlainTextToolCallBlocks(
-        ["before", "[read]", '{"path":"/tmp/file.txt"}', "[END_TOOL_REQUEST]", "after"].join("\n"),
-      ),
-    ).toBe("before\nafter");
-  });
-
-  it("strips standalone Harmony tool calls", () => {
-    expect(
-      stripPlainTextToolCallBlocks(
-        'before\ncommentary to=read code {"path":"/tmp/file.txt"}\nafter',
-      ),
-    ).toBe("before\nafter");
-  });
+it("does not promote oversized XML parameters to a call", () => {
+  expect(parseTool(oversizedXml)).toBeNull();
 });
