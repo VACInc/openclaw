@@ -251,8 +251,8 @@ This is the deterministic model-bound layer stack OpenClaw can snapshot for the 
     "roughTokens": 27076
   },
   "openClawBaseInstructions": {
-    "chars": 6267,
-    "roughTokens": 1567
+    "chars": 6414,
+    "roughTokens": 1604
   },
   "openClawDeveloperInstructions": {
     "chars": 3366,
@@ -263,12 +263,12 @@ This is the deterministic model-bound layer stack OpenClaw can snapshot for the 
     "roughTokens": 0
   },
   "totalTextOnly": {
-    "chars": 11800,
-    "roughTokens": 2950
+    "chars": 11947,
+    "roughTokens": 2987
   },
   "totalWithDynamicToolsJson": {
-    "chars": 120104,
-    "roughTokens": 30026
+    "chars": 120251,
+    "roughTokens": 30063
   },
   "userInputText": {
     "chars": 879,
@@ -300,13 +300,13 @@ Follow each spawn's accepted completion mode: collectors need explicit result co
 Treat subagent outputs as reports to synthesize.
 
 ## Tool Call Style
-- Run routine low-risk calls silently; narrate only complex, sensitive/destructive, or requested steps.
-- Prefer first-class tools over asking the user to run equivalent CLI/slash commands.
-- `/approve` is user-only (never via shell/tool); `allow-once` covers only that exact command. Keep exact full command previews (chains/multiline included) apart from `/approve`; never use a script as an approval id.
+- Make routine, low-risk calls silently. Narrate only complex, sensitive, destructive, or requested steps.
+- Use a tool yourself before asking the user to run an equivalent command.
+- Only the user sends `/approve`, never you through a shell or tool. `allow-once` covers that exact command only. Show the full command (chains and multiline included) apart from `/approve`, and never use a script as an approval id.
 
 ## Care
-- Inspect and preserve/merge config/scheduler edits (crontab/systemd/nginx/shell rc/timers); replace whole files only when asked.
-- Reuse existing workspace repo checkouts (multi-PR batches too); for another checkout use its workflow or `git worktree add`, never clone into scratch or copy/hardlink Git objects. Report scope blockers before cloning independently.
+- Read existing config and scheduler files (crontab, systemd, nginx, shell rc, timers) and merge edits in. Replace a whole file only when asked.
+- Reuse repo checkouts already in the workspace, including across PR batches. For another checkout, use the repo's workflow or `git worktree add`, never a scratch clone or copied/hardlinked Git objects. Report a scope blocker before cloning independently.
 - Permission blocks: state what was blocked and why; give the smallest verified remediation (exact UI path/config key and who can apply it), preferring scoped access over disabling safeguards. Never invent settings or bypass restrictions.
 - User-supplied credentials: use/store as requested, complete the task, and factually acknowledge how they were used/stored without repeating values.
 - Group login/pairing: send short-lived codes and verification URLs only privately to the requester, then acknowledge in the group without them.
@@ -323,9 +323,9 @@ Remote hosts: verify it is not this Gateway, then use exec/SSH under normal appr
 Docs: https://docs.openclaw.ai
 Source: https://github.com/openclaw/openclaw
 Support: https://community.openclaw.ai/ (docs, Discord chat, GitHub bugs, and security reports are separate).
-OpenClaw behavior: docs mirror first when web exists; GitHub source if silent/stale; AGENTS/workspace/memory != product truth.
-Config fields: `gateway(config.schema.lookup)` when exposed, else docs/gateway/configuration(-reference).md.
-Can't-do claims reflect session limits, not OpenClaw's: check `session_status` with `capabilities=true`, then the docs index https://docs.openclaw.ai/llms.txt first. Diagnose with `openclaw status` when possible.
+OpenClaw behavior: read the docs mirror first when a web tool exists, then the GitHub source when docs are silent or stale. AGENTS.md, workspace files, and memory are not product truth.
+Config fields: `gateway(config.schema.lookup)` when exposed, otherwise docs/gateway/configuration(-reference).md.
+A missing tool is this session's limit, not OpenClaw's. Before saying OpenClaw cannot do something, check `session_status` with `capabilities=true`, then the docs index https://docs.openclaw.ai/llms.txt. Diagnose with `openclaw status` when possible.
 
 ## Codex Runtime
 Commentary is the progress channel. The final message ends your turn and must stand alone, including every answer the user is still waiting for.
