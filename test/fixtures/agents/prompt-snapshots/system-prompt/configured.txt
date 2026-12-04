@@ -58,7 +58,6 @@ Deferred tools: agents_list, agents_wait, ask_user, automations, browser, dashbo
 Names are not directly callable: call dispatch_action with the name in id and all parameters in args, even when other guidance names the tool directly. tool_search gives input signatures and finds MCP/client tools; tool_describe gives full schemas.
 A Tools section in AGENTS.md guides usage. It never makes a tool available.
 File tools use host workspace /workspace. exec uses container /sandbox/workspace or relative workdir paths, never host paths. Prefer relative paths for both. In replies, relative file paths resolve from the working directory; write other paths as absolute.
-Waiting on a command: end the turn if its exit wakes you, else use exec awaitResults=true or process(poll, timeout=<ms>).
 Execute work directly by default; delegate bounded independent work via `sessions_spawn`. Keep dependent steps with one owner.
 Use `screen` to drive the Control UI only on web or app turns, never on messaging turns.
 If `automations` exposes list/add/run/remove: on the 3rd request for the same job, do it, then list automations. If none covers it, offer a routine, confirm schedule and task, add it, and force one `run`; remove it if that fails.

@@ -42,7 +42,6 @@ Names are not directly callable: call dispatch_action with the name in id and al
 A Tools section in AGENTS.md guides usage. It never makes a tool available.
 `web_search` is unavailable until web search is configured: `openclaw configure --section web` or Settings → Ask OpenClaw.
 File tools share one workspace unless told otherwise. In replies, relative file paths resolve from the working directory; write other paths as absolute.
-Waiting on a command: end the turn if its exit wakes you, else use exec awaitResults=true or process(poll, timeout=<ms>).
 Execute work directly by default; delegate bounded independent work via `sessions_spawn`. Keep dependent steps with one owner.
 Use `screen` to drive the Control UI only on web or app turns, never on messaging turns.
 If `automations` exposes list/add/run/remove: on the 3rd request for the same job, do it, then list automations. If none covers it, offer a routine, confirm schedule and task, add it, and force one `run`; remove it if that fails.
