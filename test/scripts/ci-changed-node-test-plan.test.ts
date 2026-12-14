@@ -12,6 +12,7 @@ import {
   hasUiE2eAffectingChange,
   packChangedNodeBoundary,
 } from "../../scripts/lib/ci-changed-node-test-plan.mts";
+import * as measuredPacking from "../../scripts/lib/ci-measured-compact-packing.mts";
 import { encodeNodeTestGroups } from "../../scripts/lib/ci-node-test-groups-codec.mts";
 import {
   createNodeTestShardBundles,
@@ -1396,10 +1397,14 @@ describe("CI changed Node test plan", () => {
         "src/agents/embedded-agent-runner/run/attempt-transcript-helpers.presence.test.ts",
       ];
       const placement = vi.spyOn(testTimings, "readRuntimePlacementTimings").mockReturnValue([]);
+      const serialPacking = vi
+        .spyOn(measuredPacking, "rebalanceMeasuredSerialJobs")
+        .mockImplementation((jobs) => jobs);
       let full: CompactNodeTestShard[];
       try {
         full = fullOwnerPlan(runnerBackend);
       } finally {
+        serialPacking.mockRestore();
         placement.mockRestore();
       }
       const selected = expectDefined(
@@ -1425,7 +1430,9 @@ describe("CI changed Node test plan", () => {
           }
           expect(group.runner).toBe(owner.runner);
           expectProjectedNodeTestResources(job, group, ownerJob, owner, envScratch);
-          expect(job.pretestBuildMode).toEqual(ownerJob.pretestBuildMode);
+          // A job's build mode merges whatever groups packing put beside this one;
+          // ownership is the group's own prerequisite.
+          expect(group.pretestBuildMode).toEqual(owner.pretestBuildMode);
           expect(job.timeoutMinutes ?? 60).toBeLessThanOrEqual(ownerJob.timeoutMinutes ?? 60);
           expect(job.predictedSeconds).toBeGreaterThan(0);
           expect(job.predictedSeconds).toBeLessThanOrEqual(300);
