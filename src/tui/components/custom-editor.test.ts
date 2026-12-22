@@ -164,6 +164,28 @@ describe("CustomEditor", () => {
     expect(editor.getText()).toBe("hi ❤️ :sm");
   });
 
+  it("parses the draft once for a shortcode that is suggested and then closed", async () => {
+    editor.setAutocompleteProvider(
+      createTuiAutocompleteProvider(getSlashCommands(), process.cwd(), undefined, {
+        emojiResolver: editor.emojiResolver,
+      }),
+    );
+    const earlierLines = Array.from({ length: 200 }, (_, index) => `line ${index}`).join("\n");
+    editor.setText(`${earlierLines}\n`);
+    const split = vi.spyOn(String.prototype, "split");
+    for (const ch of ":heart") {
+      editor.handleInput(ch);
+    }
+    await vi.waitFor(() => expect(editor.isShowingAutocomplete()).toBe(true));
+    editor.handleInput(":");
+    const draftParses = split.mock.contexts.filter(
+      (value) => String(value).length > earlierLines.length,
+    );
+
+    expect(editor.getText()).toBe(`${earlierLines}\n❤️`);
+    expect(draftParses).toHaveLength(1);
+  });
+
   it("keeps unknown, pasted, literal, and disabled shortcodes untouched", () => {
     for (const ch of ":notanemoji:") {
       editor.handleInput(ch);

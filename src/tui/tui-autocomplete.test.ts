@@ -133,4 +133,41 @@ describe("createTuiAutocompleteProvider", () => {
       disabled.getSuggestions([":hea"], 0, 4, { signal: new AbortController().signal }),
     ).resolves.toBeNull();
   });
+
+  it("reads only the current line until it holds a shortcode", async () => {
+    const provider = createTuiAutocompleteProvider([], process.cwd());
+    const earlierLines = Array.from({ length: 200 }, (_, index) => `line ${index}`);
+    let earlierReads = 0;
+    const suggest = (currentLine: string) => {
+      const lines = new Proxy([...earlierLines, currentLine], {
+        get(target, key, receiver) {
+          if (typeof key === "string" && Number(key) < earlierLines.length) {
+            earlierReads += 1;
+          }
+          return Reflect.get(target, key, receiver) as unknown;
+        },
+      });
+      return provider.getSuggestions(lines, earlierLines.length, currentLine.length, {
+        signal: new AbortController().signal,
+      });
+    };
+
+    for (const line of ["plain words", "key: value", "key:", "12:hea", ":notanemoji"]) {
+      await expect(suggest(line)).resolves.toBeNull();
+    }
+    expect(earlierReads).toBe(0);
+
+    expect((await suggest("hi :hea"))?.items[0]?.value).toBe("❤️");
+  });
+
+  it("checks earlier lines for an open code fence", async () => {
+    const provider = createTuiAutocompleteProvider([], process.cwd());
+    const suggest = (lines: string[]) =>
+      provider.getSuggestions(lines, lines.length - 1, 4, {
+        signal: new AbortController().signal,
+      });
+
+    await expect(suggest(["```", ":hea"])).resolves.toBeNull();
+    expect((await suggest(["```", "code", "```", ":hea"]))?.items[0]?.value).toBe("❤️");
+  });
 });

@@ -132,7 +132,7 @@ export class CustomEditor extends Editor {
   shouldSubmitAutocomplete?: (text: string) => boolean;
   emojiShortcodesEnabled = true;
 
-  private readonly emojiResolver = createTuiEmojiResolver();
+  readonly emojiResolver = createTuiEmojiResolver();
 
   private editorInternals(): EditorRuntimeInternals | undefined {
     return isEditorRuntimeInternals(this) ? this : undefined;

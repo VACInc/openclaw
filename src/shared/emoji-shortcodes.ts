@@ -402,16 +402,16 @@ export class EmojiTargetResolver {
     if (this.snapshot?.value === value && this.snapshot.caret === caret) {
       return this.snapshot.target;
     }
-    const target = this.resolve(value, caret);
+    const candidate = this.locate(value, caret);
+    const target = candidate && !this.isLiteral(value, candidate.start, caret) ? candidate : null;
     this.snapshot = { value, caret, target };
     return target;
   }
 
-  private resolve(value: string, caret: number): EmojiTarget | null {
+  locate(value: string, caret: number): EmojiTarget | null {
     const before = value.slice(Math.max(0, caret - maxShortcodeLength - 1), caret);
     const match = /:([a-z0-9_+-]+)$/u.exec(before);
     if (!match || !hasEmojiMatch(match[1]!, this.allowSegmentMatch)) {
-      this.context = null;
       return null;
     }
     const start = caret - match[0].length;
@@ -428,14 +428,15 @@ export class EmojiTargetResolver {
     if (value[end] === ":") {
       end += 1;
     }
+    return { start, end, query: match[1]! };
+  }
+
+  isLiteral(value: string, start: number, caret: number): boolean {
     const prefix = value.slice(0, start);
     if (this.context?.prefix !== prefix) {
       this.context = { prefix, literal: this.literalContextCheck(value, start, caret) };
     }
-    if (this.context.literal) {
-      return null;
-    }
-    return { start, end, query: match[1]! };
+    return this.context.literal;
   }
 }
 

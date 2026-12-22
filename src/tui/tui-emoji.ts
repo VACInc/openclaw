@@ -9,50 +9,26 @@ import {
 const TUI_EMOJI_MIN_AUTO_QUERY_LENGTH = 2;
 const TUI_EMOJI_MAX_SUGGESTIONS = 12;
 
-type TuiEmojiLineTarget = {
-  target: EmojiTarget;
-  lineStart: number;
-  lineEnd: number;
-  caret: number;
-};
-
 export type TuiClosingEmojiReplacement = {
   emoji: string;
   tokenLength: number;
 };
-
-function linesCursorToOffset(lines: readonly string[], cursorLine: number, cursorCol: number) {
-  let lineStartOffset = 0;
-  for (let index = 0; index < cursorLine; index += 1) {
-    lineStartOffset += (lines[index]?.length ?? 0) + 1;
-  }
-  const currentLine = lines[cursorLine] ?? "";
-  const clampedCol = Math.max(0, Math.min(cursorCol, currentLine.length));
-  return {
-    text: lines.join("\n"),
-    caret: lineStartOffset + clampedCol,
-    lineStartOffset,
-  };
-}
 
 function findTuiEmojiTarget(
   resolver: EmojiTargetResolver,
   lines: readonly string[],
   cursorLine: number,
   cursorCol: number,
-): TuiEmojiLineTarget | null {
-  const { text, caret, lineStartOffset } = linesCursorToOffset(lines, cursorLine, cursorCol);
-  const target = resolver.find(text, caret);
+): EmojiTarget | null {
+  const currentLine = lines[cursorLine] ?? "";
+  const caret = Math.max(0, Math.min(cursorCol, currentLine.length));
+  const target = resolver.locate(currentLine, caret);
   if (!target) {
     return null;
   }
-  const lineStart = target.start - lineStartOffset;
-  const lineEnd = target.end - lineStartOffset;
-  const lineLength = (lines[cursorLine] ?? "").length;
-  if (lineStart < 0 || lineEnd < lineStart || lineEnd > lineLength) {
-    return null;
-  }
-  return { target, lineStart, lineEnd, caret };
+  const draft = lines.slice(0, cursorLine + 1).join("\n");
+  const lineOffset = draft.length - currentLine.length;
+  return resolver.isLiteral(draft, lineOffset + target.start, lineOffset + caret) ? null : target;
 }
 
 export function createTuiEmojiResolver(): EmojiTargetResolver {
@@ -66,14 +42,14 @@ export function getTuiEmojiSuggestions(
   cursorCol: number,
   options: { force?: boolean } = {},
 ): AutocompleteSuggestions | null {
-  const resolved = findTuiEmojiTarget(resolver, lines, cursorLine, cursorCol);
-  if (!resolved) {
+  const target = findTuiEmojiTarget(resolver, lines, cursorLine, cursorCol);
+  if (!target) {
     return null;
   }
-  if (!options.force && resolved.target.query.length < TUI_EMOJI_MIN_AUTO_QUERY_LENGTH) {
+  if (!options.force && target.query.length < TUI_EMOJI_MIN_AUTO_QUERY_LENGTH) {
     return null;
   }
-  const names = suggestRankedEmoji(resolved.target.query, TUI_EMOJI_MAX_SUGGESTIONS);
+  const names = suggestRankedEmoji(target.query, TUI_EMOJI_MAX_SUGGESTIONS);
   const items: AutocompleteItem[] = [];
   for (const name of names) {
     const emoji = emojiForShortcode(name);
@@ -89,7 +65,7 @@ export function getTuiEmojiSuggestions(
     return null;
   }
   return {
-    prefix: `:${resolved.target.query}`,
+    prefix: `:${target.query}`,
     items,
   };
 }
@@ -103,9 +79,9 @@ export function applyTuiEmojiCompletion(
   prefix: string,
 ): { lines: string[]; cursorLine: number; cursorCol: number } {
   const currentLine = lines[cursorLine] ?? "";
-  const resolved = findTuiEmojiTarget(resolver, lines, cursorLine, cursorCol);
-  const replaceStart = resolved ? resolved.lineStart : Math.max(0, cursorCol - prefix.length);
-  const replaceEnd = resolved ? resolved.lineEnd : cursorCol;
+  const target = findTuiEmojiTarget(resolver, lines, cursorLine, cursorCol);
+  const replaceStart = target ? target.start : Math.max(0, cursorCol - prefix.length);
+  const replaceEnd = target ? target.end : cursorCol;
   const nextLines = [...lines];
   nextLines[cursorLine] =
     currentLine.slice(0, replaceStart) + emoji + currentLine.slice(replaceEnd);
@@ -122,16 +98,16 @@ export function resolveTuiClosingEmojiShortcode(
   cursorLine: number,
   cursorCol: number,
 ): TuiClosingEmojiReplacement | null {
-  const resolved = findTuiEmojiTarget(resolver, lines, cursorLine, cursorCol);
-  if (!resolved || resolved.target.end !== resolved.caret) {
+  const target = findTuiEmojiTarget(resolver, lines, cursorLine, cursorCol);
+  if (!target || target.end !== cursorCol) {
     return null;
   }
-  const emoji = emojiForShortcode(resolved.target.query);
+  const emoji = emojiForShortcode(target.query);
   if (!emoji) {
     return null;
   }
   return {
     emoji,
-    tokenLength: resolved.target.end - resolved.target.start,
+    tokenLength: target.end - target.start,
   };
 }

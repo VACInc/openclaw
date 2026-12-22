@@ -5,6 +5,7 @@ import {
   type AutocompleteSuggestions,
   type SlashCommand,
 } from "@earendil-works/pi-tui";
+import type { EmojiTargetResolver } from "../shared/emoji-shortcodes.js";
 import {
   applyTuiEmojiCompletion,
   createTuiEmojiResolver,
@@ -17,6 +18,7 @@ const emojiCompletionValue = Symbol("emojiCompletionValue");
 
 export type TuiAutocompleteOptions = {
   emojiShortcodesEnabled?: boolean;
+  emojiResolver?: EmojiTargetResolver;
 };
 
 function sanitizeSuggestions(
@@ -56,7 +58,9 @@ export function createTuiAutocompleteProvider(
 ): AutocompleteProvider {
   const inner = new CombinedAutocompleteProvider(commands, basePath, fdPath);
   const emojiShortcodesEnabled = options.emojiShortcodesEnabled ?? true;
-  const emojiResolver = emojiShortcodesEnabled ? createTuiEmojiResolver() : null;
+  const emojiResolver = emojiShortcodesEnabled
+    ? (options.emojiResolver ?? createTuiEmojiResolver())
+    : null;
   return {
     triggerCharacters: emojiShortcodesEnabled ? [":"] : [],
     async getSuggestions(lines, cursorLine, cursorCol, requestOptions) {

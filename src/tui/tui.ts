@@ -854,6 +854,7 @@ async function runTuiUnlocked(
     editor.setAutocompleteProvider(
       createTuiAutocompleteProvider(slashCommands, resolveUsableCwd(), autocompleteFdPath, {
         emojiShortcodesEnabled,
+        emojiResolver: editor.emojiResolver,
       }),
     );
   };
